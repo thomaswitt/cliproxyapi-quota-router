@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS (Apple Silicon)
 
-The v0.2.1 download targets **macOS 27.2 or later** on Apple Silicon and was tested with CLIProxyAPI **8.1.18**. For an older macOS, see [Build from source](#build-from-source).
+The v0.2.2 download targets **macOS 13 or later** on Apple Silicon. Runtime testing used macOS **27.2.1** and CLIProxyAPI **8.1.18**.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -12,8 +12,8 @@ The v0.2.1 download targets **macOS 27.2 or later** on Apple Silicon and was tes
 (
   set -e
   plugin_dir="$HOME/.local/share/cliproxyapi/plugins"
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.1"
-  archive="weekly-quota-router_0.2.1_darwin_arm64.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.2"
+  archive="weekly-quota-router_0.2.2_darwin_arm64.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -47,7 +47,7 @@ Click **Weekly reserve** on an account. Leave it blank for unrestricted routing,
 
 Usage from other clients counts. The plugin normally checks quota every 90 seconds, so in-flight requests and reporting delays can take the balance below the reserve. An account with a configured reserve waits for a fresh reading if its measurement is missing, past reset, or five minutes old.
 
-If you use CLIProxyAPI’s global `requests.proxy-url`, configure quota checks separately through the account’s `proxy_url` or the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables.
+Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 
 The dashboard lists active accounts first, followed by eligible fallbacks and blocked accounts. Provider tabs filter the live concurrency graph, 15-minute usage statistics and quota windows.
 

@@ -1,11 +1,71 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestHostProxyCallbackLifecycle(t *testing.T) {
+	r := newRouter()
+	for _, method := range []string{"plugin.register", "plugin.reconfigure"} {
+		reply, err := r.handle(method, []byte(`{"schema_version":12}`))
+		if err != nil || !reply.(map[string]any)["capabilities"].(map[string]bool)["model_provider"] {
+			t.Fatal("proxy settings callback unavailable", err)
+		}
+	}
+	r.config.Enabled = true
+	static := func(raw string) {
+		t.Helper()
+		result, err := r.handle("model.static", []byte(raw))
+		if err != nil || result != (struct{}{}) {
+			t.Fatal("expected empty model catalog", err)
+		}
+	}
+	now := time.Now()
+	later := now.Add(time.Hour)
+	r.readings["account"] = observation{Error: "Quota service is unreachable", NextRead: later}
+	r.readings["backoff"] = observation{Error: quotaRateLimited, NextRead: later}
+	static(`{"Host":{}}`)
+	if r.hostProxy != nil || r.overview(now).(map[string]any)["error"] == "" {
+		t.Fatal("missing host setting must leave quota polling pending")
+	}
+	static(`{"Host":{"ProxyURL":""}}`)
+	if r.hostProxy == nil || *r.hostProxy != "" || !r.readings["account"].NextRead.IsZero() || r.readings["backoff"].NextRead != later {
+		t.Fatal("explicit inheritance must refresh accounts and preserve provider backoff")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.cancelScan = cancel
+	static(`{"Host":{"ProxyURL":""}}`)
+	if ctx.Err() != nil {
+		t.Fatal("duplicate callback interrupted the current quota read")
+	}
+	static(`{"Host":{"ProxyURL":"http://fixture-user:fixture-pass@proxy.invalid"}}`)
+	if ctx.Err() == nil {
+		t.Fatal("switched host proxy left an in-flight quota read running")
+	}
+	r.record(ctx, "account", &sample{12, later, now}, nil, now)
+	if r.readings["account"].Current != nil {
+		t.Fatal("accepted a sample from the obsolete route")
+	}
+	body, _ := json.Marshal(r.overview(now))
+	if bytes.Contains(body, []byte("fixture-pass")) {
+		t.Fatal("proxy credentials were exposed in the overview")
+	}
+	if _, err := r.handle("model.static", []byte(`{"Host":{"ProxyURL":7}}`)); err == nil || r.hostProxy != nil {
+		t.Fatal("invalid host setting must suspend quota polling")
+	}
+	static(`{"Host":{"ProxyURL":"direct"}}`)
+	r.stop()
+	static(`{"Host":{"ProxyURL":"direct"}}`)
+	if r.hostProxy != nil {
+		t.Fatal("late callback restored a stopped router's egress route")
+	}
+}
 
 func ptr(n float64) *float64 { return &n }
 func TestWeeklyAdmission(t *testing.T) {
@@ -59,7 +119,7 @@ func TestReserveAndExhaustedQuotaMessages(t *testing.T) {
 	} {
 		r := newRouter()
 		r.config.Accounts = map[string]rule{"a": tc.policy}
-		r.record("a", &sample{tc.used, reset, now}, nil, now)
+		r.record(t.Context(), "a", &sample{tc.used, reset, now}, nil, now)
 		got := r.intercept("R", "a", "opus", now).(map[string]any)
 		var payload struct{ Error struct{ Message string } }
 		if err := json.Unmarshal(got["ResponseBody"].([]byte), &payload); err != nil || got["StatusCode"] != 429 || payload.Error.Message != tc.message {
@@ -105,7 +165,7 @@ func TestRaceAtCutoff(t *testing.T) {
 	r := newRouter()
 	now := time.Now()
 	r.config.Accounts = map[string]rule{"a": {Limit: ptr(20)}}
-	r.record("a", &sample{20, now.Add(time.Hour), now}, nil, now)
+	r.record(t.Context(), "a", &sample{20, now.Add(time.Hour), now}, nil, now)
 	var wg sync.WaitGroup
 	for i := range 50 {
 		wg.Add(1)

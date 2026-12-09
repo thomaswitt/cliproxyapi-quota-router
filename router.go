@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.1"
+const pluginVersion = "0.2.2"
 
 type rule struct {
 	Limit *float64   `json:"limit" yaml:"limit"`
@@ -90,6 +90,8 @@ type router struct {
 	usage           map[string]*accountUsage
 	last            map[string]hit
 	inventoryError  string
+	hostProxy       *string // nil until the host supplies an explicit proxy setting
+	cancelScan      context.CancelFunc
 	cancel          context.CancelFunc
 	done            chan struct{}
 	wake            chan struct{}
@@ -112,6 +114,7 @@ func (r *router) configure(s settings) {
 	defer r.lifecycle.Unlock()
 	r.mu.Lock()
 	r.config = s
+	r.setHostProxyLocked(nil)
 	r.mu.Unlock()
 	if !s.Enabled {
 		r.stopWorker()
@@ -134,6 +137,10 @@ func (r *router) stopWorker() {
 func (r *router) stop() {
 	r.lifecycle.Lock()
 	defer r.lifecycle.Unlock()
+	r.mu.Lock()
+	r.config.Enabled = false
+	r.setHostProxyLocked(nil)
+	r.mu.Unlock()
 	r.stopWorker()
 }
 func (r *router) run(ctx context.Context) {
@@ -154,16 +161,31 @@ func (r *router) run(ctx context.Context) {
 }
 func (r *router) refresh() {
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.refreshLocked()
+}
+func (r *router) refreshLocked() {
 	for id, o := range r.readings {
 		if o.Error != quotaRateLimited {
 			o.NextRead = time.Time{}
 			r.readings[id] = o
 		}
 	}
-	r.mu.Unlock()
 	select {
 	case r.wake <- struct{}{}:
 	default:
+	}
+}
+func (r *router) setHostProxyLocked(proxy *string) {
+	if r.hostProxy == nil && proxy == nil || r.hostProxy != nil && proxy != nil && *r.hostProxy == *proxy {
+		return
+	}
+	r.hostProxy = proxy
+	if r.cancelScan != nil {
+		r.cancelScan()
+	}
+	if proxy != nil {
+		r.refreshLocked()
 	}
 }
 func (r *router) scan(ctx context.Context) {
@@ -199,7 +221,7 @@ func (r *router) scan(ctx context.Context) {
 		}
 		a.Models = models[a.ID]
 		inventory[a.ID] = a
-		if !a.Disabled && !now.Before(r.readings[a.ID].NextRead) {
+		if r.hostProxy != nil && !a.Disabled && !now.Before(r.readings[a.ID].NextRead) {
 			due = append(due, a)
 		}
 	}
@@ -209,7 +231,20 @@ func (r *router) scan(ctx context.Context) {
 			delete(r.readings, id)
 		}
 	}
+	if len(due) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	proxy := *r.hostProxy
+	ctx, cancel := context.WithCancel(ctx)
+	r.cancelScan = cancel
 	r.mu.Unlock()
+	defer func() {
+		r.mu.Lock()
+		cancel()
+		r.cancelScan = nil
+		r.mu.Unlock()
+	}()
 	var workers sync.WaitGroup
 	jobs := make(chan account)
 	for i := 0; i < min(4, len(due)); i++ {
@@ -220,8 +255,8 @@ func (r *router) scan(ctx context.Context) {
 				if ctx.Err() != nil {
 					return
 				}
-				s, err := fetchQuota(ctx, a)
-				r.record(a.ID, s, err, time.Now())
+				s, err := fetchQuota(ctx, a, proxy)
+				r.record(ctx, a.ID, s, err, time.Now())
 			}
 		}()
 	}
@@ -237,9 +272,12 @@ func (r *router) scan(ctx context.Context) {
 	close(jobs)
 	workers.Wait()
 }
-func (r *router) record(id string, s *sample, err error, now time.Time) {
+func (r *router) record(ctx context.Context, id string, s *sample, err error, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
 	o := r.readings[id]
 	o.NextRead = now.Add(90 * time.Second)
 	if err != nil {
@@ -384,8 +422,12 @@ func (r *router) overview(now time.Time) any {
 	for provider, series := range r.providerHistory {
 		providerHistory[provider] = series.values(now)
 	}
+	status := r.inventoryError
+	if status == "" && r.config.Enabled && r.hostProxy == nil {
+		status = "Waiting for host proxy settings"
+	}
 	return map[string]any{
-		"accounts": rows, "history": r.history.values(now), "error": r.inventoryError, "at": now.UTC(),
+		"accounts": rows, "history": r.history.values(now), "error": status, "at": now.UTC(),
 		"history_by_provider": providerHistory,
 		"usage_seconds":       min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
 	}
@@ -427,8 +469,26 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 				"management_api":                       true,
 				"request_lifecycle_plugin":             true,
 				"usage_plugin":                         true,
+				"model_provider":                       true,
 			},
 		}, nil
+	case "model.static":
+		// In schema 12, this callback supplies host settings at startup and on reload.
+		// An empty model response leaves the host's provider catalogs untouched.
+		var req struct{ Host struct{ ProxyURL *string } }
+		err := decode(raw, &req)
+		r.mu.Lock()
+		if r.config.Enabled {
+			if err != nil {
+				r.setHostProxyLocked(nil)
+			} else {
+				r.setHostProxyLocked(req.Host.ProxyURL)
+			}
+		}
+		r.mu.Unlock()
+		return struct{}{}, err
+	case "model.for_auth":
+		return struct{}{}, nil
 	case "plugin.quiesce", "plugin.shutdown":
 		r.stop()
 	case "management.register":

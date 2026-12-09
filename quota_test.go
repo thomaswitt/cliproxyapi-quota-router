@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -38,7 +39,7 @@ func TestOfficialUsageRequest(t *testing.T) {
 		fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"limit_window_seconds":604800,"used_percent":10,"reset_at":%d}}}`, time.Now().Add(time.Hour).Unix())
 	}))
 	defer server.Close()
-	s, err := readProvider(context.Background(), "codex", credential{AccessToken: "synthetic", AccountID: "fixture-workspace", Proxy: "direct"}, server.URL)
+	s, err := readProvider(context.Background(), "codex", credential{AccessToken: "synthetic", AccountID: "fixture-workspace", Proxy: "direct"}, server.URL, "")
 	if err != nil || s.Used != 10 {
 		t.Fatal(s, err)
 	}
@@ -48,7 +49,66 @@ func TestQuotaDoesNotFollowRedirect(t *testing.T) {
 	defer target.Close()
 	origin := httptest.NewServer(http.RedirectHandler(target.URL, 302))
 	defer origin.Close()
-	if _, err := readProvider(context.Background(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, origin.URL); err == nil {
+	if _, err := readProvider(context.Background(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, origin.URL, ""); err == nil {
 		t.Fatal("expected error")
+	}
+}
+
+func TestQuotaProxyPrecedence(t *testing.T) {
+	server := func(used int) *httptest.Server {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"seven_day":{"utilization":%d,"resets_at":%q}}`, used, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		}))
+		t.Cleanup(s.Close)
+		return s
+	}
+	origin, global, override, env := server(1), server(2), server(3), server(4)
+	// Install a deterministic stand-in for the default transport's environment lookup.
+	original := http.DefaultTransport
+	tr := original.(*http.Transport).Clone()
+	envURL, err := url.Parse(env.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.Proxy = http.ProxyURL(envURL)
+	http.DefaultTransport = tr
+	t.Cleanup(func() { http.DefaultTransport = original; tr.CloseIdleConnections() })
+	for _, tc := range []struct {
+		name, account, global string
+		want                  float64
+	}{
+		{"account", override.URL, global.URL, 3},
+		{"global", "  ", global.URL, 2},
+		{"account direct", " DiReCt ", global.URL, 1},
+		{"global none", "", " NoNe ", 1},
+		{"environment", "", "", 4},
+		{"account overrides broken global", override.URL, "bad://fixture", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global)
+			if err != nil || s.Used != tc.want {
+				t.Fatalf("sample %v, error %v", s, err)
+			}
+		})
+	}
+}
+
+func TestBrokenQuotaProxyFailsClosed(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("attempted direct access after proxy failure")
+	}))
+	t.Cleanup(origin.Close)
+	unreachable := httptest.NewServer(http.NotFoundHandler())
+	unreachable.Close()
+	sensitive := "ftp://fixture-user:fixture-password@example.invalid"
+	for _, tc := range []struct{ account, global, want string }{
+		{"", sensitive, "Invalid quota proxy URL"},
+		{sensitive, origin.URL, "Invalid quota proxy URL"},
+		{"", unreachable.URL, "Quota service is unreachable"},
+	} {
+		_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global)
+		if err == nil || err.Error() != tc.want {
+			t.Fatal("proxy failure did not return the expected sanitized error")
+		}
 	}
 }

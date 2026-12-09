@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socket import socket
 from typing import ClassVar
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -33,6 +34,7 @@ class Provider(BaseHTTPRequestHandler):
     samples: ClassVar[dict[str, int]] = {"personal": 20, "team": 10, "engineering": 36}
     reset = int(time.time()) + 4 * 86400
     hits: ClassVar[list[str]] = []
+    quota_reads: ClassVar[list[tuple[str, bool]]] = []
     release = threading.Event()
     entered = threading.Event()
 
@@ -52,12 +54,16 @@ class Provider(BaseHTTPRequestHandler):
         name = self.headers.get("Authorization", "").removeprefix("Bearer fixture-")
         if name not in self.samples:
             return self.send_error(403)
-        if self.path == "/claude":
+        # A forward proxy receives an absolute URI. Accept only this fixture's origin.
+        origin = f"http://127.0.0.1:{self.server.server_port}"
+        via_proxy = self.path.startswith(origin + "/")
+        path = self.path.removeprefix(origin) if via_proxy else self.path
+        if path == "/claude":
             iso = datetime.fromtimestamp(self.reset, UTC).isoformat()
             result = {
                 "seven_day": {"utilization": self.samples[name], "resets_at": iso}
             }
-        elif self.path == "/codex" and self.headers.get("ChatGPT-Account-Id") == name:
+        elif path == "/codex" and self.headers.get("ChatGPT-Account-Id") == name:
             result = {
                 "rate_limit": {
                     "secondary_window": {
@@ -69,6 +75,7 @@ class Provider(BaseHTTPRequestHandler):
             }
         else:
             return self.send_error(404)
+        self.quota_reads.append((name, via_proxy))
         self.reply(json.dumps(result))
 
     def do_POST(self):
@@ -212,13 +219,13 @@ def run(source, folder, serve):
                     "email": name + "@example.invalid",
                     "priority": 10 if name == "personal" else 1,
                     "access_token": "fixture-" + name,
-                    "proxy_url": "direct",
+                    **({"proxy_url": "direct"} if name != "engineering" else {}),
                     "account_id": name,
                 }
             )
         )
-    from socket import socket
-
+    broken_proxy = socket()
+    broken_proxy.bind(("127.0.0.1", 0))  # Keep the port reserved without a listener.
     with socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -234,7 +241,7 @@ def run(source, folder, serve):
         },
         "access": {"api-keys": [client]},
         "management": {"secret-key": admin, "disable-control-panel": True},
-        "requests": {"proxy-url": "http://127.0.0.1:1"},
+        "requests": {"proxy-url": f"http://127.0.0.1:{broken_proxy.getsockname()[1]}"},
         "routing": {"strategy": "fill-first"},
         "oauth": {"auth-dir": str(auth)},
         "observability": {"usage": {"usage-statistics-enabled": True}},
@@ -242,7 +249,13 @@ def run(source, folder, serve):
             "enabled": True,
             "dir": str(folder / "plugins"),
             "configs": {
-                PLUGIN: {"enabled": True, "accounts": {"personal.json": {"limit": 20}}}
+                PLUGIN: {
+                    "enabled": True,
+                    "accounts": {
+                        "personal.json": {"limit": 20},
+                        "engineering.json": {"limit": 80},
+                    },
+                }
             },
         },
     }
@@ -311,7 +324,24 @@ def run(source, folder, serve):
     p = start()
     try:
         eventually(lambda: status()["personal.json"]["gate"] == "limit")
-        assert status()["engineering.json"]["sample"]["used"] == 36
+        engineering = eventually(
+            lambda: (row := status()["engineering.json"])
+            and (row["sample"] or row.get("error") == "Quota service is unreachable")
+            and row
+        )
+        assert ("engineering", False) not in Provider.quota_reads, "global proxy was bypassed"
+        assert engineering["sample"] is None and engineering["gate"] == "unknown"
+        assert ("personal", False) in Provider.quota_reads
+
+        proxy_path = "/v8/management/config/requests/proxy-url"
+        _, headers = api(proxy_path)
+        api(proxy_path, "PUT", base, headers={"If-Match": headers["ETag"]})
+        refresh()
+        eventually(
+            lambda: (status()["engineering.json"]["sample"] or {}).get("used") == 36
+        )
+        assert ("engineering", True) in Provider.quota_reads
+        assert ("engineering", False) not in Provider.quota_reads
         assert json.loads(message())["content"][0]["text"] == "team"
         assert Provider.hits == ["team"], Provider.hits
         usage = eventually(
@@ -395,8 +425,11 @@ def run(source, folder, serve):
         refresh()
         eventually(lambda: status()["personal.json"]["gate"] == "")
         assert b"personal" in message()
+        assert all(
+            via_proxy == (name == "engineering") for name, via_proxy in Provider.quota_reads
+        )
         print(
-            "PASS: native hooks, Claude/Codex weekly samples, exact cutoff, fallback, SSE activity/cleanup, override, restart, revoke and window replacement and conflicting edits.",
+            "PASS: native hooks, failed global proxy without direct fallback, live proxy reload, account proxy precedence, Claude/Codex weekly samples, exact cutoff, fallback, SSE activity/cleanup, override, restart, revoke and window replacement and conflicting edits.",
             flush=True,
         )
         if serve:
@@ -422,6 +455,7 @@ def run(source, folder, serve):
         Provider.release.set()
         stop(p)
         log.close()
+        broken_proxy.close()
         upstream.shutdown()
         upstream.server_close()
 

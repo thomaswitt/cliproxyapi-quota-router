@@ -108,14 +108,14 @@ func quotaURL(provider string) string {
 	}
 	return "https://chatgpt.com/backend-api/wham/usage"
 }
-func fetchQuota(ctx context.Context, a account) (*sample, error) {
+func fetchQuota(ctx context.Context, a account, hostProxy string) (*sample, error) {
 	var stored struct {
 		JSON credential `json:"json"`
 	}
 	if err := hostCall("host.auth.get", map[string]string{"auth_index": a.Index}, &stored); err != nil {
 		return nil, err
 	}
-	return readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider))
+	return readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider), hostProxy)
 }
 
 func workspaceID(c credential) string {
@@ -141,7 +141,7 @@ func workspaceID(c credential) string {
 	return claims.Auth.ID
 }
 
-func readProvider(ctx context.Context, provider string, c credential, endpoint string) (*sample, error) {
+func readProvider(ctx context.Context, provider string, c credential, endpoint, hostProxy string) (*sample, error) {
 	if c.AccessToken == "" {
 		return nil, errors.New("Missing OAuth token")
 	}
@@ -163,15 +163,19 @@ func readProvider(ctx context.Context, provider string, c credential, endpoint s
 		req.Header.Set("ChatGPT-Account-Id", c.AccountID)
 	}
 	client := http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if c.Proxy != "" {
+	proxySetting := strings.TrimSpace(c.Proxy)
+	if proxySetting == "" {
+		proxySetting = strings.TrimSpace(hostProxy)
+	}
+	if proxySetting != "" {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		defer tr.CloseIdleConnections()
-		if c.Proxy == "direct" || c.Proxy == "none" {
+		if strings.EqualFold(proxySetting, "direct") || strings.EqualFold(proxySetting, "none") {
 			tr.Proxy = nil
 		} else {
-			proxy, err := url.Parse(c.Proxy)
-			if err != nil || proxy.Host == "" || !strings.Contains("|http|https|socks5|socks5h|", "|"+proxy.Scheme+"|") {
-				return nil, errors.New("Invalid proxy URL for this account")
+			proxy, err := url.Parse(proxySetting)
+			if err != nil || proxy.Hostname() == "" || !strings.Contains("|http|https|socks5|socks5h|", "|"+proxy.Scheme+"|") {
+				return nil, errors.New("Invalid quota proxy URL")
 			}
 			tr.Proxy = http.ProxyURL(proxy)
 		}

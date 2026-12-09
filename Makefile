@@ -16,6 +16,16 @@ ARCHIVE_FILES := README.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
 stage = set -eu; mkdir -p "$(OUT)"; out=$$(cd "$(OUT)" && pwd); \
 	tmp=$$(mktemp -d "$$out/.stage.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT
 
+ifeq ($(GOOS),darwin)
+MACOSX_DEPLOYMENT_TARGET ?= 13.0
+CGO_CFLAGS ?= $(shell go env CGO_CFLAGS)
+CGO_LDFLAGS ?= $(shell go env CGO_LDFLAGS)
+darwin_min := -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
+override CGO_CFLAGS := $(CGO_CFLAGS) $(darwin_min)
+override CGO_LDFLAGS := $(CGO_LDFLAGS) $(darwin_min)
+export CGO_CFLAGS CGO_LDFLAGS
+endif
+
 .PHONY: build package store-package test integration
 build:
 	@test -n "$(VERSION)"
