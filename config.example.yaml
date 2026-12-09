@@ -1,0 +1,7 @@
+plugins:
+  enabled: true
+  dir: "~/.local/share/cliproxyapi/plugins"
+  configs:
+    weekly-quota-router:
+      enabled: true
+      accounts: {}

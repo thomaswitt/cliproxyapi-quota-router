@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Weekly quotas · CLIProxyAPI</title>
+    <link rel="stylesheet" href="dashboard.css" />
+    <script defer src="dashboard.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Weekly quotas</h1>
+          <p id="subtitle">Connections and routing</p>
+        </div>
+        <div class="tools">
+          <a href="/management.html#/auth-files" target="_top">Auth files ↗</a>
+          <button id="refresh" hidden>Refresh quotas</button>
+        </div>
+      </header>
+      <p id="message" role="status" hidden></p>
+      <form id="login" hidden>
+        <label
+          >Management key<input
+            id="key"
+            type="password"
+            autocomplete="current-password"
+            required
+        /></label>
+        <button class="primary">Connect</button>
+      </form>
+      <section id="dashboard" hidden>
+        <div id="providers" role="tablist" aria-label="Providers"></div>
+        <div id="providerPanel" role="tabpanel" tabindex="0">
+          <section class="activity" aria-label="Current activity">
+            <div class="activitySummary">
+              <div class="activityCount">
+                <span class="live" aria-hidden="true"></span>
+                <strong id="activeCount">0</strong><span>in flight</span>
+              </div>
+              <div id="serving"></div>
+              <div id="throughput"></div>
+            </div>
+            <figure class="requestChart">
+              <div
+                id="history"
+                role="img"
+                aria-label="Concurrent requests"
+              ></div>
+              <figcaption>
+                <span>Last 60 seconds</span><span id="peak"></span>
+              </figcaption>
+            </figure>
+          </section>
+          <h2 class="sectionHead">Connections</h2>
+          <div id="accounts"></div>
+          <section id="windows" aria-labelledby="windowTitle">
+            <h2 id="windowTitle">Quota windows <span>14 days</span></h2>
+            <div id="timeline"></div>
+          </section>
+        </div>
+      </section>
+      <dialog id="editor">
+        <form id="editForm">
+          <h2>Weekly reserve</h2>
+          <p id="editName"></p>
+          <label
+            >Keep this percentage of the weekly quota available<input
+              type="number"
+              min="0"
+              max="100"
+              step="any"
+              id="limit"
+              aria-describedby="reserveHint"
+              placeholder="No reserve set"
+          /></label>
+          <p id="reserveHint" aria-live="polite"></p>
+          <small
+            >Includes usage from other clients. Leave blank to remove the
+            reserve.</small
+          >
+          <div class="tools">
+            <button id="cancel" type="button">Cancel</button>
+            <button class="primary">Save</button>
+          </div>
+        </form>
+      </dialog>
+    </main>
+  </body>
+</html>

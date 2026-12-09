@@ -1,0 +1,125 @@
+package main
+
+import (
+	"encoding/json"
+	"sync"
+	"testing"
+	"time"
+)
+
+func ptr(n float64) *float64 { return &n }
+func TestWeeklyAdmission(t *testing.T) {
+	now := time.Unix(1800000000, 0).UTC()
+	reset := now.Add(24 * time.Hour)
+	later := reset.Add(time.Hour)
+	fresh := func(used float64) *sample { return &sample{used, reset, now} }
+	for _, tc := range []struct {
+		name     string
+		p        rule
+		s        *sample
+		want     string
+		override bool
+	}{
+		{"unlimited", rule{}, nil, "", false}, {"zero", rule{Limit: ptr(0)}, fresh(0), "limit", false}, {"missing", rule{Limit: ptr(20)}, nil, "unknown", false},
+		{"below", rule{Limit: ptr(20)}, fresh(19.9), "", false}, {"exactly", rule{Limit: ptr(20)}, fresh(20), "limit", false},
+		{"same-week exception", rule{ptr(20), &reset}, fresh(92), "", true}, {"provider exhausted", rule{ptr(20), &reset}, fresh(100), "limit", true},
+		{"different window", rule{ptr(20), &later}, fresh(21), "limit", false}, {"never extend from stale data", rule{ptr(20), &reset}, &sample{12, reset, now.Add(-sampleTTL)}, "unknown", false},
+		{"reset needs confirmation", rule{ptr(20), &now}, &sample{3, now, now}, "unknown", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, override := decision(tc.p, tc.s, now)
+			if got != tc.want || override != tc.override {
+				t.Fatalf("got %q / %v", got, override)
+			}
+		})
+	}
+}
+func TestConfigPersistenceAndLimits(t *testing.T) {
+	for _, v := range []string{"-1", "101", "nope", ".nan"} {
+		if _, e := parseSettings([]byte("accounts: {sample: {limit: " + v + "}}")); e == nil {
+			t.Fatalf("accepted %s", v)
+		}
+	}
+	cfg, err := parseSettings([]byte("enabled: true\naccounts:\n  personal.json: {limit: 14.25, override_until: '2027-01-03T00:00:00Z'}"))
+	if err != nil || *cfg.Accounts["personal.json"].Limit != 14.25 || cfg.Accounts["personal.json"].Until.Day() != 3 {
+		t.Fatal(cfg, err)
+	}
+}
+func TestReserveAndExhaustedQuotaMessages(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(time.Hour)
+	for _, tc := range []struct {
+		policy  rule
+		used    float64
+		message string
+	}{
+		{rule{Limit: ptr(80)}, 80, "This connection has reached its weekly reserve."},
+		{rule{Limit: ptr(100)}, 100, "This connection has exhausted its weekly quota."},
+		{rule{ptr(80), &reset}, 100, "This connection has exhausted its weekly quota."},
+	} {
+		r := newRouter()
+		r.config.Accounts = map[string]rule{"a": tc.policy}
+		r.record("a", &sample{tc.used, reset, now}, nil, now)
+		got := r.intercept("R", "a", "opus", now).(map[string]any)
+		var payload struct{ Error struct{ Message string } }
+		if err := json.Unmarshal(got["ResponseBody"].([]byte), &payload); err != nil || got["StatusCode"] != 429 || payload.Error.Message != tc.message {
+			t.Fatal(got, err)
+		}
+	}
+}
+func TestRequestReassignmentAndTerminalEvents(t *testing.T) {
+	r := newRouter()
+	r.inventory = map[string]account{"a": {ID: "a"}, "b": {ID: "b"}}
+	r.config.Accounts = map[string]rule{"hold": {Limit: ptr(0)}}
+	now := time.Now()
+	hook := func(id string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{"RequestID": "R", "Model": "opus", "Metadata": map[string]string{"selected_auth_id": id}})
+		if _, err := r.handle("request.intercept_after", body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hook("a")
+	if r.active["R"].ID != "a" {
+		t.Fatal("missing active request")
+	}
+	hook("hold")
+	if len(r.active) != 0 {
+		t.Fatal("blocked attempt still active")
+	}
+	hook("b")
+	if len(r.active) != 1 || r.active["R"].ID != "b" {
+		t.Fatal(r.active)
+	}
+	for range 2 {
+		r.handle("request.complete", []byte(`{"RequestID":"R"}`))
+	}
+	event, _ := json.Marshal(map[string]any{"AuthID": "b", "RequestedAt": now.Add(-time.Second), "Latency": int64(time.Second), "Generate": true, "Model": "opus"})
+	r.handle("usage.handle", event)
+	r.handle("usage.handle", event)
+	if len(r.active) != 0 || !r.last["b"].At.Equal(now) {
+		t.Fatal(r.active, r.last)
+	}
+}
+func TestRaceAtCutoff(t *testing.T) {
+	r := newRouter()
+	now := time.Now()
+	r.config.Accounts = map[string]rule{"a": {Limit: ptr(20)}}
+	r.record("a", &sample{20, now.Add(time.Hour), now}, nil, now)
+	var wg sync.WaitGroup
+	for i := range 50 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got := r.intercept(time.Unix(int64(i), 0).String(), "a", "opus", now)
+			if got.(map[string]any)["TerminateScope"] != "credential" {
+				t.Error(got)
+			}
+			r.overview(now)
+		}()
+	}
+	wg.Wait()
+	if len(r.active) != 0 {
+		t.Fatal(r.active)
+	}
+}
