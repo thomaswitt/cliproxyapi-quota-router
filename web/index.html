@@ -50,7 +50,11 @@
                 aria-label="Concurrent requests"
               ></div>
               <figcaption>
-                <span>Last 60 seconds</span><span id="peak"></span>
+                <div class="chartScale">
+                  <span>Last 60 seconds</span><span id="peak"></span>
+                </div>
+                <ul id="modelLegend" aria-label="Models and current request counts"></ul>
+                <p id="chartEmpty" hidden>No requests in this window</p>
               </figcaption>
             </figure>
           </section>

@@ -65,7 +65,7 @@ type hit struct {
 	Model string    `json:"model"`
 	At    time.Time `json:"at"`
 }
-type attempt struct{ ID, Model string }
+type attempt struct{ ID, Model, chartModel string }
 type row struct {
 	account
 	observation
@@ -84,6 +84,7 @@ type router struct {
 	inventory       map[string]account
 	readings        map[string]observation
 	active          map[string]attempt
+	seenModels      map[string]int64
 	history         *activityHistory
 	providerHistory map[string]*activityHistory
 	startedAt       time.Time
@@ -101,7 +102,7 @@ func newRouter() *router {
 	now := time.Now()
 	return &router{
 		inventory: map[string]account{}, readings: map[string]observation{},
-		active: map[string]attempt{}, last: map[string]hit{},
+		active: map[string]attempt{}, last: map[string]hit{}, seenModels: map[string]int64{},
 		startedAt: now, usage: map[string]*accountUsage{},
 		history: newActivityHistory(now), wake: make(chan struct{}, 1),
 		providerHistory: map[string]*activityHistory{
@@ -333,43 +334,73 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 			delete(r.last, id)
 		}
 	}
+	levels := make(map[string]activityLevel, len(r.providerHistory))
+	var all activityLevel
+	for requestID, running := range r.active {
+		provider := inventory[running.ID].Provider
+		if r.providerHistory[provider] == nil {
+			if running.chartModel != "" {
+				r.seenModels[running.chartModel] = now.Unix()
+				running.chartModel = ""
+				r.active[requestID] = running
+			}
+			continue
+		}
+		if r.providerHistory[r.inventory[running.ID].Provider] == nil {
+			running.chartModel = r.chartModel(running.Model, now)
+			r.active[requestID] = running
+		}
+		level := levels[provider]
+		level.add(running.chartModel, 1)
+		levels[provider] = level
+		all.add(running.chartModel, 1)
+	}
 	r.inventory = inventory
-	active := make(map[string]int, len(r.providerHistory))
-	for _, running := range r.active {
-		active[inventory[running.ID].Provider]++
-	}
-	total := 0
 	for provider, history := range r.providerHistory {
-		history.record(now, active[provider])
-		total += active[provider]
+		history.record(now, levels[provider])
 	}
-	r.history.record(now, total)
+	r.history.record(now, all)
 }
 
 func (r *router) setAttempt(requestID string, next attempt, now time.Time) {
 	if requestID == "" {
 		return
 	}
-	previous := r.providerHistory[r.inventory[r.active[requestID].ID].Provider]
+	before := r.active[requestID]
+	previous := r.providerHistory[r.inventory[before.ID].Provider]
 	current := r.providerHistory[r.inventory[next.ID].Provider]
+	if before.chartModel != "" {
+		r.seenModels[before.chartModel] = now.Unix()
+	}
+	if current != nil {
+		if previous != nil && next.Model == before.Model {
+			next.chartModel = before.chartModel
+		} else {
+			next.chartModel = r.chartModel(next.Model, now)
+		}
+	}
 	if next.ID == "" {
 		delete(r.active, requestID)
 	} else {
 		r.active[requestID] = next
 	}
-	if previous == current {
-		return
+	if previous == nil {
+		before = attempt{}
 	}
-	total := r.history.active
-	if previous != nil {
-		previous.record(now, previous.active-1)
-		total--
+	if current == nil {
+		next = attempt{}
+	}
+	if previous != nil && previous != current {
+		previous.move(now, before, attempt{})
 	}
 	if current != nil {
-		current.record(now, current.active+1)
-		total++
+		from := before
+		if previous != current {
+			from = attempt{}
+		}
+		current.move(now, from, next)
 	}
-	r.history.record(now, total)
+	r.history.move(now, before, next)
 }
 
 func (r *router) intercept(requestID, id, model string, now time.Time) any {
@@ -378,7 +409,7 @@ func (r *router) intercept(requestID, id, model string, now time.Time) any {
 	policy := r.config.Accounts[id]
 	gate, override := decision(policy, r.readings[id].Current, now)
 	if gate == "" {
-		r.setAttempt(requestID, attempt{id, model}, now)
+		r.setAttempt(requestID, attempt{ID: id, Model: model}, now)
 		return struct{}{}
 	}
 	r.setAttempt(requestID, attempt{}, now)
@@ -419,17 +450,25 @@ func (r *router) overview(now time.Time) any {
 		return rows[i].Priority > rows[j].Priority
 	})
 	providerHistory := make(map[string][]int, len(r.providerHistory))
-	for provider, series := range r.providerHistory {
-		providerHistory[provider] = series.values(now)
+	providerModels := make(map[string]map[string][]int, len(r.providerHistory))
+	activeModels := make(map[string]map[string]int, len(r.providerHistory))
+	for provider, h := range r.providerHistory {
+		providerHistory[provider], providerModels[provider] = h.series(now)
+		activeModels[provider] = h.current.models
 	}
+	history, models := r.history.series(now)
 	status := r.inventoryError
 	if status == "" && r.config.Enabled && r.hostProxy == nil {
 		status = "Waiting for host proxy settings"
 	}
 	return map[string]any{
-		"accounts": rows, "history": r.history.values(now), "error": status, "at": now.UTC(),
-		"history_by_provider": providerHistory,
-		"usage_seconds":       min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
+		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
+		"history_by_provider":       providerHistory,
+		"history_by_model":          models,
+		"history_by_provider_model": providerModels,
+		"active_by_model":           r.history.current.models,
+		"active_by_provider_model":  activeModels,
+		"usage_seconds":             min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
 	}
 }
 func decode(raw []byte, v any) error {

@@ -113,27 +113,87 @@ function routeOrder(accounts) {
   );
 }
 
-function drawHistory(history) {
+function modelStyle(name) {
+  if (!name) return { order: 1, color: "#acb4b1" };
+  let hash = 0;
+  for (const char of name) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
+  const sonnet = /\bsonnet\b/i.test(name);
+  const opus = /\bopus\b/i.test(name);
+  const hue = sonnet ? 145 + hash % 25 : opus ? 25 + hash % 20 : 185 + hash % 155;
+  return {
+    order: sonnet ? 0 : opus ? 2 : 1,
+    color: `hsl(${hue} 72% ${62 + Math.floor(hash / 155) % 12}%)`,
+  };
+}
+
+function activeModels(accounts) {
+  const current = new Map();
+  for (const account of accounts)
+    for (const [model, count] of Object.entries(account.active)) {
+      current.set(model, (current.get(model) || 0) + count);
+    }
+  return current;
+}
+
+function drawHistory(history, byModel, current) {
+  const models = [...new Set([...Object.keys(byModel), ...current.keys()])]
+    .map((name) => ({
+      name,
+      label: name || "Other models",
+      active: current.get(name) || 0,
+      bins: Object.hasOwn(byModel, name) ? byModel[name] : [],
+      ...modelStyle(name),
+    }))
+    .filter((model) => model.active || model.bins.some((n) => n > 0))
+    .sort((a, b) => a.order - b.order || a.name.localeCompare(b.name, "en"));
   const peak = Math.max(0, ...history);
   const chart = byId("history");
   const fragment = document.createDocumentFragment();
+  let peakDescription = "";
   history.forEach((value, i) => {
-    const bar = el("i");
+    const bar = el("span", undefined, value ? "sample" : "idle");
     bar.style.gridColumn = String(61 - history.length + i);
     bar.style.height = value ? (100 * value) / peak + "%" : "1px";
-    bar.className = value ? "sample" : "idle";
+    const parts = [];
+    for (const model of models) {
+      const count = model.bins[i];
+      if (!count) continue;
+      const segment = el("span");
+      segment.style.flexGrow = String(count);
+      segment.style.backgroundColor = model.color;
+      bar.append(segment);
+      parts.push(`${count} × ${model.label}`);
+    }
+    const breakdown = parts.join(", ");
+    const ago = history.length - 1 - i;
+    bar.title = `${ago ? ago + "s ago" : "This second"} · ${value} concurrent` +
+      (breakdown ? "\n" + breakdown : "");
+    if (value === peak) peakDescription = breakdown;
     fragment.append(bar);
   });
   chart.replaceChildren(fragment);
   chart.setAttribute(
     "aria-label",
-    "Concurrent requests over the last " +
-      history.length +
-      " seconds. Peak " +
-      peak +
-      ".",
+    `Peak concurrency over the last ${history.length} seconds: ${peak}.` +
+      (peakDescription ? " At peak: " + peakDescription + "." : ""),
   );
   byId("peak").textContent = "Peak " + peak;
+  const legend = byId("modelLegend");
+  legend.replaceChildren();
+  for (const model of models) {
+    const item = el("li");
+    const swatch = el("i");
+    swatch.style.backgroundColor = model.color;
+    swatch.setAttribute("aria-hidden", "true");
+    item.append(
+      swatch,
+      el("span", model.label),
+      el("b", number.format(model.active) + " now"),
+    );
+    item.title = model.label + " · " + model.active + " in flight now";
+    legend.append(item);
+  }
+  byId("chartEmpty").hidden = peak > 0 || models.length > 0;
 }
 
 function button(text, fn, cls) {
@@ -275,10 +335,20 @@ function draw() {
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
   const routes = routeOrder(visible);
+  const activeByModel =
+    provider === "all"
+      ? snapshot.active_by_model
+      : snapshot.active_by_provider_model?.[provider];
   drawHistory(
     (provider === "all"
       ? snapshot.history
       : snapshot.history_by_provider?.[provider]) || [],
+    (provider === "all"
+      ? snapshot.history_by_model
+      : snapshot.history_by_provider_model?.[provider]) || {},
+    activeByModel === undefined
+      ? activeModels(visible)
+      : new Map(Object.entries(activeByModel || {})),
   );
   const attempts = visible.reduce(
     (n, a) => n + (a.usage?.success || 0) + (a.usage?.failed || 0),

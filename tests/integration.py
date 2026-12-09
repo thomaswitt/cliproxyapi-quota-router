@@ -26,6 +26,7 @@ from urllib.request import Request, urlopen
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "weekly-quota-router"
 MODEL = "claude-opus-5-5"
+SONNET = "claude-sonnet-5-5"
 MANAGEMENT = "/v0/management/plugins/" + PLUGIN
 CONFIG = "/v8/management/config/plugins/configs/" + PLUGIN
 
@@ -93,7 +94,7 @@ class Provider(BaseHTTPRequestHandler):
             "id": "msg_fixture",
             "type": "message",
             "role": "assistant",
-            "model": MODEL,
+            "model": body["model"],
             "content": [{"type": "text", "text": name}],
             "stop_reason": "end_turn",
             "usage": {"input_tokens": 4, "output_tokens": 1},
@@ -293,17 +294,18 @@ def run(source, folder, serve):
         with urlopen(req, timeout=18) as res:
             return res.read(), res.headers
 
-    def status():
-        return {
-            r["id"]: r for r in json.loads(api(MANAGEMENT + "/status")[0])["accounts"]
-        }
+    def overview():
+        return json.loads(api(MANAGEMENT + "/status")[0])
 
-    def message(stream=False):
+    def status():
+        return {r["id"]: r for r in overview()["accounts"]}
+
+    def message(stream=False, model=MODEL):
         return api(
             "/v1/messages",
             "POST",
             {
-                "model": MODEL,
+                "model": model,
                 "max_tokens": 12,
                 "stream": stream,
                 "messages": [{"role": "user", "content": "fixture"}],
@@ -352,22 +354,46 @@ def run(source, folder, serve):
         ]
         assert usage["input_tokens"] == 4 and usage["output_tokens"] == 1
         assert usage["ttft_samples"] == 0 and usage["p95_ttft_ms"] is None
-        with concurrent.futures.ThreadPoolExecutor(1) as pool:
-            result = pool.submit(message, True)
+        with concurrent.futures.ThreadPoolExecutor(3) as pool:
+            results = [
+                pool.submit(message, True, model) for model in (MODEL, SONNET, MODEL)
+            ]
             assert Provider.entered.wait(5)
-            eventually(lambda: status()["team.json"]["active"].get(MODEL) == 1)
-            overview = json.loads(api(MANAGEMENT + "/status")[0])
-            assert 0 < overview["usage_seconds"] <= 900
-            assert 0 < len(overview["history"]) <= 60 and max(overview["history"]) == 1
-            assert max(overview["history_by_provider"]["claude"]) == 1
-            assert max(overview["history_by_provider"]["codex"]) == 0
+            eventually(lambda: status()["team.json"]["active"] == {MODEL: 2, SONNET: 1})
+            data = overview()
+            assert data["active_by_model"] == {MODEL: 2, SONNET: 1}
+            assert data["active_by_provider_model"]["claude"] == data["active_by_model"]
+            assert not data["active_by_provider_model"]["codex"]
+            assert 0 < data["usage_seconds"] <= 900
+            assert 0 < len(data["history"]) <= 60 and max(data["history"]) == 3
+            assert max(data["history_by_provider"]["claude"]) == 3
+            assert max(data["history_by_provider"]["codex"]) == 0
             Provider.release.set()
-            assert b"message_stop" in result.result()
+            for result in results:
+                assert b"message_stop" in result.result()
         eventually(
             lambda: (
-                not status()["team.json"]["active"] and status()["team.json"]["last"]
+                (team := status()["team.json"]) and not team["active"] and team["last"]
             )
         )
+        # A peak stays visible for its second; a later idle second must return to zero.
+        data = eventually(lambda: (d := overview()) and d["history"][-1] == 0 and d)
+        assert not data["active_by_model"]
+        assert not any(data["active_by_provider_model"].values())
+        histories = [(data["history"], data["history_by_model"])]
+        for provider, totals in data["history_by_provider"].items():
+            histories.append((totals, data["history_by_provider_model"][provider]))
+        for totals, layers in histories:
+            assert all(len(bins) == len(totals) for bins in layers.values())
+            for i, total in enumerate(totals):
+                assert sum(bins[i] for bins in layers.values()) == total
+            assert totals[-1] == 0
+        for layers in (
+            data["history_by_model"],
+            data["history_by_provider_model"]["claude"],
+        ):
+            assert (2, 1) in zip(layers[MODEL], layers[SONNET])
+        assert not any(map(any, data["history_by_provider_model"]["codex"].values()))
         # Closing the downstream socket releases the live count even while a provider is blocked.
         Provider.entered.clear()
         Provider.release.clear()
@@ -394,6 +420,14 @@ def run(source, folder, serve):
         cancel.close()
         eventually(lambda: not status()["team.json"]["active"])
         Provider.release.set()
+        # A reserve edit must keep the host proxy usable for the next fresh quota read.
+        rule({"limit": 19})
+        eventually(lambda: status()["personal.json"]["policy"]["limit"] == 19)
+        Provider.samples["engineering"] = 37
+        refresh()
+        eventually(
+            lambda: (status()["engineering.json"]["sample"] or {}).get("used") == 37
+        )
         reset = status()["personal.json"]["sample"]["reset"]
         old, headers = api(CONFIG)
         rule({"limit": 20, "override_until": reset})
@@ -429,7 +463,7 @@ def run(source, folder, serve):
             via_proxy == (name == "engineering") for name, via_proxy in Provider.quota_reads
         )
         print(
-            "PASS: native hooks, failed global proxy without direct fallback, live proxy reload, account proxy precedence, Claude/Codex weekly samples, exact cutoff, fallback, SSE activity/cleanup, override, restart, revoke and window replacement and conflicting edits.",
+            "PASS: native hooks, global and account proxies, fresh quota after a reserve edit, Claude/Codex weekly samples, exact cutoff, fallback, stacked Opus/Sonnet concurrency, SSE cleanup, override, restart, revoke, window replacement and conflicting edits.",
             flush=True,
         )
         if serve:

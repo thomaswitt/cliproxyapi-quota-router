@@ -49,7 +49,7 @@ Usage from other clients counts. The plugin normally checks quota every 90 secon
 
 Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 
-The dashboard lists active accounts first, followed by eligible fallbacks and blocked accounts. Provider tabs filter the live concurrency graph, 15-minute usage statistics and quota windows.
+The dashboard lists active accounts first, followed by eligible fallbacks and blocked accounts. The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and quota windows.
 
 ![Weekly quota dashboard with synthetic Claude and Codex accounts](docs/dashboard.png)
 

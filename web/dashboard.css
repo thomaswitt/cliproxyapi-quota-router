@@ -352,13 +352,13 @@ label input {
   overflow-wrap: anywhere;
 }
 .requestChart {
-  flex: 0 1 240px;
+  flex: 0 1 380px;
   min-width: 0;
+  max-width: 100%;
   margin: 0;
 }
 #history {
-  height: 36px;
-  min-width: 170px;
+  height: 52px;
   display: grid;
   grid-template-columns: repeat(60, minmax(0, 1fr));
   align-items: end;
@@ -370,22 +370,64 @@ label input {
   );
 }
 #history .sample {
-  background: var(--green);
+  display: flex;
+  flex-direction: column-reverse;
+  background: #acb4b1;
   mask-image: repeating-linear-gradient(
     to top,
     black 0 4px,
-    transparent 4px 5px
+    rgb(0 0 0 / 25%) 4px 5px
   );
+}
+#history .sample > span {
+  flex-basis: 0;
 }
 #history .idle {
   background: #537365;
 }
-.requestChart figcaption {
+.chartScale {
   display: flex;
   justify-content: space-between;
+}
+.requestChart figcaption {
   margin-top: 3px;
   color: var(--muted);
   font-size: 11px;
+}
+#modelLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+  margin: 5px 0 0;
+  padding: 0;
+  list-style: none;
+}
+#modelLegend:empty {
+  display: none;
+}
+#modelLegend li {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  max-width: 100%;
+  color: var(--ink);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+#modelLegend i {
+  width: 7px;
+  height: 7px;
+  flex: none;
+  border-radius: 2px;
+}
+#modelLegend b {
+  white-space: nowrap;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+}
+#chartEmpty {
+  margin-top: 4px;
 }
 @media (max-width: 490px) {
   .requestChart {
