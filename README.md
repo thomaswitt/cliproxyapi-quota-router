@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS (Apple Silicon)
 
-Tested with CLIProxyAPI **8.1.18**.
+The v0.2.1 download targets **macOS 27.2 or later** on Apple Silicon and was tested with CLIProxyAPI **8.1.18**. For an older macOS, see [Build from source](#build-from-source).
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -46,6 +46,8 @@ plugins:
 Click **Weekly reserve** on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Use reserve this week** unlocks the rest of the allowance until the provider’s weekly reset. **Restore reserve** ends the override immediately.
 
 Usage from other clients counts. The plugin normally checks quota every 90 seconds, so in-flight requests and reporting delays can take the balance below the reserve. An account with a configured reserve waits for a fresh reading if its measurement is missing, past reset, or five minutes old.
+
+If you use CLIProxyAPI’s global `requests.proxy-url`, configure quota checks separately through the account’s `proxy_url` or the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables.
 
 The dashboard lists active accounts first, followed by eligible fallbacks and blocked accounts. Provider tabs filter the live concurrency graph, 15-minute usage statistics and quota windows.
 
