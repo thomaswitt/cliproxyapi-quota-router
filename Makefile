@@ -10,7 +10,7 @@ TAR := $(PACKAGE).tar.gz
 ZIP := $(NAME)_$(VERSION)_$(GOOS)_$(GOARCH).zip
 ARCHIVE_FILES := README.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
 	third_party/GO-LICENSE third_party/GO-NOTICES third_party/GO-YAML-LICENSE \
-	third_party/GO-YAML-NOTICE third_party/APACHE-2.0.txt
+	third_party/GO-YAML-NOTICE third_party/APACHE-2.0.txt third_party/UNICODE-LICENSE
 
 # The host can load libraries from OUT. Publish only complete files at its root.
 stage = set -eu; mkdir -p "$(OUT)"; out=$$(cd "$(OUT)" && pwd); \
