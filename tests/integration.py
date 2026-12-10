@@ -7,7 +7,6 @@ cooldown is shortened in the test build.
 import argparse
 import concurrent.futures
 import json
-import platform
 import secrets
 import signal
 import subprocess
@@ -190,7 +189,11 @@ def run(source, folder, serve):
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     thread.start()
     base = "http://127.0.0.1:" + str(upstream.server_port)
-    host = folder / "fixture-host"
+    target = json.loads(
+        subprocess.check_output(["go", "env", "-json", "GOOS", "GOARCH"])
+    )
+    system, arch = target["GOOS"], target["GOARCH"]
+    host = folder / ("fixture-host.exe" if system == "windows" else "fixture-host")
     paths = [
         source / "internal/runtime/executor" / ("claude_executor_" + s + ".go")
         for s in ("execute", "stream", "tokens")
@@ -204,11 +207,7 @@ def run(source, folder, serve):
         host,
         "./cmd/server",
     )
-    system = platform.system().lower()
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(
-        platform.machine(), platform.machine()
-    )
-    suffix = "dylib" if system == "darwin" else "so"
+    suffix = {"darwin": "dylib", "linux": "so", "windows": "dll"}[system]
     directory = folder / "plugins" / system / arch
     directory.mkdir(parents=True)
     lib = directory / (PLUGIN + "." + suffix)
@@ -564,7 +563,7 @@ def run(source, folder, serve):
                 keyfile,
                 flush=True,
             )
-            signal.pause()
+            threading.Event().wait()
     except Exception:
         log.flush()
         print((folder / "host.log").read_text()[-4500:])

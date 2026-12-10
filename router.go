@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.3"
+const pluginVersion = "0.2.4"
 const manualRefreshInterval = 30 * time.Second
 
 type rule struct {

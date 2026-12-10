@@ -2,9 +2,9 @@
 
 Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** lets the proxy use up to 80% of that account’s weekly allowance. When the provider reports 20% remaining, new requests can fall back to another account.
 
-## TL;DR install on macOS (Apple Silicon)
+## TL;DR install on macOS
 
-The v0.2.3 download targets **macOS 13 or later** on Apple Silicon. Runtime testing used macOS **27.2.1** and CLIProxyAPI **8.1.18**.
+The [v0.2.4 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.2.4) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -12,16 +12,21 @@ The v0.2.3 download targets **macOS 13 or later** on Apple Silicon. Runtime test
 (
   set -e
   plugin_dir="$HOME/.local/share/cliproxyapi/plugins"
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.3"
-  archive="weekly-quota-router_0.2.3_darwin_arm64.zip"
+  case "$(uname -m)" in
+    arm64) arch=arm64 ;;
+    x86_64) arch=amd64 ;;
+    *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
+  esac
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.4"
+  archive="weekly-quota-router_0.2.4_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
   curl -fsSLO "$release/$archive"
   curl -fsSLO "$release/checksums.txt"
-  shasum -a 256 -c checksums.txt
-  mkdir -p "$plugin_dir/darwin/arm64"
-  unzip -o "$archive" weekly-quota-router.dylib -d "$plugin_dir/darwin/arm64"
+  awk -v file="$archive" '$2 == file' checksums.txt | shasum -a 256 -c -
+  mkdir -p "$plugin_dir/darwin/$arch"
+  unzip -o "$archive" weekly-quota-router.dylib -d "$plugin_dir/darwin/$arch"
 )
 ```
 
@@ -66,6 +71,8 @@ make build
 
 Set `plugins.dir` to the absolute path of this checkout’s `dist` directory to load the local build. The setting applies to all plugins. Restart the proxy after rebuilding at the same path.
 
-`make store-package` produces the store ZIP and `checksums.txt`. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.18` with Python 3.11+.
+`make store-package` builds a store ZIP for the current platform. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.18` with Python 3.11+.
+
+GitHub Actions builds and load-tests all six packages on pushes to `main`. To publish a release, update `pluginVersion` in `router.go` and push the matching `v<version>` tag. The workflow publishes the six ZIPs and a single `checksums.txt` once every platform passes.
 
 [MIT license](LICENSE) · [CLIProxyAPI notice](LICENSE-CLIProxyAPI) · [Third-party notices](third_party/)

@@ -8,6 +8,7 @@ LIB := $(OUT)/$(NAME)-v$(VERSION).$(EXT)
 PACKAGE := $(NAME)-$(GOOS)-$(GOARCH)
 TAR := $(PACKAGE).tar.gz
 ZIP := $(NAME)_$(VERSION)_$(GOOS)_$(GOARCH).zip
+SHA256 := $(if $(filter darwin,$(GOOS)),shasum -a 256,sha256sum)
 ARCHIVE_FILES := README.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
 	third_party/GO-LICENSE third_party/GO-NOTICES third_party/GO-YAML-LICENSE \
 	third_party/GO-YAML-NOTICE third_party/APACHE-2.0.txt third_party/UNICODE-LICENSE
@@ -26,7 +27,7 @@ override CGO_LDFLAGS := $(CGO_LDFLAGS) $(darwin_min)
 export CGO_CFLAGS CGO_LDFLAGS
 endif
 
-.PHONY: build package store-package test integration
+.PHONY: version build package store-package store-checksums test integration
 build:
 	@test -n "$(VERSION)"
 	@$(stage); \
@@ -38,7 +39,7 @@ package: build $(ARCHIVE_FILES)
 	mkdir -p "$$tmp/$(GOOS)/$(GOARCH)"; \
 	cp "$(LIB)" "$$tmp/$(GOOS)/$(GOARCH)/$(NAME).$(EXT)"; \
 	COPYFILE_DISABLE=1 tar -czf "$$tmp/$(TAR)" $(ARCHIVE_FILES) -C "$$tmp" "$(GOOS)/$(GOARCH)/$(NAME).$(EXT)"; \
-	cd "$$tmp"; shasum -a 256 "$(TAR)" > "$(TAR).sha256"; \
+	cd "$$tmp"; $(SHA256) "$(TAR)" > "$(TAR).sha256"; \
 	mv "$(TAR)" "$(TAR).sha256" "$$out/"
 
 store-package: build $(ARCHIVE_FILES)
@@ -46,8 +47,21 @@ store-package: build $(ARCHIVE_FILES)
 	cp "$(LIB)" "$$tmp/$(NAME).$(EXT)"; \
 	zip -Xq "$$tmp/$(ZIP)" $(ARCHIVE_FILES); \
 	cd "$$tmp"; zip -Xq "$(ZIP)" "$(NAME).$(EXT)"; \
-	shasum -a 256 "$(ZIP)" > checksums.txt; \
+	$(SHA256) "$(ZIP)" > checksums.txt; \
 	mv "$(ZIP)" checksums.txt "$$out/"
+
+# Assemble the release manifest only after every required target is present.
+store-checksums:
+	@$(stage); cd "$$out"; \
+	for os in darwin linux windows; do \
+		for arch in amd64 arm64; do \
+			$(SHA256) "$(NAME)_$(VERSION)_$${os}_$${arch}.zip" >> "$$tmp/checksums.txt"; \
+		done; \
+	done; \
+	mv "$$tmp/checksums.txt" checksums.txt
+
+version:
+	@echo "$(VERSION)"
 
 test:
 	go test -race ./...
