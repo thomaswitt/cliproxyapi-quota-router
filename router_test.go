@@ -48,7 +48,7 @@ func TestHostProxyCallbackLifecycle(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("switched host proxy left an in-flight quota read running")
 	}
-	r.record(ctx, "account", &sample{12, later, now}, nil, now)
+	r.record(ctx, "account", &quotaWindows{Weekly: &sample{12, later, now}}, nil, now)
 	if r.readings["account"].Current != nil {
 		t.Fatal("accepted a sample from the obsolete route")
 	}
@@ -98,7 +98,7 @@ func TestManualQuotaRefreshScheduling(t *testing.T) {
 	refresh(claude, now, 1, 1)
 	refresh(claude, now.Add(time.Hour), 0, 2) // in flight even if a request is slow
 	<-r.wake
-	r.record(t.Context(), "a", &sample{25, now.Add(time.Hour), now}, nil, now)
+	r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{25, now.Add(time.Hour), now}}, nil, now)
 	refresh(claude, now.Add(manualRefreshInterval-time.Nanosecond), 0, 2)
 	select {
 	case <-r.wake:
@@ -130,7 +130,7 @@ func TestManualRateLimitSurvivesPassiveReadingAndConfigReload(t *testing.T) {
 	r.setHostProxyLocked(&proxy)
 	r.record(t.Context(), "a", nil, &quotaBackoff{time.Hour}, now)
 	o := r.readings["a"]
-	applySample(&o, &sample{10, now.Add(24 * time.Hour), now}, "passive")
+	applyQuotaWindows(&o, quotaWindows{Weekly: &sample{10, now.Add(24 * time.Hour), now}}, "passive")
 	r.readings["a"] = o
 	r.setHostProxyLocked(nil)
 	r.setHostProxyLocked(&proxy)
@@ -221,7 +221,7 @@ func TestReserveAndExhaustedQuotaMessages(t *testing.T) {
 	} {
 		r := newRouter()
 		r.config.Accounts = map[string]rule{"a": tc.policy}
-		r.record(t.Context(), "a", &sample{tc.used, reset, now}, nil, now)
+		r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{tc.used, reset, now}}, nil, now)
 		got := r.intercept("R", "a", "opus", now).(map[string]any)
 		var payload struct{ Error struct{ Message string } }
 		if err := json.Unmarshal(got["ResponseBody"].([]byte), &payload); err != nil || got["StatusCode"] != 429 || payload.Error.Message != tc.message {
@@ -267,7 +267,7 @@ func TestRaceAtCutoff(t *testing.T) {
 	r := newRouter()
 	now := time.Now()
 	r.config.Accounts = map[string]rule{"a": {Limit: ptr(20)}}
-	r.record(t.Context(), "a", &sample{20, now.Add(time.Hour), now}, nil, now)
+	r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{20, now.Add(time.Hour), now}}, nil, now)
 	var wg sync.WaitGroup
 	for i := range 50 {
 		wg.Add(1)

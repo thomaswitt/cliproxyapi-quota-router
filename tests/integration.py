@@ -33,7 +33,13 @@ CONFIG = "/v8/management/config/plugins/configs/" + PLUGIN
 
 class Provider(BaseHTTPRequestHandler):
     samples: ClassVar[dict[str, int]] = {"personal": 20, "team": 10, "engineering": 36}
+    five_hour_used: ClassVar[dict[str, int]] = {
+        "personal": 3,
+        "team": 55,
+        "engineering": 100,
+    }
     reset = int(time.time()) + 4 * 86400
+    five_hour_reset = int(time.time()) + 2 * 3600
     hits: ClassVar[list[str]] = []
     quota_reads: ClassVar[list[tuple[str, bool]]] = []
     rate_limited: ClassVar[set[str]] = set()
@@ -43,8 +49,8 @@ class Provider(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def reply(self, body, kind="application/json", headers=None):
-        self.send_response(200)
+    def reply(self, body, kind="application/json", headers=None, status=200):
+        self.send_response(status)
         self.send_header("Content-Type", kind)
         for key, value in (headers or {}).items():
             self.send_header(key, value)
@@ -65,16 +71,27 @@ class Provider(BaseHTTPRequestHandler):
         if path == "/claude":
             iso = datetime.fromtimestamp(self.reset, UTC).isoformat()
             result = {
-                "seven_day": {"utilization": self.samples[name], "resets_at": iso}
+                "five_hour": {
+                    "utilization": self.five_hour_used[name],
+                    "resets_at": datetime.fromtimestamp(
+                        self.five_hour_reset, UTC
+                    ).isoformat(),
+                },
+                "seven_day": {"utilization": self.samples[name], "resets_at": iso},
             }
         elif path == "/codex" and self.headers.get("ChatGPT-Account-Id") == name:
             result = {
                 "rate_limit": {
+                    "primary_window": {
+                        "limit_window_seconds": 18000,
+                        "used_percent": self.five_hour_used[name],
+                        "reset_at": self.five_hour_reset,
+                    },
                     "secondary_window": {
                         "limit_window_seconds": 604800,
                         "used_percent": self.samples[name],
                         "reset_at": self.reset,
-                    }
+                    },
                 }
             }
         else:
@@ -98,10 +115,36 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.hits.append(name)
-        weekly_headers = {
+        quota_headers = {
+            "anthropic-ratelimit-unified-5h-utilization": str(
+                self.five_hour_used[name] / 100
+            ),
+            "anthropic-ratelimit-unified-5h-reset": str(self.five_hour_reset),
             "anthropic-ratelimit-unified-7d-utilization": str(self.samples[name] / 100),
             "anthropic-ratelimit-unified-7d-reset": str(self.reset),
         }
+        if self.five_hour_used[name] >= 100:
+            quota_headers.update(
+                {
+                    "anthropic-ratelimit-unified-status": "rejected",
+                    "anthropic-ratelimit-unified-5h-status": "rejected",
+                    "anthropic-ratelimit-unified-7d-status": "allowed",
+                }
+            )
+            self.reply(
+                json.dumps(
+                    {
+                        "type": "error",
+                        "error": {
+                            "type": "rate_limit_error",
+                            "message": "5h window exhausted",
+                        },
+                    }
+                ),
+                headers=quota_headers,
+                status=429,
+            )
+            return
         msg = {
             "id": "msg_fixture",
             "type": "message",
@@ -147,10 +190,10 @@ class Provider(BaseHTTPRequestHandler):
                     for event, data in events
                 ),
                 "text/event-stream",
-                weekly_headers,
+                quota_headers,
             )
         else:
-            self.reply(json.dumps(msg), headers=weekly_headers)
+            self.reply(json.dumps(msg), headers=quota_headers)
 
 
 def eventually(check):
@@ -348,6 +391,20 @@ def run(source, folder, serve):
     def used(account):
         return (status()[account]["sample"] or {}).get("used")
 
+    def assert_five_hour(account, expected_used, source):
+        row = eventually(
+            lambda: (
+                (r := status()[account])
+                and (r.get("five_hour") or {}).get("used") == expected_used
+                and r
+            )
+        )
+        assert row["five_hour_fresh"] and row["five_hour_source"] == source, row
+        assert (
+            datetime.fromisoformat(row["five_hour"]["reset"]).timestamp()
+            == Provider.five_hour_reset
+        )
+
     p = start()
     try:
         eventually(lambda: overview()["accounts"] == [])
@@ -361,13 +418,15 @@ def run(source, folder, serve):
         while time.monotonic() < until:
             api("/v8/management/credentials")
             assert all(
-                not row["sample"] and not row.get("error") for row in status().values()
+                not row["sample"] and not row["five_hour"] and not row.get("error")
+                for row in status().values()
             )
             time.sleep(0.3)
         assert not Provider.quota_reads, Provider.quota_reads
         assert json.loads(message())["content"][0]["text"] == "team"
         eventually(lambda: used("team.json") == 10)
         assert status()["team.json"]["sample_source"] == "passive"
+        assert_five_hour("team.json", 55, "passive")
         assert not Provider.quota_reads, (
             "ordinary unreserved traffic performed a quota probe"
         )
@@ -384,6 +443,7 @@ def run(source, folder, serve):
         assert refresh(account_id="personal.json")["scheduled"] == 0
         eventually(lambda: status()["personal.json"]["gate"] == "limit")
         assert status()["personal.json"]["sample_source"] == "manual"
+        assert_five_hour("personal.json", 3, "manual")
         assert Provider.quota_reads == [("personal", False)], Provider.quota_reads
 
         proxy_path = "/v8/management/config/requests/proxy-url"
@@ -396,6 +456,10 @@ def run(source, folder, serve):
         )
         assert refresh(provider="codex")["scheduled"] == 1
         eventually(lambda: used("engineering.json") == 36)
+        assert_five_hour("engineering.json", 100, "manual")
+        assert status()["engineering.json"]["gate"] == "", (
+            "the five-hour window was incorrectly used to enforce the weekly reserve"
+        )
         assert Provider.quota_reads == [("personal", False), ("engineering", True)]
         assert Provider.hits == ["team"], Provider.hits
         usage = eventually(
@@ -406,6 +470,7 @@ def run(source, folder, serve):
         ]
         assert usage["input_tokens"] == 4 and usage["output_tokens"] == 1
         assert usage["ttft_samples"] == 0 and usage["p95_ttft_ms"] is None
+        Provider.five_hour_used["team"] = 61
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             results = [
                 pool.submit(message, True, model) for model in (MODEL, SONNET, MODEL)
@@ -428,6 +493,8 @@ def run(source, folder, serve):
                 (team := status()["team.json"]) and not team["active"] and team["last"]
             )
         )
+        assert_five_hour("team.json", 61, "passive")
+        assert used("team.json") == 10
         # A peak stays visible for its second; a later idle second must return to zero.
         data = eventually(lambda: (d := overview()) and d["history"][-1] == 0 and d)
         assert not data["active_by_model"]
@@ -501,7 +568,8 @@ def run(source, folder, serve):
         p = start()
         eventually(lambda: len(status()) == 3)
         assert all(
-            not row["sample"] and not row.get("error") for row in status().values()
+            not row["sample"] and not row["five_hour"] and not row.get("error")
+            for row in status().values()
         )
         assert Provider.quota_reads == before_restart
         Provider.rate_limited.add("engineering")
@@ -545,8 +613,18 @@ def run(source, folder, serve):
             via_proxy == (name == "engineering")
             for name, via_proxy in Provider.quota_reads
         )
+        # A failed model request must report the exhausting window with weekly headroom.
+        # HTTP Dates only have whole-second precision; make this newer than the manual reading.
+        after_manual = int(time.time())
+        eventually(lambda: int(time.time()) > after_manual)
+        before_rejection = Provider.quota_reads.copy()
+        Provider.five_hour_used["personal"] = 100
+        assert b"team" in message()
+        assert_five_hour("personal.json", 100, "passive")
+        assert used("personal.json") == 10 and status()["personal.json"]["gate"] == ""
+        assert Provider.quota_reads == before_rejection
         print(
-            "PASS: zero automatic quota requests, scoped manual refresh, proxy precedence, double-click and Retry-After protection, Claude weekly usage from response headers, reserve fallback, stacked concurrency, SSE cleanup, restart, override and window replacement.",
+            "PASS: zero automatic quota requests, scoped manual refresh, independent five-hour and weekly windows, passive traffic updates, proxy precedence, double-click and Retry-After protection, reserve fallback, stacked concurrency, SSE cleanup, restart, override and window replacement.",
             flush=True,
         )
         if serve:

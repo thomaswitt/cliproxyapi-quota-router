@@ -195,9 +195,9 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if !monitored {
 		return
 	}
-	if s := weeklyResponseSample(a.Provider, u.ResponseHeaders, u.RequestedAt, now); s != nil {
+	if windows := responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now); windows.Weekly != nil || windows.FiveHour != nil {
 		o := r.readings[u.AuthID]
-		applySample(&o, s, "passive")
+		applyQuotaWindows(&o, windows, "passive")
 		r.readings[u.AuthID] = o
 	}
 	if !u.Generate {

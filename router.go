@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.4"
+const pluginVersion = "0.2.5"
 const manualRefreshInterval = 30 * time.Second
 
 type rule struct {
@@ -57,12 +57,15 @@ type account struct {
 	Models      []string  `json:"models"`
 }
 type observation struct {
-	Current      *sample   `json:"sample"`
-	Previous     *sample   `json:"previous,omitempty"`
-	Error        string    `json:"error,omitempty"`
-	SampleSource string    `json:"sample_source,omitempty"`
-	RefreshAfter time.Time `json:"refresh_after,omitzero"`
-	Refreshing   bool      `json:"refreshing,omitempty"`
+	Current          *sample        `json:"sample"`
+	FiveHour         *sessionSample `json:"five_hour"`
+	FiveHourSource   string         `json:"five_hour_source,omitempty"`
+	FiveHourAbsentAt time.Time      `json:"five_hour_absent_at,omitzero"`
+	Previous         *sample        `json:"previous,omitempty"`
+	Error            string         `json:"error,omitempty"`
+	SampleSource     string         `json:"sample_source,omitempty"`
+	RefreshAfter     time.Time      `json:"refresh_after,omitzero"`
+	Refreshing       bool           `json:"refreshing,omitempty"`
 }
 type hit struct {
 	Model string    `json:"model"`
@@ -72,13 +75,14 @@ type attempt struct{ ID, Model, chartModel string }
 type row struct {
 	account
 	observation
-	Policy   rule           `json:"policy"`
-	Active   map[string]int `json:"active"`
-	Usage    usageStats     `json:"usage"`
-	Last     *hit           `json:"last,omitempty"`
-	Fresh    bool           `json:"fresh"`
-	Override bool           `json:"override"`
-	Gate     string         `json:"gate"`
+	Policy        rule           `json:"policy"`
+	Active        map[string]int `json:"active"`
+	Usage         usageStats     `json:"usage"`
+	Last          *hit           `json:"last,omitempty"`
+	Fresh         bool           `json:"fresh"`
+	FiveHourFresh bool           `json:"five_hour_fresh"`
+	Override      bool           `json:"override"`
+	Gate          string         `json:"gate"`
 }
 type router struct {
 	mu              sync.RWMutex
@@ -320,7 +324,7 @@ func (r *router) runRequestedRefresh(ctx context.Context) {
 	close(jobs)
 	workers.Wait()
 }
-func (r *router) record(ctx context.Context, id string, s *sample, err error, now time.Time) {
+func (r *router) record(ctx context.Context, id string, windows *quotaWindows, err error, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
@@ -329,6 +333,9 @@ func (r *router) record(ctx context.Context, id string, s *sample, err error, no
 	o := r.readings[id]
 	o.Refreshing = false
 	o.RefreshAfter = now.Add(manualRefreshInterval)
+	if windows != nil {
+		applyQuotaWindows(&o, *windows, "manual")
+	}
 	if err != nil {
 		o.Error = err.Error()
 		// Absence of the weekly window supersedes an older successful reading.
@@ -340,27 +347,61 @@ func (r *router) record(ctx context.Context, id string, s *sample, err error, no
 		if errors.As(err, &backoff) && backoff.delay > manualRefreshInterval {
 			o.RefreshAfter = now.Add(backoff.delay)
 		}
-	} else {
-		applySample(&o, s, "manual")
 	}
 	r.readings[id] = o
 }
 
-func applySample(o *observation, s *sample, source string) {
-	if s == nil || o.Current != nil && s.At.Before(o.Current.At) {
-		return
+func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
+	if newerSample(o.Current, windows.Weekly) {
+		if o.Current != nil && !o.Current.Reset.Equal(windows.Weekly.Reset) {
+			o.Previous = o.Current
+		}
+		o.Current, o.SampleSource, o.Error = windows.Weekly, source, ""
+	}
+	if s := windows.FiveHour; s != nil && s.At.After(o.FiveHourAbsentAt) {
+		if merged := mergeSession(o.FiveHour, s); merged != o.FiveHour {
+			o.FiveHour, o.FiveHourSource, o.FiveHourAbsentAt = merged, source, time.Time{}
+		}
+	}
+	if absent := windows.FiveHourAbsentAt; absent.After(o.FiveHourAbsentAt) && (o.FiveHour == nil || !absent.Before(o.FiveHour.At)) {
+		o.FiveHour, o.FiveHourSource, o.FiveHourAbsentAt = nil, "", absent
+	}
+}
+
+func mergeSession(prev, next *sessionSample) *sessionSample {
+	if prev == nil || next.At.After(prev.At) {
+		return next
+	}
+	if next.At.Before(prev.At) || next.Reset.Before(prev.Reset) {
+		return prev
+	}
+	if next.Reset.After(prev.Reset) {
+		return next
+	}
+	// For the same observation and reset, keep the highest measured usage and
+	// any explicit rejection. Published samples may still be read by overview.
+	best := prev
+	if next.Used != nil && (prev.Used == nil || *next.Used > *prev.Used) {
+		best = next
+	}
+	if !best.Rejected && (next.Rejected || prev.Rejected) {
+		merged := *best
+		merged.Rejected = true
+		return &merged
+	}
+	return best
+}
+
+func newerSample(prev, s *sample) bool {
+	if s == nil || prev != nil && s.At.Before(prev.At) {
+		return false
 	}
 	// Provider timestamps may have only second precision. Keep the more
 	// conservative reading when two responses describe the same instant.
-	if prev := o.Current; prev != nil && s.At.Equal(prev.At) && (s.Reset.Before(prev.Reset) || s.Reset.Equal(prev.Reset) && s.Used < prev.Used) {
-		return
+	if prev != nil && s.At.Equal(prev.At) && (s.Reset.Before(prev.Reset) || s.Reset.Equal(prev.Reset) && s.Used < prev.Used) {
+		return false
 	}
-	if o.Current != nil && !o.Current.Reset.Equal(s.Reset) {
-		o.Previous = o.Current
-	}
-	o.Current = s
-	o.SampleSource = source
-	o.Error = ""
+	return true
 }
 
 func decision(p rule, s *sample, now time.Time) (string, bool) {
@@ -492,6 +533,7 @@ func (r *router) overview(now time.Time) any {
 		rr := row{account: a, observation: r.readings[id], Policy: r.config.Accounts[id], Active: map[string]int{}}
 		rr.Usage = r.usage[id].stats(now)
 		rr.Fresh = rr.Current.fresh(now)
+		rr.FiveHourFresh = rr.FiveHour != nil && now.Before(rr.FiveHour.At.Add(sampleTTL)) && now.Before(rr.FiveHour.Reset)
 		rr.Gate, rr.Override = decision(rr.Policy, rr.Current, now)
 		for _, running := range r.active {
 			if running.ID == id {

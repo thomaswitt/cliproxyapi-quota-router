@@ -4,14 +4,16 @@ const plugin = "weekly-quota-router";
 const api = "/v0/management/plugins/" + plugin;
 const configPath = "/v8/management/config/plugins/configs/" + plugin;
 const number = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2 });
-const date = (value) =>
+const date = (value, showSeconds = false) =>
   new Date(value).toLocaleString("en-GB", {
     day: "2-digit",
     month: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
+    second: showSeconds ? "2-digit" : undefined,
   });
 const pct = (n) => number.format(n) + "%";
+const minute = 60_000;
 // The persisted rule is a usage cap. Keep the edit form in remaining-quota units.
 const complement = (n) => Number((100 - n).toFixed(12));
 let key = "",
@@ -56,41 +58,48 @@ async function request(path, options = {}) {
   }
   return res;
 }
-function blockedReason(a, now) {
+function activeCooldowns(a, now) {
+  return (a.cooldowns || []).filter((c) => Date.parse(c.retry_at) > now);
+}
+
+function blockedReason(a, now, cooldowns = activeCooldowns(a, now)) {
   if (a.disabled) return "Disabled";
   if (a.requiresSignIn) return "Sign-in required";
   if (a.gate === "limit")
     return a.override || a.policy.limit === 100
       ? "Weekly quota exhausted"
       : "Weekly reserve reached";
-  if (a.gate === "unknown") return "Waiting for quota";
-  const cooldowns = (a.cooldowns || []).filter(
-    (c) => Date.parse(c.retry_at) > now,
-  );
-  const credentialReset = Math.max(
-    ...cooldowns
-      .filter((c) => c.scope === "credential")
-      .map((c) => Date.parse(c.retry_at)),
-  );
-  if (credentialReset > now) return "Cooling until " + date(credentialReset);
-  if (
-    a.models?.length &&
-    a.models.every((m) =>
-      cooldowns.some((c) => c.scope === "model" && c.model_key === m),
-    )
-  ) {
-    return "All models cooling down";
+  if (a.gate === "unknown") return "Waiting for weekly quota";
+  const session = a.five_hour;
+  const sessionReached = session && (session.rejected || session.used >= 100);
+  const credential = cooldowns.find((c) => c.scope === "credential");
+  if (credential) {
+    const retry = Date.parse(credential.retry_at);
+    const grace = retry - Date.parse(session?.reset);
+    const quotaCooldown = ["quota", "credential_quota"].includes(credential.reason);
+    // The host can add a short grace period to the provider's window reset.
+    if (sessionReached && quotaCooldown && grace >= 0 && grace <= minute)
+      return "5-hour limit reached · retry " + date(retry, true);
+    return "Cooling until " + date(retry, true);
   }
-  if (a.unavailable || !a.cooldowns) {
+  const modelCooldowns = cooldowns.filter((c) => c.scope === "model");
+  if (a.models?.length && a.models.every((m) => modelCooldowns.some((c) => c.model_key === m))) {
+    const retries = modelCooldowns.filter((c) => a.models.includes(c.model_key));
+    const earliest = Math.min(...retries.map((c) => Date.parse(c.retry_at)));
+    return "All models cooling · first retry " + date(earliest, true);
+  }
+  // The host can report an aggregate retry time for a subset of models.
+  if (!(a.models?.length && modelCooldowns.length) && (a.unavailable || !a.cooldowns)) {
     if (Date.parse(a.next_retry_after) > now)
-      return "Cooling until " + date(a.next_retry_after);
+      return "Cooling until " + date(a.next_retry_after, true);
     if (a.unavailable) return "Provider unavailable";
   }
+  if (sessionReached && Date.parse(session.reset) > now)
+    return "5-hour limit reached · resets " + date(session.reset);
   return "";
 }
 
-function routeOrder(accounts) {
-  const now = Date.now();
+function routeOrder(accounts, now = Date.now()) {
   const routes = accounts.map((account) => ({
     account,
     count: Object.values(account.active).reduce((sum, n) => sum + n, 0),
@@ -320,6 +329,51 @@ function canRefreshQuota(account) {
   return !account.disabled && !account.refreshing && !waiting;
 }
 
+function timeUntil(reset, now) {
+  const minutes = Math.ceil((reset - now) / minute);
+  if (minutes < 60) return minutes + "m";
+  const hours = Math.floor(minutes / 60);
+  if (hours >= 24) return Math.floor(hours / 24) + "d" + (hours % 24 ? " " + hours % 24 + "h" : "");
+  return hours + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
+}
+
+function quotaWindow(title, sample, source, fresh, now, reserve = null, missing = "No reading yet") {
+  const cell = el("div", undefined, "quotaWindow");
+  cell.append(el("div", title, "cellTitle"));
+  if (!sample) {
+    cell.append(el("small", missing));
+    return cell;
+  }
+  const reset = Date.parse(sample.reset);
+  if (reset <= now) {
+    cell.append(el("b", "Awaiting new window"), el("small", "Last window ended " + date(reset)));
+    return cell;
+  }
+  if (sample.used == null) {
+    cell.append(el("b", "Limit reached", "warn"));
+  } else {
+    const left = complement(sample.used);
+    const balance = left > 0 && left < 0.01 ? "<0.01%" : pct(left);
+    cell.append(el("b", balance + " left", left === 0 || sample.rejected ? "num warn" : "num"));
+    const meter = el("div", undefined, "meter"), bar = el("i");
+    bar.style.width = left + "%";
+    meter.append(bar);
+    if (reserve != null) {
+      const mark = el("em");
+      mark.style.left = "clamp(0px," + reserve + "%,calc(100% - 2px))";
+      mark.title = "Reserve " + pct(reserve);
+      meter.append(mark);
+    }
+    cell.append(meter);
+  }
+  cell.append(
+    el("small", "Resets " + date(reset) + " · in " + timeUntil(reset, now)),
+    el("small", (fresh ? "Updated " : "Stale · ") + date(sample.at) +
+      (source === "passive" ? " · from traffic" : ""), fresh ? "" : "warn"),
+  );
+  return cell;
+}
+
 async function refreshQuotas(scope) {
   const res = await request(api + "/refresh", {
     method: "POST",
@@ -353,6 +407,7 @@ byId("providers").onkeydown = (e) => {
 
 function draw() {
   drawTabs();
+  const now = Date.now();
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
   const refresh = byId("refresh");
@@ -360,7 +415,7 @@ function draw() {
     ? "Refresh all quotas"
     : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
   refresh.disabled = !visible.some(canRefreshQuota);
-  const routes = routeOrder(visible);
+  const routes = routeOrder(visible, now);
   const activeByModel =
     provider === "all"
       ? snapshot.active_by_model
@@ -439,33 +494,16 @@ function draw() {
       identity.append(
         el("small", "Last success " + date(a.last.at) + " · " + a.last.model),
       );
-    const q = el("div");
-    q.append(el("div", "Weekly quota", "cellTitle"));
-    if (a.sample) {
-      q.append(el("b", pct(100 - a.sample.used) + " left", "num"));
-      const meter = el("div", undefined, "meter"),
-        bar = el("i");
-      bar.style.width = 100 - a.sample.used + "%";
-      meter.append(bar);
-      if (a.policy.limit != null) {
-        const mark = el("em");
-        mark.style.left =
-          "clamp(0px," + (100 - a.policy.limit) + "%,calc(100% - 2px))";
-        mark.title = "Reserve " + pct(100 - a.policy.limit);
-        meter.append(mark);
-      }
-      q.append(
-        meter,
-        el("small", "Reset " + date(a.sample.reset)),
-        el(
-          "small",
-          (a.fresh ? "Updated " : "Stale · ") + date(a.sample.at) +
-            (a.sample_source === "passive" ? " · from traffic" : ""),
-          a.fresh ? "" : "warn",
-        ),
-      );
-    } else q.append(el("span", a.error || "No quota reading yet", "sub"));
-    if (a.error && a.sample) q.append(el("small", a.error, "warn"));
+    const q = el("div", undefined, "quotaCell");
+    const windows = el("div", undefined, "quotaPair");
+    windows.append(
+      quotaWindow("5-hour limit", a.five_hour, a.five_hour_source, a.five_hour_fresh, now,
+        null, a.five_hour_absent_at ? "No window reported" : "No reading yet"),
+      quotaWindow("Weekly quota", a.sample, a.sample_source, a.fresh, now,
+        a.policy.limit == null ? null : complement(a.policy.limit)),
+    );
+    q.append(windows);
+    if (a.error) q.append(el("small", a.error, "warn"));
     if (!a.disabled) {
       const readQuota = button(
         a.refreshing ? "Refreshing…" : "Refresh quota",
@@ -538,6 +576,11 @@ function draw() {
     );
     if (blocked && count)
       routing.append(el("small", blocked + " for new requests", "warn"));
+    const cooldowns = activeCooldowns(a, now);
+    if (!cooldowns.some((c) => c.scope === "credential")) {
+      for (const c of cooldowns.filter((c) => c.scope === "model"))
+        routing.append(el("small", c.model_key + " cooling until " + date(c.retry_at, true), "warn"));
+    }
     row.append(identity, q, controls, routing);
     if (a.usage) row.append(usageDetails(a.usage, expanded.has(a.id)));
     content.append(row);
@@ -633,6 +676,74 @@ function drawTimeline(orderedAccounts) {
   );
   byId("timeline").replaceChildren(fragment);
 }
+
+// The host retains response headers across plugin reloads, including model-specific 429s.
+function hostFiveHour(provider, observation, now) {
+  const at = Date.parse(observation?.observed_at);
+  if (!Number.isFinite(at) || at > now || !observation.signals) return null;
+  const headers = new Headers(observation.signals);
+  const numeric = (name) => {
+    const raw = headers.get(name);
+    return raw ? Number(raw) : NaN;
+  };
+  let used, reset;
+  let rejected = false;
+  if (provider === "claude") {
+    const prefix = "anthropic-ratelimit-unified-5h-";
+    rejected = headers.get(prefix + "status") === "rejected";
+    used = rejected && !headers.has(prefix + "utilization") ? null : numeric(prefix + "utilization") * 100;
+    reset = numeric(prefix + "reset") * 1000;
+  } else if (provider === "codex") {
+    const prefix = ["x-codex-primary-", "x-codex-secondary-"].find(
+      (p) => headers.get(p + "window-minutes") === "300",
+    );
+    if (!prefix) return null;
+    used = numeric(prefix + "used-percent");
+    reset = headers.has(prefix + "reset-at")
+      ? numeric(prefix + "reset-at") * 1000
+      : at + numeric(prefix + "reset-after-seconds") * 1000;
+  } else return null;
+  if (used !== null && (!Number.isFinite(used) || used < 0)) return null;
+  if (!Number.isFinite(reset) || reset <= at || reset > at + 301 * minute) return null;
+  return {
+    used: used === null ? null : Math.min(100, used),
+    rejected,
+    reset: new Date(reset).toISOString(),
+    at: observation.observed_at,
+  };
+}
+
+function latestFiveHour(current, next) {
+  if (!current) return next;
+  const byTime = Date.parse(next.at) - Date.parse(current.at);
+  if (byTime) return byTime > 0 ? next : current;
+  const byReset = Date.parse(next.reset) - Date.parse(current.reset);
+  if (byReset) return byReset > 0 ? next : current;
+  // Tied snapshots may carry the utilization and rejection in separate records.
+  const best = (next.used ?? -1) > (current.used ?? -1) ? next : current;
+  return !best.rejected && (next.rejected || current.rejected) ? { ...best, rejected: true } : best;
+}
+
+function mergeFiveHour(account, file, now) {
+  let sample = account.five_hour;
+  let source = account.five_hour_source;
+  const absentAt = Date.parse(account.five_hour_absent_at);
+  for (const obs of [file?.quota, ...Object.values(file?.model_quotas || {})]) {
+    const candidate = hostFiveHour(account.provider, obs, now);
+    if (!candidate) continue;
+    if (Date.parse(candidate.at) <= absentAt) continue;
+    const next = latestFiveHour(sample, candidate);
+    if (sample !== next) {
+      sample = next;
+      source = "passive";
+    }
+  }
+  return {
+    five_hour: sample,
+    five_hour_source: source,
+    five_hour_fresh: !!sample && now < Date.parse(sample.reset) && now < Date.parse(sample.at) + 5 * minute,
+  };
+}
 async function load() {
   if (!key || loading || writing) return;
   loading = true;
@@ -644,10 +755,12 @@ async function load() {
     const data = await status.json(),
       native = await credentials.json();
     const byAuth = new Map((native.files || []).map((f) => [f.id, f]));
+    const now = Date.now();
     rows = data.accounts.map((a) => {
       const f = byAuth.get(a.id);
       return {
         ...a,
+        ...mergeFiveHour(a, f, now),
         cooldowns: f?.cooldowns,
         requiresSignIn: f?.requires_sign_in,
         unavailable: f?.unavailable ?? a.unavailable,

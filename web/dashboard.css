@@ -142,8 +142,8 @@ a {
 .row {
   display: grid;
   grid-template-columns:
-    minmax(180px, 1.1fr) minmax(170px, 1fr) minmax(155px, 0.82fr)
-    minmax(135px, 0.85fr);
+    minmax(165px, 1fr) minmax(210px, 1.65fr) minmax(135px, 0.73fr)
+    minmax(145px, 0.86fr);
   gap: 22px;
   align-items: start;
   padding: 19px;
@@ -171,6 +171,17 @@ small {
 }
 .num {
   font-variant-numeric: tabular-nums;
+}
+.quotaPair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 135px), 1fr));
+  gap: 12px 18px;
+}
+.quotaCell > button {
+  margin-top: 8px;
+}
+.row small {
+  overflow-wrap: anywhere;
 }
 .ok {
   color: var(--green);

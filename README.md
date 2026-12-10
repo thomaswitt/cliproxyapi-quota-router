@@ -50,9 +50,11 @@ plugins:
 
 Click **Weekly reserve** on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Use reserve this week** unlocks the rest of the allowance until the provider’s weekly reset. **Restore reserve** ends the override immediately.
 
-The dashboard uses weekly quota headers from ordinary Claude and Codex responses when available. Only a **Refresh quota** click contacts the provider’s quota endpoint. Refresh one account, the selected provider, or all accounts. A 429 pauses manual refreshes for that account until the displayed time. Trying again then takes another click.
+Each connection shows the remaining five-hour and weekly allowances and when each window resets. The five-hour balance explains how an account can run out while it still has weekly quota. The reserve applies only to the weekly allowance.
 
-After startup or a quiet period, a reserved account may show **Waiting for quota**. Click **Refresh quota** on that account to resume routing if enough quota remains. Reserve decisions require a reading from the current weekly window that is less than five minutes old. Usage from other clients, in-flight requests and reporting delays can take the balance below the reserve.
+The dashboard uses quota headers from ordinary Claude and Codex responses when available. Only a **Refresh quota** click contacts the provider’s quota endpoint. Refresh one account, the selected provider, or all accounts. A 429 pauses manual refreshes for that account until the displayed time. Trying again then takes another click.
+
+After startup or a quiet period, a reserved account may show **Waiting for weekly quota**. Click **Refresh quota** on that account to resume routing if enough quota remains. Reserve decisions require a reading from the current weekly window that is less than five minutes old. Usage from other clients, in-flight requests and reporting delays can take the balance below the reserve.
 
 Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 
