@@ -1,6 +1,7 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
 Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.18 [--serve]
-Both test builds replace only the fixed upstream URLs with our loopback fixture.
+The host and plugin use loopback upstreams. The plugin's manual double-click
+cooldown is shortened in the test build.
 """
 
 import argparse
@@ -36,15 +37,18 @@ class Provider(BaseHTTPRequestHandler):
     reset = int(time.time()) + 4 * 86400
     hits: ClassVar[list[str]] = []
     quota_reads: ClassVar[list[tuple[str, bool]]] = []
+    rate_limited: ClassVar[set[str]] = set()
     release = threading.Event()
     entered = threading.Event()
 
     def log_message(self, *_):
         pass
 
-    def reply(self, body, kind="application/json"):
+    def reply(self, body, kind="application/json", headers=None):
         self.send_response(200)
         self.send_header("Content-Type", kind)
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         try:
             self.wfile.write(body.encode())
@@ -77,6 +81,11 @@ class Provider(BaseHTTPRequestHandler):
         else:
             return self.send_error(404)
         self.quota_reads.append((name, via_proxy))
+        if name in self.rate_limited:
+            self.send_response(429)
+            self.send_header("Retry-After", "3600")
+            self.end_headers()
+            return
         self.reply(json.dumps(result))
 
     def do_POST(self):
@@ -90,6 +99,10 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.hits.append(name)
+        weekly_headers = {
+            "anthropic-ratelimit-unified-7d-utilization": str(self.samples[name] / 100),
+            "anthropic-ratelimit-unified-7d-reset": str(self.reset),
+        }
         msg = {
             "id": "msg_fixture",
             "type": "message",
@@ -135,9 +148,10 @@ class Provider(BaseHTTPRequestHandler):
                     for event, data in events
                 ),
                 "text/event-stream",
+                weekly_headers,
             )
         else:
-            self.reply(json.dumps(msg))
+            self.reply(json.dumps(msg), headers=weekly_headers)
 
 
 def eventually(check):
@@ -204,7 +218,13 @@ def run(source, folder, serve):
             ROOT / "quota.go": [
                 ("https://api.anthropic.com/api/oauth/usage", base + "/claude"),
                 ("https://chatgpt.com/backend-api/wham/usage", base + "/codex"),
-            ]
+            ],
+            ROOT / "router.go": [
+                (
+                    "manualRefreshInterval = 30 * time.Second",
+                    "manualRefreshInterval = 2 * time.Second",
+                )
+            ],
         },
         lib,
         ".",
@@ -212,19 +232,22 @@ def run(source, folder, serve):
     )
     auth = folder / "auth"
     auth.mkdir()
-    for name in Provider.samples:
-        (auth / (name + ".json")).write_text(
-            json.dumps(
-                {
-                    "type": "codex" if name == "engineering" else "claude",
-                    "email": name + "@example.invalid",
-                    "priority": 10 if name == "personal" else 1,
-                    "access_token": "fixture-" + name,
-                    **({"proxy_url": "direct"} if name != "engineering" else {}),
-                    "account_id": name,
-                }
+
+    def add_accounts():
+        for name in Provider.samples:
+            (auth / (name + ".json")).write_text(
+                json.dumps(
+                    {
+                        "type": "codex" if name == "engineering" else "claude",
+                        "email": name + "@example.invalid",
+                        "priority": 10 if name == "personal" else 1,
+                        "access_token": "fixture-" + name,
+                        **({"proxy_url": "direct"} if name != "engineering" else {}),
+                        "account_id": name,
+                    }
+                )
             )
-        )
+
     broken_proxy = socket()
     broken_proxy.bind(("127.0.0.1", 0))  # Keep the port reserved without a listener.
     with socket() as probe:
@@ -320,31 +343,61 @@ def run(source, folder, serve):
         config["accounts"]["personal.json"] = policy
         api(CONFIG, "PUT", config, headers={"If-Match": headers["ETag"]})
 
-    def refresh():
-        api(MANAGEMENT + "/refresh", "POST", {})
+    def refresh(**scope):
+        return json.loads(api(MANAGEMENT + "/refresh", "POST", scope)[0])
+
+    def used(account):
+        return (status()[account]["sample"] or {}).get("used")
 
     p = start()
     try:
-        eventually(lambda: status()["personal.json"]["gate"] == "limit")
-        engineering = eventually(
-            lambda: (row := status()["engineering.json"])
-            and (row["sample"] or row.get("error") == "Quota service is unreachable")
-            and row
+        eventually(lambda: overview()["accounts"] == [])
+        add_accounts()
+        eventually(lambda: len(status()) == 3)
+        # Cover the dashboard assets, its two read APIs and at least one five-second inventory tick.
+        assets = "/v0/resource/plugins/" + PLUGIN + "/"
+        for asset in ("overview", "dashboard.js", "dashboard.css"):
+            api(assets + asset)
+        until = time.monotonic() + 5.2
+        while time.monotonic() < until:
+            api("/v8/management/credentials")
+            assert all(
+                not row["sample"] and not row.get("error") for row in status().values()
+            )
+            time.sleep(0.3)
+        assert not Provider.quota_reads, Provider.quota_reads
+        assert json.loads(message())["content"][0]["text"] == "team"
+        eventually(lambda: used("team.json") == 10)
+        assert status()["team.json"]["sample_source"] == "passive"
+        assert not Provider.quota_reads, (
+            "ordinary unreserved traffic performed a quota probe"
         )
-        assert ("engineering", False) not in Provider.quota_reads, "global proxy was bypassed"
-        assert engineering["sample"] is None and engineering["gate"] == "unknown"
-        assert ("personal", False) in Provider.quota_reads
+
+        assert refresh(account_id="engineering.json")["scheduled"] == 1
+        eventually(
+            lambda: (
+                status()["engineering.json"].get("error")
+                == "Quota service is unreachable"
+            )
+        )
+        assert not Provider.quota_reads, "broken global proxy was bypassed"
+        assert refresh(account_id="personal.json")["scheduled"] == 1
+        assert refresh(account_id="personal.json")["scheduled"] == 0
+        eventually(lambda: status()["personal.json"]["gate"] == "limit")
+        assert status()["personal.json"]["sample_source"] == "manual"
+        assert Provider.quota_reads == [("personal", False)], Provider.quota_reads
 
         proxy_path = "/v8/management/config/requests/proxy-url"
         _, headers = api(proxy_path)
         api(proxy_path, "PUT", base, headers={"If-Match": headers["ETag"]})
-        refresh()
-        eventually(
-            lambda: (status()["engineering.json"]["sample"] or {}).get("used") == 36
+        time.sleep(2.2)
+        assert used("engineering.json") is None
+        assert Provider.quota_reads == [("personal", False)], (
+            "route change triggered a quota probe"
         )
-        assert ("engineering", True) in Provider.quota_reads
-        assert ("engineering", False) not in Provider.quota_reads
-        assert json.loads(message())["content"][0]["text"] == "team"
+        assert refresh(provider="codex")["scheduled"] == 1
+        eventually(lambda: used("engineering.json") == 36)
+        assert Provider.quota_reads == [("personal", False), ("engineering", True)]
         assert Provider.hits == ["team"], Provider.hits
         usage = eventually(
             lambda: (u := status()["team.json"]["usage"]) and u["success"] == 1 and u
@@ -420,14 +473,19 @@ def run(source, folder, serve):
         cancel.close()
         eventually(lambda: not status()["team.json"]["active"])
         Provider.release.set()
-        # A reserve edit must keep the host proxy usable for the next fresh quota read.
+        assert Provider.quota_reads == [("personal", False), ("engineering", True)], (
+            "model traffic performed a quota probe"
+        )
         rule({"limit": 19})
         eventually(lambda: status()["personal.json"]["policy"]["limit"] == 19)
         Provider.samples["engineering"] = 37
-        refresh()
-        eventually(
-            lambda: (status()["engineering.json"]["sample"] or {}).get("used") == 37
+        time.sleep(2.2)
+        assert used("engineering.json") == 36
+        assert Provider.quota_reads == [("personal", False), ("engineering", True)], (
+            "reserve edit triggered a quota probe"
         )
+        assert refresh(account_id="engineering.json")["scheduled"] == 1
+        eventually(lambda: used("engineering.json") == 37)
         reset = status()["personal.json"]["sample"]["reset"]
         old, headers = api(CONFIG)
         rule({"limit": 20, "override_until": reset})
@@ -439,15 +497,39 @@ def run(source, folder, serve):
         else:
             raise AssertionError("stale config write was accepted")
         assert b"personal" in message()
+        before_restart = Provider.quota_reads.copy()
         stop(p)
         p = start()
+        eventually(lambda: len(status()) == 3)
+        assert all(
+            not row["sample"] and not row.get("error") for row in status().values()
+        )
+        assert Provider.quota_reads == before_restart
+        Provider.rate_limited.add("engineering")
+        assert refresh()["scheduled"] == 3
         eventually(lambda: status()["personal.json"]["override"])
+        eventually(
+            lambda: (
+                status()["engineering.json"].get("error")
+                == "Quota service returned HTTP 429"
+            )
+        )
+        eventually(lambda: used("team.json") == 10)
+        after_click = Provider.quota_reads.copy()
+        assert sorted(after_click[len(before_restart) :]) == sorted(
+            [("engineering", True), ("personal", False), ("team", False)]
+        )
         rule({"limit": 20})
         eventually(lambda: status()["personal.json"]["gate"] == "limit")
         rule({"limit": 20, "override_until": reset})
         eventually(lambda: status()["personal.json"]["override"])
         Provider.reset += 3600
-        refresh()
+        time.sleep(2.2)
+        assert refresh(account_id="engineering.json")["scheduled"] == 0, (
+            "Retry-After was ignored"
+        )
+        # A real model response observes the new reset and expires the old one-week override.
+        assert b"personal" in message()
         eventually(
             lambda: (
                 status()["personal.json"]["gate"] == "limit"
@@ -455,15 +537,17 @@ def run(source, folder, serve):
             )
         )
         assert b"team" in message()
+        assert Provider.quota_reads == after_click
         Provider.samples["personal"] = 10
-        refresh()
+        assert refresh(provider="claude")["scheduled"] == 2
         eventually(lambda: status()["personal.json"]["gate"] == "")
         assert b"personal" in message()
         assert all(
-            via_proxy == (name == "engineering") for name, via_proxy in Provider.quota_reads
+            via_proxy == (name == "engineering")
+            for name, via_proxy in Provider.quota_reads
         )
         print(
-            "PASS: native hooks, global and account proxies, fresh quota after a reserve edit, Claude/Codex weekly samples, exact cutoff, fallback, stacked Opus/Sonnet concurrency, SSE cleanup, override, restart, revoke, window replacement and conflicting edits.",
+            "PASS: zero automatic quota requests, scoped manual refresh, proxy precedence, double-click and Retry-After protection, Claude weekly usage from response headers, reserve fallback, stacked concurrency, SSE cleanup, restart, override and window replacement.",
             flush=True,
         )
         if serve:

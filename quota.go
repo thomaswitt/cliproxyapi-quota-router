@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -188,14 +189,7 @@ func readProvider(ctx context.Context, provider string, c credential, endpoint, 
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		if resp.StatusCode == 429 {
-			delay := time.Minute
-			v := resp.Header.Get("Retry-After")
-			if n, e := strconv.ParseInt(v, 10, 32); e == nil && n > 0 {
-				delay = time.Duration(n) * time.Second
-			} else if date, e := http.ParseTime(v); e == nil && time.Until(date) > 0 {
-				delay = time.Until(date)
-			}
-			return nil, &quotaBackoff{delay}
+			return nil, &quotaBackoff{quotaRetryDelay(resp.Header.Get("Retry-After"), time.Now())}
 		}
 		return nil, fmt.Errorf("Quota service returned HTTP %d", resp.StatusCode)
 	}
@@ -204,6 +198,17 @@ func readProvider(ctx context.Context, provider string, c credential, endpoint, 
 		return nil, invalidQuota
 	}
 	return parseQuota(provider, raw, time.Now())
+}
+
+func quotaRetryDelay(header string, now time.Time) time.Duration {
+	header = strings.TrimSpace(header)
+	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil {
+		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
+	}
+	if date, err := http.ParseTime(header); err == nil {
+		return max(0, date.Sub(now))
+	}
+	return 15 * time.Minute
 }
 
 type quotaBackoff struct{ delay time.Duration }

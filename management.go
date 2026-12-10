@@ -3,7 +3,9 @@ package main
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -36,7 +38,10 @@ func webResponse(code int, contentType string, body []byte) any {
 	return map[string]any{"StatusCode": code, "Body": body, "Headers": headers}
 }
 func (r *router) management(raw []byte) (any, error) {
-	var q struct{ Path, Method string }
+	var q struct {
+		Path, Method string
+		Body         []byte
+	}
 	if err := decode(raw, &q); err != nil {
 		return nil, err
 	}
@@ -56,8 +61,41 @@ func (r *router) management(raw []byte) (any, error) {
 		}
 	}
 	if q.Method == "POST" && q.Path == "/v0/management"+management+"/refresh" {
-		r.refresh()
-		return webResponse(202, "application/json", []byte(`{"accepted":true}`)), nil
+		scope, err := parseRefreshScope(q.Body)
+		if err != nil {
+			return webResponse(http.StatusBadRequest, "text/plain", []byte(err.Error())), nil
+		}
+		result, err := r.requestRefresh(scope, time.Now())
+		if err != nil {
+			return webResponse(http.StatusServiceUnavailable, "text/plain", []byte(err.Error())), nil
+		}
+		status := http.StatusOK
+		if result.Scheduled > 0 {
+			status = http.StatusAccepted
+		}
+		b, err := json.Marshal(result)
+		return webResponse(status, "application/json", b), err
 	}
 	return webResponse(404, "text/plain", []byte("Not found")), nil
+}
+
+func parseRefreshScope(raw []byte) (refreshScope, error) {
+	if len(raw) == 0 {
+		return refreshScope{}, nil
+	}
+	var fields map[string]string
+	if err := json.Unmarshal(raw, &fields); err == nil && fields != nil {
+		if len(fields) == 0 {
+			return refreshScope{}, nil
+		}
+		if len(fields) == 1 {
+			if p := fields["provider"]; p == "claude" || p == "codex" {
+				return refreshScope{Provider: p}, nil
+			}
+			if id := fields["account_id"]; strings.TrimSpace(id) != "" {
+				return refreshScope{AccountID: id}, nil
+			}
+		}
+	}
+	return refreshScope{}, errors.New("Choose one account_id, one provider (claude or codex), or {} for all")
 }

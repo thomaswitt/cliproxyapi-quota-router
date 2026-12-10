@@ -314,6 +314,27 @@ function chooseTab(tab) {
   draw();
   tab.focus();
 }
+
+function canRefreshQuota(account) {
+  const waiting = Date.parse(account.refresh_after) > Date.now();
+  return !account.disabled && !account.refreshing && !waiting;
+}
+
+async function refreshQuotas(scope) {
+  const res = await request(api + "/refresh", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(scope),
+  });
+  const { scheduled } = await res.json();
+  notify(
+    scheduled
+      ? `Quota refresh requested for ${scheduled} ${scheduled === 1 ? "account" : "accounts"}.`
+      : "No accounts are ready to refresh.",
+  );
+  await load();
+}
+
 byId("providers").onclick = (e) => chooseTab(e.target.closest('[role="tab"]'));
 byId("providers").onkeydown = (e) => {
   const tabs = [...byId("providers").children],
@@ -334,6 +355,11 @@ function draw() {
   drawTabs();
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
+  const refresh = byId("refresh");
+  refresh.textContent = provider === "all"
+    ? "Refresh all quotas"
+    : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
+  refresh.disabled = !visible.some(canRefreshQuota);
   const routes = routeOrder(visible);
   const activeByModel =
     provider === "all"
@@ -433,12 +459,27 @@ function draw() {
         el("small", "Reset " + date(a.sample.reset)),
         el(
           "small",
-          (a.fresh ? "Updated " : "Stale · ") + date(a.sample.at),
+          (a.fresh ? "Updated " : "Stale · ") + date(a.sample.at) +
+            (a.sample_source === "passive" ? " · from traffic" : ""),
           a.fresh ? "" : "warn",
         ),
       );
-    } else q.append(el("span", a.error || "Awaiting first reading", "sub"));
+    } else q.append(el("span", a.error || "No quota reading yet", "sub"));
     if (a.error && a.sample) q.append(el("small", a.error, "warn"));
+    if (!a.disabled) {
+      const readQuota = button(
+        a.refreshing ? "Refreshing…" : "Refresh quota",
+        () => refreshQuotas({ account_id: a.id }),
+      );
+      readQuota.setAttribute("aria-label", "Refresh quota for " + label(a));
+      readQuota.disabled = !canRefreshQuota(a);
+      q.append(readQuota);
+      if (readQuota.disabled && !a.refreshing && a.refresh_after) {
+        const seconds = Math.ceil((Date.parse(a.refresh_after) - Date.now()) / 1000);
+        const when = seconds < 60 ? "in " + seconds + "s" : date(a.refresh_after);
+        q.append(el("small", "Refresh available " + when));
+      }
+    }
     const controls = el("div");
     controls.append(el("div", "Weekly reserve", "cellTitle"));
     const change = button(
@@ -712,9 +753,7 @@ byId("editForm").onsubmit = (e) => {
 };
 byId("refresh").onclick = async () => {
   try {
-    await request(api + "/refresh", { method: "POST" });
-    notify("Quota refresh requested.");
-    await load();
+    await refreshQuotas(provider === "all" ? {} : { provider });
   } catch (e) {
     notify(e.message);
   }

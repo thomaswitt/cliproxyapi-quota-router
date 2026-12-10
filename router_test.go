@@ -27,19 +27,19 @@ func TestHostProxyCallbackLifecycle(t *testing.T) {
 	}
 	now := time.Now()
 	later := now.Add(time.Hour)
-	r.readings["account"] = observation{Error: "Quota service is unreachable", NextRead: later}
-	r.readings["backoff"] = observation{Error: quotaRateLimited, NextRead: later}
+	r.readings["account"] = observation{Error: "Quota service is unreachable", RefreshAfter: later}
+	r.readings["backoff"] = observation{Error: quotaRateLimited, RefreshAfter: later}
 	static(`{"Host":{}}`)
 	if r.hostProxy != nil || r.overview(now).(map[string]any)["error"] == "" {
 		t.Fatal("missing host setting must leave quota polling pending")
 	}
 	static(`{"Host":{"ProxyURL":""}}`)
-	if r.hostProxy == nil || *r.hostProxy != "" || !r.readings["account"].NextRead.IsZero() || r.readings["backoff"].NextRead != later {
-		t.Fatal("explicit inheritance must refresh accounts and preserve provider backoff")
+	if r.hostProxy == nil || *r.hostProxy != "" || r.readings["account"].RefreshAfter != later || r.readings["backoff"].RefreshAfter != later {
+		t.Fatal("host settings must preserve manual refresh cooldowns")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	r.cancelScan = cancel
+	r.cancelRefresh = cancel
 	static(`{"Host":{"ProxyURL":""}}`)
 	if ctx.Err() != nil {
 		t.Fatal("duplicate callback interrupted the current quota read")
@@ -64,6 +64,108 @@ func TestHostProxyCallbackLifecycle(t *testing.T) {
 	static(`{"Host":{"ProxyURL":"direct"}}`)
 	if r.hostProxy != nil {
 		t.Fatal("late callback restored a stopped router's egress route")
+	}
+}
+
+func TestManualQuotaRefreshScheduling(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	proxy := ""
+	r := newRouter()
+	r.config.Enabled = true
+	r.inventory = map[string]account{
+		"a": {ID: "a", Provider: "claude"},
+		"b": {ID: "b", Provider: "codex"},
+		"c": {ID: "c", Provider: "claude", Disabled: true},
+	}
+	if _, err := r.requestRefresh(refreshScope{}, now); err == nil {
+		t.Fatal("scheduled a lookup before initialization")
+	}
+	r.inventoryReady = true
+	r.setHostProxyLocked(&proxy)
+	select {
+	case <-r.wake:
+		t.Fatal("initial proxy setup triggered a quota read")
+	default:
+	}
+	refresh := func(scope refreshScope, at time.Time, scheduled, skipped int) {
+		t.Helper()
+		got, err := r.requestRefresh(scope, at)
+		if err != nil || got != (refreshResult{true, scheduled, skipped}) {
+			t.Fatalf("got %+v, %v; want %d scheduled, %d skipped", got, err, scheduled, skipped)
+		}
+	}
+	claude := refreshScope{Provider: "claude"}
+	refresh(claude, now, 1, 1)
+	refresh(claude, now.Add(time.Hour), 0, 2) // in flight even if a request is slow
+	<-r.wake
+	r.record(t.Context(), "a", &sample{25, now.Add(time.Hour), now}, nil, now)
+	refresh(claude, now.Add(manualRefreshInterval-time.Nanosecond), 0, 2)
+	select {
+	case <-r.wake:
+		t.Fatal("a cooldown click queued a future lookup")
+	default:
+	}
+	refresh(claude, now.Add(manualRefreshInterval), 1, 1)
+	refresh(refreshScope{AccountID: "b"}, now, 1, 0)
+	refresh(refreshScope{}, now.Add(time.Hour), 0, 3)
+	<-r.wake
+	r.setHostProxyLocked(nil)
+	r.setHostProxyLocked(&proxy)
+	if r.readings["a"].Refreshing || r.readings["b"].Refreshing {
+		t.Fatal("reconfiguration retained an earlier click")
+	}
+	select {
+	case <-r.wake:
+		t.Fatal("reconfiguration triggered a quota read")
+	default:
+	}
+}
+
+func TestManualRateLimitSurvivesPassiveReadingAndConfigReload(t *testing.T) {
+	r := newRouter()
+	now := time.Unix(1_800_000_000, 0)
+	proxy := ""
+	r.config.Enabled, r.inventoryReady = true, true
+	r.inventory["a"] = account{ID: "a", Provider: "claude"}
+	r.setHostProxyLocked(&proxy)
+	r.record(t.Context(), "a", nil, &quotaBackoff{time.Hour}, now)
+	o := r.readings["a"]
+	applySample(&o, &sample{10, now.Add(24 * time.Hour), now}, "passive")
+	r.readings["a"] = o
+	r.setHostProxyLocked(nil)
+	r.setHostProxyLocked(&proxy)
+	if o.Error != "" || o.SampleSource != "passive" || o.RefreshAfter != now.Add(time.Hour) {
+		t.Fatal("a passive reading incorrectly altered the manual cooldown")
+	}
+	result, err := r.requestRefresh(refreshScope{}, now.Add(time.Hour-time.Second))
+	if err != nil || result.Scheduled != 0 {
+		t.Fatal(result, err)
+	}
+	select {
+	case <-r.wake:
+		t.Fatal("429 backoff queued an automatic retry")
+	default:
+	}
+	result, err = r.requestRefresh(refreshScope{}, now.Add(time.Hour))
+	if err != nil || result.Scheduled != 1 {
+		t.Fatal(result, err)
+	}
+}
+
+func TestRefreshScope(t *testing.T) {
+	for raw, expected := range map[string]refreshScope{
+		"": {}, "{}": {}, `{"account_id":"a.json"}`: {AccountID: "a.json"},
+		`{"provider":"codex"}`: {Provider: "codex"},
+	} {
+		got, err := parseRefreshScope([]byte(raw))
+		if err != nil || got != expected {
+			t.Fatal(raw, got, err)
+		}
+	}
+	for _, raw := range []string{"null", "{", `{"account":"a.json"}`, `{"account_id":""}`, `{"provider":"unknown"}`, `{"provider":"claude","account_id":"a"}`} {
+		if _, err := parseRefreshScope([]byte(raw)); err == nil {
+			t.Fatalf("invalid scope %s could refresh every account", raw)
+		}
 	}
 }
 

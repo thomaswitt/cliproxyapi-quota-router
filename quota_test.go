@@ -112,3 +112,27 @@ func TestBrokenQuotaProxyFailsClosed(t *testing.T) {
 		}
 	}
 }
+
+func TestQuotaEndpointRetryAfter(t *testing.T) {
+	when := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		header string
+		delay  time.Duration
+	}{
+		{"", 15 * time.Minute}, {"invalid", 15 * time.Minute}, {"300", 5 * time.Minute},
+		{when.Format(http.TimeFormat), time.Until(when)},
+	} {
+		t.Run(tc.header, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Retry-After", tc.header)
+				w.WriteHeader(http.StatusTooManyRequests)
+			}))
+			defer server.Close()
+			_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, server.URL, "")
+			var backoff *quotaBackoff
+			if !errors.As(err, &backoff) || backoff.delay > tc.delay || backoff.delay < tc.delay-time.Second {
+				t.Fatalf("wrong retry interval for %q: %v", tc.header, err)
+			}
+		})
+	}
+}

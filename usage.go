@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"net/http"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ const (
 // Field names match CLIProxyAPI's pluginapi.UsageRecord. Durations are nanoseconds.
 type usageRecord struct {
 	RequestID, AuthID, Model string
+	ResponseHeaders          http.Header
 	Generate, Failed, Stream bool
 	RequestedAt              time.Time
 	Latency, TTFT            time.Duration
@@ -184,12 +186,21 @@ func (a *accountUsage) stats(now time.Time) usageStats {
 }
 
 func (r *router) recordUsage(u usageRecord, now time.Time) {
-	if !u.Generate || u.AuthID == "" {
+	if u.AuthID == "" {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, monitored := r.inventory[u.AuthID]; !monitored {
+	a, monitored := r.inventory[u.AuthID]
+	if !monitored {
+		return
+	}
+	if s := weeklyResponseSample(a.Provider, u.ResponseHeaders, u.RequestedAt, now); s != nil {
+		o := r.readings[u.AuthID]
+		applySample(&o, s, "passive")
+		r.readings[u.AuthID] = o
+	}
+	if !u.Generate {
 		return
 	}
 	at := u.RequestedAt.Add(u.Latency)

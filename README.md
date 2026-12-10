@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS (Apple Silicon)
 
-The v0.2.2 download targets **macOS 13 or later** on Apple Silicon. Runtime testing used macOS **27.2.1** and CLIProxyAPI **8.1.18**.
+The v0.2.3 download targets **macOS 13 or later** on Apple Silicon. Runtime testing used macOS **27.2.1** and CLIProxyAPI **8.1.18**.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -12,8 +12,8 @@ The v0.2.2 download targets **macOS 13 or later** on Apple Silicon. Runtime test
 (
   set -e
   plugin_dir="$HOME/.local/share/cliproxyapi/plugins"
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.2"
-  archive="weekly-quota-router_0.2.2_darwin_arm64.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.3"
+  archive="weekly-quota-router_0.2.3_darwin_arm64.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -45,7 +45,9 @@ plugins:
 
 Click **Weekly reserve** on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Use reserve this week** unlocks the rest of the allowance until the provider’s weekly reset. **Restore reserve** ends the override immediately.
 
-Usage from other clients counts. The plugin normally checks quota every 90 seconds, so in-flight requests and reporting delays can take the balance below the reserve. An account with a configured reserve waits for a fresh reading if its measurement is missing, past reset, or five minutes old.
+The dashboard uses weekly quota headers from ordinary Claude and Codex responses when available. Only a **Refresh quota** click contacts the provider’s quota endpoint. Refresh one account, the selected provider, or all accounts. A 429 pauses manual refreshes for that account until the displayed time. Trying again then takes another click.
+
+After startup or a quiet period, a reserved account may show **Waiting for quota**. Click **Refresh quota** on that account to resume routing if enough quota remains. Reserve decisions require a reading from the current weekly window that is less than five minutes old. Usage from other clients, in-flight requests and reporting delays can take the balance below the reserve.
 
 Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 

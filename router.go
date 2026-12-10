@@ -16,7 +16,8 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.2"
+const pluginVersion = "0.2.3"
+const manualRefreshInterval = 30 * time.Second
 
 type rule struct {
 	Limit *float64   `json:"limit" yaml:"limit"`
@@ -56,10 +57,12 @@ type account struct {
 	Models      []string  `json:"models"`
 }
 type observation struct {
-	Current  *sample   `json:"sample"`
-	Previous *sample   `json:"previous,omitempty"`
-	Error    string    `json:"error,omitempty"`
-	NextRead time.Time `json:"-"`
+	Current      *sample   `json:"sample"`
+	Previous     *sample   `json:"previous,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	SampleSource string    `json:"sample_source,omitempty"`
+	RefreshAfter time.Time `json:"refresh_after,omitzero"`
+	Refreshing   bool      `json:"refreshing,omitempty"`
 }
 type hit struct {
 	Model string    `json:"model"`
@@ -91,8 +94,9 @@ type router struct {
 	usage           map[string]*accountUsage
 	last            map[string]hit
 	inventoryError  string
+	inventoryReady  bool
 	hostProxy       *string // nil until the host supplies an explicit proxy setting
-	cancelScan      context.CancelFunc
+	cancelRefresh   context.CancelFunc
 	cancel          context.CancelFunc
 	done            chan struct{}
 	wake            chan struct{}
@@ -147,53 +151,82 @@ func (r *router) stop() {
 func (r *router) run(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	r.scanInventory()
 	for {
-		if ctx.Err() != nil {
-			return
-		}
-		r.scan(ctx)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			r.scanInventory()
 		case <-r.wake:
+			r.runRequestedRefresh(ctx)
 		}
 	}
 }
-func (r *router) refresh() {
+
+type refreshScope struct {
+	Provider  string `json:"provider,omitempty"`
+	AccountID string `json:"account_id,omitempty"`
+}
+
+type refreshResult struct {
+	Accepted  bool `json:"accepted"`
+	Scheduled int  `json:"scheduled"`
+	Skipped   int  `json:"skipped"`
+}
+
+func (r *router) requestRefresh(scope refreshScope, now time.Time) (refreshResult, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.refreshLocked()
-}
-func (r *router) refreshLocked() {
-	for id, o := range r.readings {
-		if o.Error != quotaRateLimited {
-			o.NextRead = time.Time{}
-			r.readings[id] = o
+	if !r.config.Enabled || !r.inventoryReady || r.hostProxy == nil {
+		return refreshResult{}, errors.New("Connections and proxy settings are not ready")
+	}
+	result := refreshResult{Accepted: true}
+	for id, a := range r.inventory {
+		if scope.Provider != "" && a.Provider != scope.Provider || scope.AccountID != "" && id != scope.AccountID {
+			continue
+		}
+		o := r.readings[id]
+		if a.Disabled || o.Refreshing || now.Before(o.RefreshAfter) {
+			result.Skipped++
+			continue
+		}
+		o.Refreshing = true
+		o.RefreshAfter = now.Add(manualRefreshInterval)
+		r.readings[id] = o
+		result.Scheduled++
+	}
+	if result.Scheduled > 0 {
+		select {
+		case r.wake <- struct{}{}:
+		default:
 		}
 	}
-	select {
-	case r.wake <- struct{}{}:
-	default:
-	}
+	return result, nil
 }
+
 func (r *router) setHostProxyLocked(proxy *string) {
 	if r.hostProxy == nil && proxy == nil || r.hostProxy != nil && proxy != nil && *r.hostProxy == *proxy {
 		return
 	}
 	r.hostProxy = proxy
-	if r.cancelScan != nil {
-		r.cancelScan()
+	if r.cancelRefresh != nil {
+		r.cancelRefresh()
 	}
-	if proxy != nil {
-		r.refreshLocked()
+	// A click on a previous route must never be replayed after reconfiguration.
+	for id, o := range r.readings {
+		if o.Refreshing {
+			o.Refreshing = false
+			r.readings[id] = o
+		}
 	}
 }
-func (r *router) scan(ctx context.Context) {
+func (r *router) scanInventory() {
 	var list struct{ Files []account }
 	if err := hostCall("host.auth.list", struct{}{}, &list); err != nil {
 		r.mu.Lock()
 		r.inventoryError = "Unable to load connections"
+		r.inventoryReady = false
 		r.mu.Unlock()
 		return
 	}
@@ -210,8 +243,9 @@ func (r *router) scan(ctx context.Context) {
 	}
 	now := time.Now()
 	inventory := map[string]account{}
-	var due []account
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.inventoryReady = true
 	r.inventoryError = ""
 	if modelErr != nil {
 		r.inventoryError = "Unable to load models"
@@ -222,28 +256,41 @@ func (r *router) scan(ctx context.Context) {
 		}
 		a.Models = models[a.ID]
 		inventory[a.ID] = a
-		if r.hostProxy != nil && !a.Disabled && !now.Before(r.readings[a.ID].NextRead) {
-			due = append(due, a)
-		}
 	}
 	r.replaceInventory(inventory, now)
 	for id := range r.readings {
-		if _, ok := inventory[id]; !ok {
+		a, exists := inventory[id]
+		if !exists {
 			delete(r.readings, id)
+		} else if a.Disabled {
+			o := r.readings[id]
+			o.Refreshing = false
+			r.readings[id] = o
 		}
 	}
-	if len(due) == 0 {
+}
+
+// Only the management refresh action marks accounts as ready for an upstream GET.
+func (r *router) runRequestedRefresh(ctx context.Context) {
+	r.mu.Lock()
+	var due []account
+	for id, o := range r.readings {
+		if a, exists := r.inventory[id]; exists && !a.Disabled && o.Refreshing {
+			due = append(due, a)
+		}
+	}
+	if len(due) == 0 || !r.config.Enabled || r.hostProxy == nil || ctx.Err() != nil {
 		r.mu.Unlock()
 		return
 	}
 	proxy := *r.hostProxy
 	ctx, cancel := context.WithCancel(ctx)
-	r.cancelScan = cancel
+	r.cancelRefresh = cancel
 	r.mu.Unlock()
 	defer func() {
 		r.mu.Lock()
 		cancel()
-		r.cancelScan = nil
+		r.cancelRefresh = nil
 		r.mu.Unlock()
 	}()
 	var workers sync.WaitGroup
@@ -280,29 +327,42 @@ func (r *router) record(ctx context.Context, id string, s *sample, err error, no
 		return
 	}
 	o := r.readings[id]
-	o.NextRead = now.Add(90 * time.Second)
+	o.Refreshing = false
+	o.RefreshAfter = now.Add(manualRefreshInterval)
 	if err != nil {
 		o.Error = err.Error()
 		// Absence of the weekly window supersedes an older successful reading.
 		if errors.Is(err, noWindow) {
 			o.Current = nil
+			o.SampleSource = ""
 		}
 		var backoff *quotaBackoff
-		if errors.As(err, &backoff) {
-			o.NextRead = now.Add(backoff.delay)
+		if errors.As(err, &backoff) && backoff.delay > manualRefreshInterval {
+			o.RefreshAfter = now.Add(backoff.delay)
 		}
 	} else {
-		if o.Current != nil && !o.Current.Reset.Equal(s.Reset) {
-			o.Previous = o.Current
-		}
-		o.Current = s
-		o.Error = ""
-		if s.Reset.Before(o.NextRead) {
-			o.NextRead = s.Reset
-		}
+		applySample(&o, s, "manual")
 	}
 	r.readings[id] = o
 }
+
+func applySample(o *observation, s *sample, source string) {
+	if s == nil || o.Current != nil && s.At.Before(o.Current.At) {
+		return
+	}
+	// Provider timestamps may have only second precision. Keep the more
+	// conservative reading when two responses describe the same instant.
+	if prev := o.Current; prev != nil && s.At.Equal(prev.At) && (s.Reset.Before(prev.Reset) || s.Reset.Equal(prev.Reset) && s.Used < prev.Used) {
+		return
+	}
+	if o.Current != nil && !o.Current.Reset.Equal(s.Reset) {
+		o.Previous = o.Current
+	}
+	o.Current = s
+	o.SampleSource = source
+	o.Error = ""
+}
+
 func decision(p rule, s *sample, now time.Time) (string, bool) {
 	if p.Limit == nil {
 		return "", false
