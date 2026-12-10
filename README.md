@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.2.4 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.2.4) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
+The [v0.2.5 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.2.5) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -17,8 +17,8 @@ The [v0.2.4 release](https://github.com/thomaswitt/cliproxyapi-quota-router/rele
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.4"
-  archive="weekly-quota-router_0.2.4_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.5"
+  archive="weekly-quota-router_0.2.5_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
