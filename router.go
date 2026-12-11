@@ -16,7 +16,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.5"
+const pluginVersion = "0.2.6"
 const manualRefreshInterval = 30 * time.Second
 
 type rule struct {
@@ -58,6 +58,7 @@ type account struct {
 }
 type observation struct {
 	Current          *sample        `json:"sample"`
+	WeeklyAbsentAt   time.Time      `json:"weekly_absent_at,omitzero"`
 	FiveHour         *sessionSample `json:"five_hour"`
 	FiveHourSource   string         `json:"five_hour_source,omitempty"`
 	FiveHourAbsentAt time.Time      `json:"five_hour_absent_at,omitzero"`
@@ -339,9 +340,8 @@ func (r *router) record(ctx context.Context, id string, windows *quotaWindows, e
 	if err != nil {
 		o.Error = err.Error()
 		// Absence of the weekly window supersedes an older successful reading.
-		if errors.Is(err, noWindow) {
-			o.Current = nil
-			o.SampleSource = ""
+		if errors.Is(err, noWindow) && !now.Before(o.WeeklyAbsentAt) && (o.Current == nil || !now.Before(o.Current.At)) {
+			o.Current, o.SampleSource, o.WeeklyAbsentAt = nil, "", now.UTC()
 		}
 		var backoff *quotaBackoff
 		if errors.As(err, &backoff) && backoff.delay > manualRefreshInterval {
@@ -352,11 +352,11 @@ func (r *router) record(ctx context.Context, id string, windows *quotaWindows, e
 }
 
 func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
-	if newerSample(o.Current, windows.Weekly) {
+	if windows.Weekly != nil && windows.Weekly.At.After(o.WeeklyAbsentAt) && newerSample(o.Current, windows.Weekly) {
 		if o.Current != nil && !o.Current.Reset.Equal(windows.Weekly.Reset) {
 			o.Previous = o.Current
 		}
-		o.Current, o.SampleSource, o.Error = windows.Weekly, source, ""
+		o.Current, o.SampleSource, o.Error, o.WeeklyAbsentAt = windows.Weekly, source, "", time.Time{}
 	}
 	if s := windows.FiveHour; s != nil && s.At.After(o.FiveHourAbsentAt) {
 		if merged := mergeSession(o.FiveHour, s); merged != o.FiveHour {

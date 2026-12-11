@@ -67,7 +67,7 @@ test:
 	go test -race ./...
 	go vet ./...
 	node --check web/dashboard.js
-	node --test tests/dashboard.test.cjs
+	node --test tests/*.test.cjs
 
 integration:
 	@test -n "$(CPA_SOURCE)" || { echo "Set CPA_SOURCE to a CLIProxyAPI v8.1.18 source checkout"; exit 1; }

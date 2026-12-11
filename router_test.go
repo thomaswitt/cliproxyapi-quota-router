@@ -9,6 +9,24 @@ import (
 	"time"
 )
 
+func TestMissingWeeklyWindowSupersedesRetainedHeaders(t *testing.T) {
+	r := newRouter()
+	at := time.Now().UTC()
+	s := &sample{Used: 100, At: at, Reset: at.Add(week)}
+	r.readings["account"] = observation{Current: s, SampleSource: "passive"}
+	r.record(context.Background(), "account", nil, noWindow, at)
+	o := r.readings["account"]
+	applyQuotaWindows(&o, quotaWindows{Weekly: s}, "passive")
+	if o.Current != nil || o.SampleSource != "" || !o.WeeklyAbsentAt.Equal(at) {
+		t.Fatal("an old weekly reading superseded the explicit absence")
+	}
+	next := &sample{Used: 0, At: at.Add(time.Minute), Reset: s.Reset}
+	applyQuotaWindows(&o, quotaWindows{Weekly: next}, "passive")
+	if o.Current != next || !o.WeeklyAbsentAt.IsZero() {
+		t.Fatal("a new weekly reading should replace the absence marker")
+	}
+}
+
 func TestHostProxyCallbackLifecycle(t *testing.T) {
 	r := newRouter()
 	for _, method := range []string{"plugin.register", "plugin.reconfigure"} {

@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.2.5 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.2.5) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
+The [v0.2.6 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.2.6) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -17,8 +17,8 @@ The [v0.2.5 release](https://github.com/thomaswitt/cliproxyapi-quota-router/rele
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.5"
-  archive="weekly-quota-router_0.2.5_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.2.6"
+  archive="weekly-quota-router_0.2.6_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -58,7 +58,9 @@ After startup or a quiet period, a reserved account may show **Waiting for weekl
 
 Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 
-The dashboard lists active accounts first, followed by eligible fallbacks and blocked accounts. The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and quota windows.
+The dashboard lists connections serving requests first, then available connections in priority order. A connection with an exhausted five-hour or weekly window is listed by its earliest possible retry, after all applicable limits clear. Higher priority breaks ties. Connections that need a manual action and have no known retry time appear last.
+
+The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and quota windows.
 
 ![Weekly quota dashboard with synthetic Claude and Codex accounts](docs/dashboard.png)
 

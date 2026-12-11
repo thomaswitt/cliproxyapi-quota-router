@@ -62,61 +62,83 @@ function activeCooldowns(a, now) {
   return (a.cooldowns || []).filter((c) => Date.parse(c.retry_at) > now);
 }
 
-function blockedReason(a, now, cooldowns = activeCooldowns(a, now)) {
-  if (a.disabled) return "Disabled";
-  if (a.requiresSignIn) return "Sign-in required";
-  if (a.gate === "limit")
-    return a.override || a.policy.limit === 100
-      ? "Weekly quota exhausted"
-      : "Weekly reserve reached";
-  if (a.gate === "unknown") return "Waiting for weekly quota";
-  const session = a.five_hour;
+function availability(a, now) {
+  const indefinite = (blocked) => ({ blocked, availableAt: Infinity });
+  if (a.disabled) return indefinite("Disabled");
+  if (a.requiresSignIn) return indefinite("Sign-in required");
+  if (a.gate === "limit" && a.policy.limit === 0 && !a.override)
+    return indefinite("Weekly reserve reached");
+
+  let blocked = "", availableAt = 0;
+  function waitUntil(time, reason) {
+    if (time > now && time >= availableAt) {
+      availableAt = time;
+      blocked = reason;
+    }
+  }
+  const cooldowns = activeCooldowns(a, now);
+  const modelRetries = new Map();
+  for (const c of cooldowns.filter((c) => c.scope === "model"))
+    modelRetries.set(c.model_key, Math.max(modelRetries.get(c.model_key) || 0, Date.parse(c.retry_at)));
+  if (a.models?.length && a.models.every((m) => modelRetries.has(m))) {
+    const first = Math.min(...a.models.map((m) => modelRetries.get(m)));
+    waitUntil(first, "All models cooling · first retry " + date(first, true));
+  }
+
+  const session = a.five_hour, weekly = a.weekly ?? a.sample;
   const sessionReached = session && (session.rejected || session.used >= 100);
-  const credential = cooldowns.find((c) => c.scope === "credential");
-  if (credential) {
-    const retry = Date.parse(credential.retry_at);
-    const grace = retry - Date.parse(session?.reset);
-    const quotaCooldown = ["quota", "credential_quota"].includes(credential.reason);
-    // The host can add a short grace period to the provider's window reset.
-    if (sessionReached && quotaCooldown && grace >= 0 && grace <= minute)
-      return "5-hour limit reached · retry " + date(retry, true);
-    return "Cooling until " + date(retry, true);
+  const weeklyReached = weekly && (weekly.rejected || weekly.used >= 100);
+  const sessionReset = Date.parse(session?.reset), weeklyReset = Date.parse(weekly?.reset);
+  if (sessionReached)
+    waitUntil(sessionReset, "5-hour limit reached · resets " + date(sessionReset));
+  const weeklyReason = a.override || a.policy?.limit === 100 || a.sample?.used >= 100
+    ? "Weekly quota exhausted" : "Weekly reserve reached";
+  if (a.gate === "limit") {
+    const reset = Date.parse(a.sample?.reset);
+    waitUntil(reset, weeklyReason + " · resets " + date(reset));
+  } else if (a.gate === "unknown" && a.policy?.limit > 0 && weekly?.used >= a.policy.limit &&
+             Date.parse(a.policy.override_until) !== weeklyReset) {
+    waitUntil(weeklyReset, "Weekly reserve reached · resets " + date(weeklyReset));
   }
-  const modelCooldowns = cooldowns.filter((c) => c.scope === "model");
-  if (a.models?.length && a.models.every((m) => modelCooldowns.some((c) => c.model_key === m))) {
-    const retries = modelCooldowns.filter((c) => a.models.includes(c.model_key));
-    const earliest = Math.min(...retries.map((c) => Date.parse(c.retry_at)));
-    return "All models cooling · first retry " + date(earliest, true);
+  if (weeklyReached)
+    waitUntil(weeklyReset, "Weekly quota exhausted · resets " + date(weeklyReset));
+
+  const credentials = cooldowns.filter((c) => c.scope === "credential");
+  for (const c of credentials) {
+    const retry = Date.parse(c.retry_at);
+    let reason = "Cooling until " + date(retry, true);
+    // The host can add a short grace period to a provider quota reset.
+    if (["quota", "credential_quota"].includes(c.reason)) {
+      if (weeklyReached && retry >= weeklyReset && retry - weeklyReset <= minute)
+        reason = "Weekly quota exhausted · retry " + date(retry, true);
+      else if (sessionReached && retry >= sessionReset && retry - sessionReset <= minute)
+        reason = "5-hour limit reached · retry " + date(retry, true);
+    }
+    waitUntil(retry, reason);
   }
-  // The host can report an aggregate retry time for a subset of models.
-  if (!(a.models?.length && modelCooldowns.length) && (a.unavailable || !a.cooldowns)) {
-    if (Date.parse(a.next_retry_after) > now)
-      return "Cooling until " + date(a.next_retry_after, true);
-    if (a.unavailable) return "Provider unavailable";
+  // An aggregate retry may describe just one model even when siblings can serve.
+  if (!credentials.length && !(a.models?.length && modelRetries.size) && (a.unavailable || !a.cooldowns)) {
+    const retry = Date.parse(a.next_retry_after);
+    if (retry > now) waitUntil(retry, "Cooling until " + date(retry, true));
+    else if (a.unavailable && !(retry > 0)) return indefinite("Provider unavailable");
   }
-  if (sessionReached && Date.parse(session.reset) > now)
-    return "5-hour limit reached · resets " + date(session.reset);
-  return "";
+  if (a.gate === "unknown")
+    return blocked ? { blocked: blocked + " · quota check required", availableAt } : indefinite("Waiting for weekly quota");
+  if (a.gate === "limit" && !blocked) return indefinite(weeklyReason);
+  return { blocked, availableAt };
 }
 
 function routeOrder(accounts, now = Date.now()) {
   const routes = accounts.map((account) => ({
     account,
     count: Object.values(account.active).reduce((sum, n) => sum + n, 0),
-    blocked: blockedReason(account, now),
+    ...availability(account, now),
   }));
-  const servingProviders = new Set(
-    routes.filter((r) => r.count).map((r) => r.account.provider),
-  );
-  function tier(r) {
-    if (r.count) return 0;
-    if (r.blocked) return 3;
-    return servingProviders.has(r.account.provider) ? 1 : 2;
-  }
   // The host chooses among tied credentials per request. Keep ties stable on screen.
   return routes.sort(
     (a, b) =>
-      tier(a) - tier(b) ||
+      Number(b.count > 0) - Number(a.count > 0) ||
+      (!a.count && a.availableAt !== b.availableAt ? a.availableAt - b.availableAt : 0) ||
       b.account.priority - a.account.priority ||
       a.account.id.localeCompare(b.account.id),
   );
@@ -499,8 +521,9 @@ function draw() {
     windows.append(
       quotaWindow("5-hour limit", a.five_hour, a.five_hour_source, a.five_hour_fresh, now,
         null, a.five_hour_absent_at ? "No window reported" : "No reading yet"),
-      quotaWindow("Weekly quota", a.sample, a.sample_source, a.fresh, now,
-        a.policy.limit == null ? null : complement(a.policy.limit)),
+      quotaWindow("Weekly quota", a.weekly, a.weekly_source, a.weekly_fresh, now,
+        a.policy.limit == null ? null : complement(a.policy.limit),
+        a.weekly_absent_at ? "No window reported" : "No reading yet"),
     );
     q.append(windows);
     if (a.error) q.append(el("small", a.error, "warn"));
@@ -640,8 +663,8 @@ function drawTimeline(orderedAccounts) {
       seg.setAttribute("aria-label", description);
       lane.append(seg);
     }
-    if (a.sample) {
-      const reset = +new Date(a.sample.reset);
+    if (a.weekly) {
+      const reset = +new Date(a.weekly.reset);
       if (a.previous) {
         const old = +new Date(a.previous.reset);
         segment(
@@ -656,10 +679,8 @@ function drawTimeline(orderedAccounts) {
         reset - 7 * day,
         reset,
         "i",
-        "Measured: " +
-          pct(100 - a.sample.used) +
-          " left · Reset " +
-          date(reset),
+        (a.weekly.used == null ? "Limit reached" : "Measured: " + pct(100 - a.weekly.used) + " left") +
+          " · Reset " + date(reset),
       );
       segment(reset, reset + 7 * day, "b", "Predicted next window");
     }
@@ -678,7 +699,7 @@ function drawTimeline(orderedAccounts) {
 }
 
 // The host retains response headers across plugin reloads, including model-specific 429s.
-function hostFiveHour(provider, observation, now) {
+function hostQuotaWindow(provider, observation, now, windowMinutes) {
   const at = Date.parse(observation?.observed_at);
   if (!Number.isFinite(at) || at > now || !observation.signals) return null;
   const headers = new Headers(observation.signals);
@@ -689,13 +710,13 @@ function hostFiveHour(provider, observation, now) {
   let used, reset;
   let rejected = false;
   if (provider === "claude") {
-    const prefix = "anthropic-ratelimit-unified-5h-";
-    rejected = headers.get(prefix + "status") === "rejected";
+    const prefix = windowMinutes === 300 ? "anthropic-ratelimit-unified-5h-" : "anthropic-ratelimit-unified-7d-";
+    rejected = headers.get(prefix + "status")?.toLowerCase() === "rejected";
     used = rejected && !headers.has(prefix + "utilization") ? null : numeric(prefix + "utilization") * 100;
     reset = numeric(prefix + "reset") * 1000;
   } else if (provider === "codex") {
     const prefix = ["x-codex-primary-", "x-codex-secondary-"].find(
-      (p) => headers.get(p + "window-minutes") === "300",
+      (p) => headers.get(p + "window-minutes") === String(windowMinutes),
     );
     if (!prefix) return null;
     used = numeric(prefix + "used-percent");
@@ -704,7 +725,7 @@ function hostFiveHour(provider, observation, now) {
       : at + numeric(prefix + "reset-after-seconds") * 1000;
   } else return null;
   if (used !== null && (!Number.isFinite(used) || used < 0)) return null;
-  if (!Number.isFinite(reset) || reset <= at || reset > at + 301 * minute) return null;
+  if (!Number.isFinite(reset) || reset <= at || reset > at + (windowMinutes + 1) * minute) return null;
   return {
     used: used === null ? null : Math.min(100, used),
     rejected,
@@ -713,7 +734,7 @@ function hostFiveHour(provider, observation, now) {
   };
 }
 
-function latestFiveHour(current, next) {
+function latestQuotaSample(current, next) {
   if (!current) return next;
   const byTime = Date.parse(next.at) - Date.parse(current.at);
   if (byTime) return byTime > 0 ? next : current;
@@ -724,24 +745,28 @@ function latestFiveHour(current, next) {
   return !best.rejected && (next.rejected || current.rejected) ? { ...best, rejected: true } : best;
 }
 
-function mergeFiveHour(account, file, now) {
-  let sample = account.five_hour;
-  let source = account.five_hour_source;
-  const absentAt = Date.parse(account.five_hour_absent_at);
-  for (const obs of [file?.quota, ...Object.values(file?.model_quotas || {})]) {
-    const candidate = hostFiveHour(account.provider, obs, now);
-    if (!candidate) continue;
-    if (Date.parse(candidate.at) <= absentAt) continue;
-    const next = latestFiveHour(sample, candidate);
-    if (sample !== next) {
-      sample = next;
-      source = "passive";
+function mergeQuotaWindows(account, file, now) {
+  const observations = [file?.quota, ...Object.values(file?.model_quotas || {})];
+  function merge(windowMinutes, sample, source, absent) {
+    const absentAt = Date.parse(absent);
+    for (const obs of observations) {
+      const candidate = hostQuotaWindow(account.provider, obs, now, windowMinutes);
+      if (!candidate) continue;
+      const at = Date.parse(candidate.at);
+      if (at <= absentAt || (source === "manual" && at <= Date.parse(sample.at))) continue;
+      const next = latestQuotaSample(sample, candidate);
+      if (sample !== next) {
+        sample = next;
+        source = "passive";
+      }
     }
+    return { sample, source, fresh: !!sample && now < Date.parse(sample.reset) && now < Date.parse(sample.at) + 5 * minute };
   }
+  const fiveHour = merge(300, account.five_hour, account.five_hour_source, account.five_hour_absent_at);
+  const weekly = merge(10080, account.sample, account.sample_source, account.weekly_absent_at);
   return {
-    five_hour: sample,
-    five_hour_source: source,
-    five_hour_fresh: !!sample && now < Date.parse(sample.reset) && now < Date.parse(sample.at) + 5 * minute,
+    five_hour: fiveHour.sample, five_hour_source: fiveHour.source, five_hour_fresh: fiveHour.fresh,
+    weekly: weekly.sample, weekly_source: weekly.source, weekly_fresh: weekly.fresh,
   };
 }
 async function load() {
@@ -760,7 +785,7 @@ async function load() {
       const f = byAuth.get(a.id);
       return {
         ...a,
-        ...mergeFiveHour(a, f, now),
+        ...mergeQuotaWindows(a, f, now),
         cooldowns: f?.cooldowns,
         requiresSignIn: f?.requires_sign_in,
         unavailable: f?.unavailable ?? a.unavailable,
