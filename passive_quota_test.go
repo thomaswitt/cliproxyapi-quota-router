@@ -7,6 +7,31 @@ import (
 	"time"
 )
 
+func TestTrafficDefersAutoRefreshWithoutShorteningBackoff(t *testing.T) {
+	r := newRouter()
+	now := time.Now().UTC().Truncate(time.Second)
+	r.config = settings{Enabled: true, AutoRefresh: true}
+	r.inventoryReady = true
+	r.inventory["a"] = account{ID: "a", Provider: "claude"}
+	record := func(at time.Time) {
+		r.recordUsage(usageRecord{AuthID: "a", RequestedAt: at, ResponseHeaders: http.Header{
+			"anthropic-ratelimit-unified-7d-utilization": {"0.2"},
+			"anthropic-ratelimit-unified-7d-reset":       {strconv.FormatInt(now.Add(week).Unix(), 10)},
+		}}, at)
+	}
+	record(now)
+	first := r.readings["a"].NextAutoRefresh
+	record(first.Add(-time.Minute))
+	if !r.readings["a"].NextAutoRefresh.After(first) || len(r.dueRefreshes(first)) != 0 {
+		t.Fatal("fresh traffic did not postpone the scheduled read")
+	}
+	r.record(t.Context(), "a", "manual", nil, &quotaBackoff{2 * time.Hour}, first)
+	record(first.Add(time.Minute))
+	if !r.readings["a"].NextAutoRefresh.Equal(first.Add(2 * time.Hour)) {
+		t.Fatal("traffic reset the provider backoff")
+	}
+}
+
 func TestPassiveWeeklyMeasurements(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0).UTC()
 	reset := now.Add(24 * time.Hour)

@@ -39,7 +39,7 @@ func TestOfficialUsageRequest(t *testing.T) {
 		fmt.Fprintf(w, `{"rate_limit":{"primary_window":{"limit_window_seconds":604800,"used_percent":10,"reset_at":%d}}}`, time.Now().Add(time.Hour).Unix())
 	}))
 	defer server.Close()
-	s, err := readProvider(context.Background(), "codex", credential{AccessToken: "synthetic", AccountID: "fixture-workspace", Proxy: "direct"}, server.URL, "")
+	s, err := readProvider(context.Background(), "codex", credential{AccessToken: "synthetic", AccountID: "fixture-workspace", Proxy: "direct"}, server.URL, "", "manual")
 	if err != nil || s.Weekly.Used != 10 {
 		t.Fatal(s, err)
 	}
@@ -49,7 +49,7 @@ func TestQuotaDoesNotFollowRedirect(t *testing.T) {
 	defer target.Close()
 	origin := httptest.NewServer(http.RedirectHandler(target.URL, 302))
 	defer origin.Close()
-	if _, err := readProvider(context.Background(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, origin.URL, ""); err == nil {
+	if _, err := readProvider(context.Background(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, origin.URL, "", "manual"); err == nil {
 		t.Fatal("expected error")
 	}
 }
@@ -85,7 +85,7 @@ func TestQuotaProxyPrecedence(t *testing.T) {
 		{"account overrides broken global", override.URL, "bad://fixture", 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global)
+			s, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global, "manual")
 			if err != nil || s.Weekly.Used != tc.want {
 				t.Fatalf("sample %v, error %v", s, err)
 			}
@@ -106,7 +106,7 @@ func TestBrokenQuotaProxyFailsClosed(t *testing.T) {
 		{sensitive, origin.URL, "Invalid quota proxy URL"},
 		{"", unreachable.URL, "Quota service is unreachable"},
 	} {
-		_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global)
+		_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: tc.account}, origin.URL, tc.global, "manual")
 		if err == nil || err.Error() != tc.want {
 			t.Fatal("proxy failure did not return the expected sanitized error")
 		}
@@ -128,7 +128,7 @@ func TestQuotaEndpointRetryAfter(t *testing.T) {
 				w.WriteHeader(http.StatusTooManyRequests)
 			}))
 			defer server.Close()
-			_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, server.URL, "")
+			_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, server.URL, "", "manual")
 			var backoff *quotaBackoff
 			if !errors.As(err, &backoff) || backoff.delay > tc.delay || backoff.delay < tc.delay-time.Second {
 				t.Fatalf("wrong retry interval for %q: %v", tc.header, err)

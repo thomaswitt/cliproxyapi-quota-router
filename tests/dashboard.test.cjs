@@ -4,13 +4,38 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const ui = vm.createContext({
-  document: { getElementById: () => ({}) },
-  localStorage: { getItem: () => null },
-  setInterval() {},
-  Headers,
+function element() {
+  return {
+    children: [], style: {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren() { this.children.length = 0; },
+    setAttribute(name, value) { this[name] = String(value); },
+    get childElementCount() { return this.children.length; },
+  };
+}
+const dashboard = readFileSync(path.join(__dirname, "../web/dashboard.js"), "utf8");
+function createDashboard(fetch) {
+  const elements = {};
+  const ui = vm.createContext({
+    document: { getElementById: (id) => elements[id] ??= element(), createElement: element, createElementNS: element },
+    localStorage: { getItem: () => null },
+    setInterval() {},
+    Headers, fetch,
+  });
+  vm.runInContext(dashboard, ui);
+  return { elements, ui };
+}
+const { elements, ui } = createDashboard();
+
+test("dates use local ISO calendar days and optional seconds across midnight", () => {
+  for (const [hour, expected] of [[0, "00"], [23, "23"]]) {
+    const local = new Date(2027, 0, 3, hour, 4, 5);
+    assert.equal(ui.date(local.toISOString()), `2027-01-03 ${expected}:04`);
+    assert.equal(ui.date(+local, true), `2027-01-03 ${expected}:04:05`);
+    assert.equal(ui.localDay(local), "2027-01-03");
+  }
+  assert.equal(ui.date("invalid"), "—");
 });
-vm.runInContext(readFileSync(path.join(__dirname, "../web/dashboard.js"), "utf8"), ui);
 
 const at = "2026-12-10T12:00:00Z";
 const now = Date.parse(at);
@@ -124,6 +149,37 @@ test("an empty weekly window rules out Up next until reset, even without a reser
   assert.equal(afterReset[0].blocked, "");
 });
 
+test("the Up next badge can sit beside Preferred without repeating the routing line", () => {
+  for (const provider of ["Claude", "Codex"]) {
+    const [next] = ui.routeOrder([connection("team", 1, { provider: provider.toLowerCase() })], now);
+    const preferred = ui.routeBadge("Preferred", "preferred", "Preview");
+    const header = ui.cardHeader(next, preferred, now);
+    const [preview, badge] = header.children[0].children[1].children;
+    assert.equal(preview, preferred);
+    assert.equal(badge.textContent, "Up next");
+    assert.equal(badge["data-hint"], "Up next for " + provider);
+    assert.equal(badge["aria-label"], badge["data-hint"]);
+    assert.equal(badge.tabIndex, 0);
+    assert.equal(header.children.some((node) => node.className === "routing"), false);
+  }
+});
+
+test("model cooldowns affect availability without adding model messages to the card", () => {
+  const team = connection("team", 10, {
+    sample: { used: 100, reset, at },
+    cooldowns: models.map((model_key) => ({ scope: "model", model_key, retry_at: reset })),
+  });
+  const [blocked] = ui.routeOrder([team], now);
+  const status = ui.cardHeader(blocked, null, now).children.at(-1);
+  assert.equal(status.children.length, 1);
+  assert.match(status.children[0].textContent, /^Weekly quota exhausted · resets /);
+  assert.equal(status.children[0].className, "weeklyExhausted");
+  team.sample.used = 50;
+  const [cooling] = ui.routeOrder([team], now);
+  assert.match(cooling.blocked, /^All models cooling/);
+  assert.equal(ui.cardHeader(cooling, null, now).children.at(-1).children.length, 1);
+});
+
 test("overlapping windows and host cooldowns use the latest constraint on the next usable model", () => {
   const early = "2026-12-10T13:00:00Z";
   const late = "2026-12-10T18:00:00Z";
@@ -144,7 +200,7 @@ test("overlapping windows and host cooldowns use the latest constraint on the ne
   assert.equal(ui.availability(row, now).availableAt, Date.parse(reset));
 });
 
-test("serving first, then eligible by priority, then by recovery time and priority", () => {
+test("available by priority, then blocked by recovery time and priority even with requests in flight", () => {
   const late = "2026-12-10T18:00:00Z";
   const accounts = [
     connection("disabled", 100, { disabled: true }),
@@ -155,8 +211,108 @@ test("serving first, then eligible by priority, then by recovery time and priori
     connection("codex", 4, { provider: "codex" }),
     connection("serving", -1, { active: { opus: 1 }, sample: { used: 100, reset, at } }),
   ];
-  assert.deepEqual(Array.from(ui.routeOrder(accounts, now), r => r.account.id),
-    ["serving", "codex", "claude", "early-high", "early-low", "late", "disabled"]);
+  const order = (when) => Array.from(ui.routeOrder(accounts, when), r => r.account.id);
+  assert.deepEqual(order(now),
+    ["codex", "claude", "early-high", "early-low", "serving", "late", "disabled"]);
+  assert.deepEqual(order(Date.parse(reset)),
+    ["early-high", "codex", "claude", "early-low", "serving", "late", "disabled"]);
+});
+
+test("switching activity updates live counts without changing underlying routing priorities", () => {
+  const accounts = [connection("b", 5), connection("a", 5), connection("c", 1)];
+  for (const active of ["c", "a", "b", null, "c"]) {
+    for (const a of accounts) a.active = a.id === active ? { opus: 2, sonnet: 1 } : {};
+    const routes = ui.routeOrder(accounts, now);
+    assert.deepEqual(Array.from(routes, r => r.account.id), ["a", "b", "c"]);
+    for (const r of routes) assert.equal(r.count, r.account.id === active ? 3 : 0);
+  }
+});
+
+test("display promotes active accounts first and holds each place until one minute after completion", () => {
+  const { ui } = createDashboard();
+  const first = connection("first", 1, { active: { opus: 1 } });
+  const second = connection("second", 3, { last_active_at: new Date(now - 20_000).toISOString() });
+  const third = connection("third", 5, { provider: "codex" });
+  const accounts = [third, second, first, connection("preferred", 10)];
+  const display = (elapsed, tab) => ui.displayRoutes(accounts, now + elapsed, {}, tab);
+  const order = (elapsed, tab) => Array.from(display(elapsed, tab), r => r.account.id);
+  assert.deepEqual(order(0), ["first", "second", "preferred", "third"]);
+  first.active = {};
+  first.last_active_at = at;
+  second.active = { opus: 1 };
+  third.active = { codex: 1 };
+  assert.deepEqual(order(2_000, "codex"), ["third"]);
+  assert.deepEqual(order(4_000, "claude"), ["first", "second", "preferred"]);
+  assert.deepEqual(order(6_000), ["first", "second", "third", "preferred"]);
+  assert.deepEqual(Array.from(display(6_000), r => r.light), ["fallback", "serving", "serving", "next"]);
+  second.active = {};
+  second.last_active_at = new Date(now + 8_000).toISOString();
+  assert.deepEqual(order(59_999), ["first", "second", "third", "preferred"]);
+  assert.deepEqual(order(60_000), ["second", "third", "preferred", "first"]);
+  assert.deepEqual(order(68_000), ["third", "preferred", "second", "first"]);
+});
+
+test("a blocked or disabled account loses its held place when the last active request ends", () => {
+  const { ui } = createDashboard();
+  const a = connection("a", 1, { active: { opus: 1 } });
+  const b = connection("b", 2, { last_active_at: at });
+  const accounts = [connection("available", 9), a, b];
+  const order = (elapsed) => Array.from(ui.displayRoutes(accounts, now + elapsed), r => r.account.id);
+  assert.deepEqual(order(0), ["a", "b", "available"]);
+  b.disabled = true;
+  a.five_hour = { used: 100, reset, at };
+  assert.deepEqual(order(2_000), ["a", "available", "b"]);
+  a.active = {};
+  a.last_active_at = new Date(now + 3_000).toISOString();
+  assert.deepEqual(order(4_000), ["available", "a", "b"]);
+});
+
+test("connection lights mirror card states for each provider and keep names stable as traffic changes", () => {
+  const accounts = [
+    connection("a", 9, { email: "one@team.test", active: { opus: 2 } }),
+    connection("b", 8, { email: "two@team.test" }),
+    connection("c", 1, { provider: "codex", email: "three@other.test" }),
+    connection("d", 3, { five_hour: { used: 100, reset } }),
+    connection("e", 4, { disabled: true }),
+  ];
+  const routes = ui.routeOrder(accounts, now);
+  ui.drawConnectionLights(routes);
+  const lights = elements.connectionLights.children;
+  assert.deepEqual(lights.map(l => l.className), ["serving", "fallback", "next", "fiveHourLimited", "disabled"]);
+  const names = lights.map(l => l.textContent);
+  assert.deepEqual(names, ["one@team.test", "two@team.test", "other.test", "d", "e"]);
+  assert.equal(lights[0].title, "one@team.test · Serving now × 2");
+  assert.equal(lights[1].title, "two@team.test · Next fallback for Claude");
+  assert.equal(lights[2]["aria-label"], "three@other.test · Up next for Codex");
+  accounts[0].active = {};
+  accounts[1].active = { opus: 1 };
+  ui.drawConnectionLights(ui.routeOrder(accounts, now));
+  assert.deepEqual(lights.map(l => l.textContent), names);
+  assert.deepEqual(lights.map(l => l.className), ["next", "serving", "next", "fiveHourLimited", "disabled"]);
+  ui.drawConnectionLights(ui.routeOrder([accounts[2]], now));
+  assert.equal(lights.length, 1);
+  assert.equal(lights[0].textContent, "other.test");
+});
+
+test("weekly exhaustion takes precedence over a five-hour limit without moving the retry time", () => {
+  const week = { at, used: 100, reset: "2026-12-10T13:00:00Z" };
+  const row = connection("limited", 1, { weekly: week, five_hour: { at, used: null, rejected: true, reset } });
+  const route = (when) => ui.routeOrder([row], when)[0];
+  assert.equal(route(now).light, "weeklyExhausted");
+  assert.match(route(now).state, /Weekly quota exhausted.*5-hour limit reached/);
+  assert.equal(route(now).availableAt, Date.parse(reset));
+  assert.match(ui.quotaWindow(row, "weekly", now, 60).children[0].children[1].className, /weeklyExhausted/);
+  assert.equal(ui.quotaWindow(row, "five_hour", now, 60).children[0].children[1].className, "fiveHourLimited");
+  assert.equal(route(Date.parse(week.reset)).light, "fiveHourLimited");
+  assert.equal(route(Date.parse(reset)).light, "next");
+  row.weekly = { used: null, rejected: true, reset, at };
+  row.cooldowns = [{ scope: "credential", reason: "quota", retry_at: "2026-12-10T15:00:25Z" }];
+  assert.equal(route(Date.parse(reset)).light, "weeklyExhausted");
+  assert.equal(route(Date.parse(reset) + 25_000).light, "next");
+  const reserve = connection("reserve", 2, { gate: "limit", policy: { limit: 80 }, sample: { at, used: 80, reset } });
+  assert.equal(ui.routeOrder([reserve], now)[0].light, "blocked");
+  reserve.sample.used = 100;
+  assert.equal(ui.routeOrder([reserve], now)[0].light, "weeklyExhausted");
 });
 
 test("a missing reading alone allows routing, while indefinite blocks have no predicted reset", () => {
@@ -182,14 +338,69 @@ test("an expired host retry permits new requests even before the next status upd
   assert.equal(ui.availability(row, now).availableAt, Infinity);
 });
 
-test("a stale reading at the reserve shows the reset and still requires a quota check", () => {
+test("a host balance cannot lift an unknown reserve gate after a plugin restart", () => {
   const row = connection("reserved", 1, {
-    gate: "unknown", policy: { limit: 80 }, sample: { used: 80, reset, at },
+    gate: "unknown", policy: { limit: 80 }, weekly: { used: 80, reset, at }, weekly_fresh: true,
   });
-  assert.match(ui.availability(row, now).blocked, /Weekly reserve reached.*quota check required/);
+  assert.match(ui.availability(row, now).blocked, /Weekly reserve reached.*Refresh quota/);
   assert.equal(ui.availability(row, now).availableAt, Date.parse(reset));
+  assert.match(ui.quotaWindow(row, "weekly", now, 60).children[0].children[1].textContent, /Last known/);
   row.policy.override_until = reset;
-  assert.equal(ui.availability(row, now).blocked, "Waiting for weekly quota");
+  assert.equal(ui.availability(row, now).blocked, "Refresh quota to verify the weekly reserve");
+  row.next_auto_refresh = reset;
+  assert.equal(ui.availability(row, now).blocked, "Weekly quota check scheduled");
+  row.refreshing = true;
+  assert.equal(ui.availability(row, now).blocked, "Checking weekly quota");
+});
+
+test("an older in-week reading stays routable and is presented as historical until reset", () => {
+  const row = connection("reserved", 1, {
+    gate: "", policy: { limit: 80 }, sample: { used: 2, reset, at }, fresh: false,
+    sample_source: "automatic", five_hour_absent_at: at,
+  });
+  const later = now + 5 * 60_000;
+  Object.assign(row, ui.mergeQuotaWindows(row, {}, later));
+  assert.equal(ui.availability(row, later).blocked, "");
+  const details = ui.quotaWindow(row, "weekly", later, 60);
+  assert.equal(details.open, false);
+  const weekly = details.children[0].children;
+  assert.equal(weekly[1].textContent, "Last known · 98% left");
+  assert.match(weekly[2].className, /historical/);
+  assert.equal(weekly[2].children[0].style.width, "98%");
+  assert.match(details.children[1].textContent, /^Measured .* · automatic$/);
+  const session = ui.quotaWindow(row, "five_hour", later, 60, true);
+  assert.equal(session.open, true);
+  assert.equal(session.children[0].children[1].textContent, "No window reported");
+  assert.match(session.children[1].textContent, /^Last checked \d{4}-\d{2}-\d{2} \d\d:\d\d$/);
+  row.gate = "unknown";
+  assert.equal(ui.quotaWindow(row, "weekly", Date.parse(reset), 60).children[0].children[1].textContent, "No reading since reset");
+  assert.match(ui.availability(row, Date.parse(reset)).blocked, /Refresh quota/);
+});
+
+test("scheduled checks keep manual refresh available and never invent a timestamp", () => {
+  const controls = (fields) => {
+    const cell = element();
+    ui.appendRefreshControls(cell, connection("team", 1, fields), now);
+    return cell.children;
+  };
+  const ready = controls({ next_auto_refresh: reset });
+  assert.equal(ready[0].disabled, false);
+  assert.equal(ready.length, 1);
+  assert.equal(ready[0].className, "refreshQuota");
+  assert.equal(ready[0].textContent, "");
+  assert.match(ready[0]["aria-label"], /Refresh quota for team/);
+  assert.match(ready[0]["data-hint"], /Next automatic check \d{4}-\d{2}-\d{2} \d\d:\d\d$/);
+  for (const next_auto_refresh of [null, undefined, "invalid", "0001-01-01T00:00:00Z"])
+    assert.equal(controls({ next_auto_refresh })[0]["data-hint"], "Refresh quota");
+  assert.match(controls({ next_auto_refresh: at })[0]["data-hint"], /Automatic check due now/);
+  assert.equal(controls({ disabled: true, next_auto_refresh: reset }).length, 0);
+  const busy = controls({ refreshing: true, next_auto_refresh: reset });
+  assert.equal(busy[0].disabled, true);
+  assert.equal(busy.length, 1);
+  const cooldown = controls({ refresh_after: new Date(now + 25_000).toISOString(), next_auto_refresh: reset });
+  assert.equal(cooldown[0].disabled, true);
+  assert.match(cooldown[0]["data-hint"], /Refresh available in 25s/);
+  assert.match(cooldown[0]["data-hint"], /Next automatic check/);
 });
 
 test("releasing a reserve makes the remaining quota available until the actual allowance runs out", () => {
@@ -204,4 +415,307 @@ test("releasing a reserve makes the remaining quota available until the actual a
   row.sample.used = 100;
   assert.match(ui.availability(row, now).blocked, /weekly quota/i);
   assert.equal(ui.availability(row, now).availableAt, Date.parse(reset));
+});
+
+test("a new release needs a reading under five minutes old, but an existing one can be restored", async () => {
+  const { ui, elements } = createDashboard();
+  const row = connection("reserve", 5, {
+    policy: { limit: 80 }, sample: { used: 85, reset, at }, fresh: true,
+  });
+  const deadline = now + 5 * 60_000;
+  const action = ui.reserveAction(row, deadline - 1);
+  assert.equal(action.disabled, false);
+  assert.equal(ui.reserveAction(row, deadline).disabled, true);
+  vm.runInContext("Date.now = () => " + deadline, ui);
+  await action.onclick();
+  assert.match(elements.message.textContent, /Refresh quota before using the reserve/);
+  row.fresh = false;
+  row.override = true;
+  row.policy.override_until = reset;
+  const restore = ui.reserveAction(row, deadline);
+  assert.equal(restore.textContent, "Restore reserve");
+  assert.equal(restore.disabled, false);
+});
+
+test("an imminent limit warns without changing priority or reserving overridden quota", () => {
+  const sample = { at, reset, used: 78 };
+  const weekly = { at, reset, rate: 4, limit_at: "2026-12-10T12:30:00Z" };
+  const a = connection("first", 10, { sample, policy: { limit: 80 }, forecast: { weekly, at_risk: true } });
+  Object.assign(a, ui.mergeQuotaWindows(a, {}, now));
+  const forecast = () => ui.quotaWindow(a, "weekly", now, 60).children.at(-1);
+  assert.equal(forecast().textContent, "Est. reserve in 30m · 4 pts/h");
+  assert.equal(forecast().className, "warn");
+  assert.equal(ui.routeOrder([connection("second", 1), a], now)[0].account.id, "first");
+  a.override = true;
+  assert.match(forecast().textContent, /Est. limit/);
+  a.weekly_estimate = { ...weekly, limit_at: new Date(now + 60 * 60_000).toISOString() };
+  assert.notEqual(forecast().className, "warn");
+  a.weekly_estimate = { at, reset, rate: 1.5, unused: 17.5 };
+  assert.equal(forecast().textContent, "Est. 17.5% unused at reset · 1.5 pts/h");
+  assert.notEqual(forecast().className, "warn");
+});
+
+test("the dashboard combines native plan tiers and measured rates without extra requests", async () => {
+  const at = new Date().toISOString();
+  const reset = new Date(Date.now() + 72 * 3_600_000).toISOString();
+  const accounts = [
+    connection("active", 10, { hostRequests: true, sample: { used: 80, at, reset }, forecast: { pool_rate: 5 } }),
+    connection("idle", 8, { sample: { used: 2, at, reset }, policy: { limit: 80 } }),
+    connection("team", 1, { sample: { used: 50, at, reset }, forecast: { pool_rate: 2 } }),
+  ];
+  const files = accounts.map(({ id }) => ({
+    id, success: id === "active" ? 1 : 0,
+    organization_type: id === "team" ? "claude_team" : "claude_max",
+    rate_limit_tier: id === "team" ? "default_claude_max_5x" : "default_claude_max_20x",
+  }));
+  const calls = [];
+  const { ui } = createDashboard(async (path) => {
+    calls.push(path);
+    return Response.json(path.endsWith("/status") ? { accounts } : { files });
+  });
+  vm.runInContext('key = "fixture"; draw = () => {}', ui);
+  await ui.load();
+  assert.equal(calls.length, 2);
+  const rows = vm.runInContext("rows", ui);
+  assert.equal(rows[0].plan.name, "Max 20x");
+  assert.equal(rows[2].plan.name, "Team");
+  assert.equal(rows[2].plan.weight, 5);
+  const when = Date.parse(at);
+  const pool = { accounts: 3, estimated: 1, complete: false };
+  // (20*20 + 78*20 + 50*5) / (5*20 + 2*5) hours.
+  const end = when + 2210 / 110 * 3_600_000;
+  assert.equal(ui.poolForecast(pool, rows, when),
+    "~49.1% of weekly quota usable · estimated to run out " +
+    ui.date(end));
+  rows[1].override = true;
+  assert.match(ui.weeklyPool(rows, when), /^~58%/);
+  rows[1].override = false;
+  rows[1].weekly.at = new Date(when - 70 * 60_000).toISOString();
+  assert.match(ui.weeklyPool(rows, when), /^~49.1%/);
+  assert.equal(ui.weeklyPool(rows, when + 6 * 60_000), "");
+  rows[2].plan = ui.claudePlan({ organization_type: "claude_team" });
+  assert.equal(ui.weeklyPool(rows, when), "");
+});
+
+test("weekly pool respects resets, paused accounts, rejections and actual quota gaps", () => {
+  const plan = ui.claudePlan({ rate_limit_tier: "default_claude_max_20x" });
+  const a = connection("one", 1, { plan, sample: { used: 60, at, reset }, forecast: { pool_rate: 1 } });
+  const b = connection("two", 2, { plan, weekly: { used: 10, rejected: true, at, reset } });
+  const rows = [a, b, connection("paused", 1, { policy: { limit: 0 } }), connection("off", 1, { disabled: true })];
+  assert.equal(ui.weeklyPool(rows, now), "~20% of weekly quota usable · enough until the next reset");
+  a.forecast.pool_seconds = 4_200;
+  assert.match(ui.weeklyPool(rows, now), /1h 10m observed$/);
+  a.forecast.pool_seconds = 604_800;
+  assert.match(ui.weeklyPool(rows, now), /7d observed$/);
+  assert.match(ui.poolForecast({ complete: true, empty_at: at, until: reset }, rows, now), /Projected quota gap now/);
+  b.weekly.used = null;
+  assert.match(ui.weeklyPool(rows, now), /^~20%/);
+  a.forecast.pool_rate = 0;
+  assert.match(ui.weeklyPool(rows, now), /no recent usage trend/);
+  a.weekly = { used: 61, at, reset: new Date(Date.parse(reset) + 60_000).toISOString() };
+  assert.equal(ui.weeklyPool(rows, now), "");
+  a.weekly = { used: 2, at, reset };
+  assert.equal(ui.weeklyPool(rows, now), "");
+  a.weekly.used = 100;
+  assert.match(ui.weeklyPool(rows, now), /No usable weekly quota until/);
+  assert.equal(ui.weeklyPool(rows, Date.parse(reset)), "");
+});
+
+test("provider forecasts show coverage, gap times and storage fallback on the selected tab", () => {
+  const claude = { complete: true, accounts: 2, estimated: 2, empty_at: at, until: reset };
+  const codex = { complete: false, accounts: 3, estimated: 1 };
+  const forecast = { storage: "unavailable", providers: { claude, codex } };
+  const other = { provider: "codex", usage: { success: 1 } };
+  ui.drawForecast(forecast, [{ ...account, last: { at } }, other], now);
+  assert.equal(elements.forecast.hidden, false);
+  const lines = elements.forecastPools.children;
+  assert.equal(lines.length, 2);
+  assert.match(lines[0].children[1].textContent, /Projected quota gap now until \d{4}-\d{2}-\d{2} \d\d:\d\d/);
+  assert.equal(lines[1].children[1].textContent, "Partial forecast · 1 of 3 accounts");
+  assert.match(elements.forecastStorage.textContent, /storage unavailable/i);
+  ui.drawForecast({ ...forecast, storage: "sqlite" }, [other], now);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].children[0].textContent, "Codex pool (3 accounts)");
+  assert.equal(elements.forecastStorage.hidden, true);
+  ui.drawForecast(undefined, [account], now);
+  assert.equal(elements.forecast.hidden, true);
+});
+
+const settings = { claude_routing: true, codex_routing: false, history_enabled: true, auto_refresh: true, routing_supported: false };
+test("quota checks alone never put an unused provider in the forecast", async () => {
+  const dormant = {
+    id: "unused", provider: "codex", usage: { success: 0, failed: 0 }, active: {},
+    sample: { used: 15, at, reset }, sample_source: "automatic", next_auto_refresh: reset,
+  };
+  const active = { ...account, id: "work", active: { opus: 1 } };
+  const pool = { accounts: 1, complete: false, estimated: 0 };
+  const forecast = { providers: { claude: pool, codex: pool } };
+  const native = { id: dormant.id, success: 0, failed: 0 };
+  const { ui, elements } = createDashboard(async (path) =>
+    Response.json(path.endsWith("/status")
+      ? { accounts: [active, dormant], forecast, settings }
+      : { files: [native] }));
+  vm.runInContext(`key = "fixture"; draw = () => drawForecast(snapshot.forecast, rows, Date.now(), snapshot.settings)`, ui);
+  await ui.load();
+  const providers = () => elements.forecastPools.children.map((line) => line.children[0].textContent);
+  assert.deepEqual(providers(), ["Claude"]);
+  assert.equal(vm.runInContext("rows.length", ui), 2);
+  ui.drawForecast(forecast, [{ ...dormant, sample_source: "manual" }], now, { ...settings, codex_routing: true });
+  assert.equal(elements.forecast.hidden, true);
+  assert.equal(elements.forecastDetails.hidden, false);
+  native.success = 1;
+  await ui.load();
+  assert.deepEqual(providers(), ["Claude", "Codex"]);
+  assert.match(elements.forecastPools.children[1].children[1].textContent, /Partial forecast/);
+  native.success = 0;
+  native.failed = 1;
+  await ui.load();
+  assert.deepEqual(providers(), ["Claude", "Codex"]);
+});
+
+test("the preferred badge explains the routing preview on the correct card without changing fill-first", () => {
+  const rows = [
+    connection("normal", 10, { forecast: { rank: 3 } }),
+    connection("blocked", 20, { forecast: { rank: 1 }, five_hour: { used: 100, reset } }),
+    connection("serving", 5, { active: { opus: 1 }, forecast: { rank: 2 } }),
+    connection("other", 1, { provider: "codex", forecast: { rank: 1 }, usage: { failed: 1 } }),
+  ];
+  const forecast = { providers: { claude: { accounts: 3, complete: true }, codex: { accounts: 1, complete: true } } };
+  let badges = ui.drawForecast(forecast, rows, now, settings);
+  assert.match(elements.routingHint.textContent, /Forecast only/);
+  const lines = elements.forecastPools.children;
+  assert.deepEqual(lines.map((line) => line.children.length), [2, 2]);
+  assert.equal(lines[0].children[0].textContent, "Claude pool (3 accounts)");
+  assert.equal(lines[0].children[1].textContent, "No quota gap projected");
+  assert.equal(badges.size, 1);
+  assert.equal(badges.get("serving").textContent, "Preferred");
+  assert.equal(badges.get("serving")["data-hint"], "New Claude sessions would prefer serving if the model is available.");
+  assert.equal(ui.routeOrder(rows, now).find((r) => !r.count && !r.blocked).account.id, "normal");
+  badges = ui.drawForecast(forecast, rows, now, { ...settings, routing_supported: true, codex_routing: true });
+  assert.doesNotMatch(elements.routingHint.textContent, /Forecast only/);
+  assert.match(badges.get("other")["data-hint"], /New Codex sessions prefer other/);
+  rows[2].forecast.weekly = { at, reset };
+  assert.equal(ui.drawForecast(forecast, rows, now, settings).size, 0);
+  assert.equal(lines[0].children.length, 2);
+  ui.drawForecast(forecast, [], now, settings);
+  assert.equal(elements.forecast.hidden, true);
+  assert.equal(elements.forecastDetails.hidden, false);
+});
+
+async function configurationDashboard(config, routing = new Response(null, { status: 404 })) {
+  const state = { config, writes: [], etag: '"version"', result: 200, routingReads: [] };
+  const { ui, elements } = createDashboard(async (path, options) => {
+    if (path.endsWith("/status")) {
+      const status = { settings: { ...settings, ...state.config }, accounts: [] };
+      await state.delay;
+      return Response.json(status);
+    }
+    if (path.endsWith("/credentials")) return Response.json({ files: [] });
+    if (path === "/v8/management/config/routing") {
+      state.routingReads.push([options.method ?? "GET", options.headers.Authorization]);
+      return routing;
+    }
+    if (path !== "/v8/management/config/plugins/configs/weekly-quota-router") throw Error(path);
+    if (options.method !== "PUT") return Response.json(state.config, { headers: { ETag: state.etag } });
+    state.writes.push(options.headers["If-Match"]);
+    if (state.result === 200) state.config = JSON.parse(options.body);
+    return new Response(null, { status: state.result });
+  });
+  vm.runInContext(`key = "fixture"; draw = () => drawForecast(snapshot.forecast, rows, Date.now(), snapshot.settings)`, ui);
+  await ui.load();
+  return { ui, elements, state };
+}
+
+test("Claude advice flags only differing host settings including implicit defaults", () => {
+  const recommended = { "session-affinity": true, "session-affinity-rebind-on": "quota" };
+  for (const ttl of [undefined, "1h", "60m", "3600s", "1h0m0s"])
+    assert.equal(ui.routingAdvice({ ...recommended, "session-affinity-ttl": ttl }), "");
+  const advice = ui.routingAdvice({ ...recommended, "session-affinity-ttl": "2h" });
+  assert.match(advice, /session-affinity-ttl to 1h/);
+  assert.doesNotMatch(advice, /rebind-on|session-affinity to true/);
+  assert.match(ui.routingAdvice({}), /session-affinity to true.*session-affinity-rebind-on to quota/);
+  assert.equal(ui.routingAdvice(null), "");
+});
+
+test("the optional routing read is scoped, authenticated, infrequent and silent on denial", async () => {
+  const response = Response.json({ "session-affinity": false, "session-affinity-rebind-on": "any" });
+  const { ui, elements, state } = await configurationDashboard({ claude_routing: false }, response);
+  assert.equal(state.routingReads.length, 0);
+  state.config.claude_routing = true;
+  await ui.load();
+  await ui.load();
+  assert.deepEqual(state.routingReads, [["GET", "Bearer fixture"]]);
+  assert.match(elements.routingAdvice.textContent, /session-affinity to true.*rebind-on to quota/);
+  assert.equal(elements.routingAdvice.hidden, false);
+  state.config.claude_routing = false;
+  await ui.load();
+  assert.equal(elements.routingAdvice.hidden, true);
+  const denied = await configurationDashboard({}, new Response(null, { status: 403 }));
+  await denied.ui.load();
+  assert.equal(denied.elements.routingAdvice.hidden, true);
+  assert.equal(denied.elements.dashboard.hidden, false);
+  assert.equal(denied.elements.message?.textContent, undefined);
+});
+
+test("switches preserve other config and ignore double clicks and stale polls", async () => {
+  const original = { accounts: { first: { limit: 80 } }, history_path: "history.db", future: { mode: "custom" } };
+  const { ui, elements, state } = await configurationDashboard(original);
+  const claude = elements.claude_routing;
+  assert.equal(claude["aria-checked"], "true");
+  assert.equal(elements.codex_routing["aria-checked"], "false");
+  assert.equal(elements.history_enabled["aria-checked"], "true");
+  assert.equal(elements.auto_refresh["aria-checked"], "true");
+  assert.match(elements.refreshHint.textContent, /all enabled Claude and Codex accounts/);
+  let release;
+  state.delay = new Promise((resolve) => { release = resolve; });
+  const poll = ui.load();
+  delete state.delay;
+  const saving = claude.onclick();
+  assert.equal(claude["aria-disabled"], "true");
+  await claude.onclick();
+  await saving;
+  release();
+  await poll;
+  assert.equal(claude["aria-disabled"], "false");
+  assert.equal(claude["aria-checked"], "false");
+  await elements.codex_routing.onclick();
+  await elements.history_enabled.onclick();
+  assert.match(elements.forecastStorage.textContent, /continue in memory.*stays on disk/);
+  await elements.auto_refresh.onclick();
+  assert.equal(elements.auto_refresh["aria-checked"], "false");
+  assert.match(elements.refreshHint.textContent, /Hourly checks are off/);
+  assert.deepEqual(state.writes, Array(4).fill('"version"'));
+  const updated = { ...original, claude_routing: false, codex_routing: true, history_enabled: false, auto_refresh: false };
+  assert.deepEqual(state.config, updated);
+  await ui.save(connection("first", 1, { policy: { limit: 80 } }), { limit: null });
+  assert.deepEqual(state.config, { ...updated, accounts: {} });
+});
+
+test("stale preferences, missing ETags and rejected writes leave controls usable", async () => {
+  const { elements, state } = await configurationDashboard({});
+  state.config.claude_routing = false;
+  await elements.claude_routing.onclick();
+  assert.match(elements.message.textContent, /setting has changed/);
+  assert.equal(elements.claude_routing["aria-checked"], "false");
+  state.etag = "";
+  await elements.claude_routing.onclick();
+  assert.match(elements.message.textContent, /Missing configuration version/);
+  assert.equal(state.writes.length, 0);
+  state.etag = '"new"';
+  state.result = 412;
+  await elements.claude_routing.onclick();
+  assert.match(elements.message.textContent, /Another edit/);
+  assert.equal(elements.claude_routing["aria-checked"], "false");
+  assert.equal(elements.claude_routing["aria-disabled"], "false");
+  assert.deepEqual(state.writes, ['"new"']);
+});
+
+test("usage breakdown distinguishes measured zero counts from absent telemetry", () => {
+  const usage = { success: 12, failed: 0, ttft_samples: 0, models: [],
+    tracked_requests: 9, session_switches: 0, cache_read_tokens: 300, cache_creation_tokens: 120 };
+  const cells = ui.usageDetails(usage, true).children.at(-1).children[0].children;
+  assert.deepEqual(cells.map((cell) => cell.textContent), [
+    "Cache read tokens", "300", "Cache creation tokens", "120",
+    "Tracked requests", "9", "Session account switches", "0",
+  ]);
 });

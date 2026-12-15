@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"sort"
 	"strings"
@@ -16,23 +17,34 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.2.6"
+const pluginVersion = "0.3.0"
 const manualRefreshInterval = 30 * time.Second
+const maxConcurrentChecks = 4
 
 type rule struct {
 	Limit *float64   `json:"limit" yaml:"limit"`
 	Until *time.Time `json:"override_until,omitempty" yaml:"override_until"`
 }
 type settings struct {
-	Enabled  bool            `yaml:"enabled"`
-	Accounts map[string]rule `yaml:"accounts"`
+	Enabled        bool            `yaml:"enabled"`
+	Accounts       map[string]rule `yaml:"accounts"`
+	HistoryPath    string          `yaml:"history_path"`
+	HistoryEnabled bool            `yaml:"history_enabled"`
+	ClaudeRouting  bool            `yaml:"claude_routing"`
+	CodexRouting   bool            `yaml:"codex_routing"`
+	AutoRefresh    bool            `yaml:"auto_refresh"`
 }
 
 func parseSettings(raw []byte) (settings, error) {
-	var s settings
+	s := settings{HistoryEnabled: true, ClaudeRouting: true, AutoRefresh: true}
 	if err := yaml.Unmarshal(raw, &s); err != nil {
 		return s, errors.New("Invalid plugin configuration")
 	}
+	path, err := historyPath(s.HistoryPath)
+	if err != nil {
+		return s, err
+	}
+	s.HistoryPath = path
 	for id, r := range s.Accounts {
 		if strings.TrimSpace(id) == "" || (r.Limit != nil && (math.IsNaN(*r.Limit) || *r.Limit < 0 || *r.Limit > 100)) {
 			return s, errors.New("Weekly limit must be between 0 and 100")
@@ -66,6 +78,7 @@ type observation struct {
 	Error            string         `json:"error,omitempty"`
 	SampleSource     string         `json:"sample_source,omitempty"`
 	RefreshAfter     time.Time      `json:"refresh_after,omitzero"`
+	NextAutoRefresh  time.Time      `json:"next_auto_refresh,omitzero"`
 	Refreshing       bool           `json:"refreshing,omitempty"`
 }
 type hit struct {
@@ -76,14 +89,16 @@ type attempt struct{ ID, Model, chartModel string }
 type row struct {
 	account
 	observation
-	Policy        rule           `json:"policy"`
-	Active        map[string]int `json:"active"`
-	Usage         usageStats     `json:"usage"`
-	Last          *hit           `json:"last,omitempty"`
-	Fresh         bool           `json:"fresh"`
-	FiveHourFresh bool           `json:"five_hour_fresh"`
-	Override      bool           `json:"override"`
-	Gate          string         `json:"gate"`
+	Policy        rule            `json:"policy"`
+	Active        map[string]int  `json:"active"`
+	Usage         usageStats      `json:"usage"`
+	Last          *hit            `json:"last,omitempty"`
+	LastActiveAt  time.Time       `json:"last_active_at,omitzero"`
+	Fresh         bool            `json:"fresh"`
+	FiveHourFresh bool            `json:"five_hour_fresh"`
+	Override      bool            `json:"override"`
+	Gate          string          `json:"gate"`
+	Forecast      accountForecast `json:"forecast"`
 }
 type router struct {
 	mu              sync.RWMutex
@@ -97,12 +112,16 @@ type router struct {
 	providerHistory map[string]*activityHistory
 	startedAt       time.Time
 	usage           map[string]*accountUsage
+	sessions        map[[32]byte]sessionVisit
+	trends          quotaHistory
 	last            map[string]hit
+	lastActive      map[string]time.Time
 	inventoryError  string
 	inventoryReady  bool
 	hostProxy       *string // nil until the host supplies an explicit proxy setting
-	cancelRefresh   context.CancelFunc
+	checks          map[string]context.CancelFunc
 	cancel          context.CancelFunc
+	stopHistory     func()
 	done            chan struct{}
 	wake            chan struct{}
 }
@@ -111,8 +130,11 @@ func newRouter() *router {
 	now := time.Now()
 	return &router{
 		inventory: map[string]account{}, readings: map[string]observation{},
-		active: map[string]attempt{}, last: map[string]hit{}, seenModels: map[string]int64{},
-		startedAt: now, usage: map[string]*accountUsage{},
+		checks: make(map[string]context.CancelFunc),
+		active: map[string]attempt{}, last: map[string]hit{}, lastActive: map[string]time.Time{},
+		seenModels: map[string]int64{},
+		startedAt:  now, usage: map[string]*accountUsage{},
+		sessions: make(map[[32]byte]sessionVisit), trends: newQuotaHistory(),
 		history: newActivityHistory(now), wake: make(chan struct{}, 1),
 		providerHistory: map[string]*activityHistory{
 			"claude": newActivityHistory(now), "codex": newActivityHistory(now),
@@ -122,10 +144,7 @@ func newRouter() *router {
 func (r *router) configure(s settings) {
 	r.lifecycle.Lock()
 	defer r.lifecycle.Unlock()
-	r.mu.Lock()
-	r.config = s
-	r.setHostProxyLocked(nil)
-	r.mu.Unlock()
+	r.applySettings(s)
 	if !s.Enabled {
 		r.stopWorker()
 		return
@@ -143,6 +162,10 @@ func (r *router) stopWorker() {
 		<-r.done
 		r.cancel = nil
 	}
+	if r.stopHistory != nil {
+		r.stopHistory()
+		r.stopHistory = nil
+	}
 }
 func (r *router) stop() {
 	r.lifecycle.Lock()
@@ -156,15 +179,17 @@ func (r *router) stop() {
 func (r *router) run(ctx context.Context) {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
+	var checks sync.WaitGroup
+	defer checks.Wait()
 	r.scanInventory()
 	for {
+		r.startRefreshes(ctx, &checks)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 			r.scanInventory()
 		case <-r.wake:
-			r.runRequestedRefresh(ctx)
 		}
 	}
 }
@@ -202,12 +227,16 @@ func (r *router) requestRefresh(scope refreshScope, now time.Time) (refreshResul
 		result.Scheduled++
 	}
 	if result.Scheduled > 0 {
-		select {
-		case r.wake <- struct{}{}:
-		default:
-		}
+		r.signalRefresh()
 	}
 	return result, nil
+}
+
+func (r *router) signalRefresh() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (r *router) setHostProxyLocked(proxy *string) {
@@ -215,8 +244,8 @@ func (r *router) setHostProxyLocked(proxy *string) {
 		return
 	}
 	r.hostProxy = proxy
-	if r.cancelRefresh != nil {
-		r.cancelRefresh()
+	for _, cancel := range r.checks {
+		cancel()
 	}
 	// A click on a previous route must never be replayed after reconfiguration.
 	for id, o := range r.readings {
@@ -224,6 +253,9 @@ func (r *router) setHostProxyLocked(proxy *string) {
 			o.Refreshing = false
 			r.readings[id] = o
 		}
+	}
+	if proxy != nil && r.config.AutoRefresh {
+		r.signalRefresh()
 	}
 }
 func (r *router) scanInventory() {
@@ -265,6 +297,11 @@ func (r *router) scanInventory() {
 	r.replaceInventory(inventory, now)
 	for id := range r.readings {
 		a, exists := inventory[id]
+		if !exists || a.Disabled {
+			if cancel := r.checks[id]; cancel != nil {
+				cancel()
+			}
+		}
 		if !exists {
 			delete(r.readings, id)
 		} else if a.Disabled {
@@ -275,57 +312,74 @@ func (r *router) scanInventory() {
 	}
 }
 
-// Only the management refresh action marks accounts as ready for an upstream GET.
-func (r *router) runRequestedRefresh(ctx context.Context) {
-	r.mu.Lock()
-	var due []account
-	for id, o := range r.readings {
-		if a, exists := r.inventory[id]; exists && !a.Disabled && o.Refreshing {
-			due = append(due, a)
+type refreshJob struct {
+	account
+	source string
+}
+
+// Spread background reads across accounts. A longer provider backoff always wins.
+func nextRefresh(now, retryAfter time.Time) time.Time {
+	next := now.Add(45*time.Minute + rand.N(30*time.Minute+1))
+	if next.Before(retryAfter) {
+		return retryAfter
+	}
+	return next
+}
+
+// Only take work that can start now. Give clicks priority and reconsider any
+// remaining accounts against the latest traffic when a slot becomes available.
+func (r *router) dueRefreshes(now time.Time) []refreshJob {
+	free := maxConcurrentChecks - len(r.checks)
+	if free <= 0 {
+		return nil
+	}
+	var due, automatic []refreshJob
+	for id, a := range r.inventory {
+		if a.Disabled || r.checks[id] != nil {
+			continue
+		}
+		o := r.readings[id]
+		if o.Refreshing {
+			due = append(due, refreshJob{a, "manual"})
+			if len(due) == free {
+				return due
+			}
+		} else if len(automatic) < free && r.config.AutoRefresh && r.inventoryReady &&
+			!now.Before(o.NextAutoRefresh) && !now.Before(o.RefreshAfter) {
+			automatic = append(automatic, refreshJob{a, "automatic"})
 		}
 	}
-	if len(due) == 0 || !r.config.Enabled || r.hostProxy == nil || ctx.Err() != nil {
-		r.mu.Unlock()
+	for _, job := range automatic[:min(free-len(due), len(automatic))] {
+		o := r.readings[job.ID]
+		o.Refreshing = true
+		r.readings[job.ID] = o
+		due = append(due, job)
+	}
+	return due
+}
+
+func (r *router) startRefreshes(ctx context.Context, workers *sync.WaitGroup) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.config.Enabled || r.hostProxy == nil || ctx.Err() != nil {
 		return
 	}
 	proxy := *r.hostProxy
-	ctx, cancel := context.WithCancel(ctx)
-	r.cancelRefresh = cancel
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		cancel()
-		r.cancelRefresh = nil
-		r.mu.Unlock()
-	}()
-	var workers sync.WaitGroup
-	jobs := make(chan account)
-	for i := 0; i < min(4, len(due)); i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for a := range jobs {
-				if ctx.Err() != nil {
-					return
-				}
-				s, err := fetchQuota(ctx, a, proxy)
-				r.record(ctx, a.ID, s, err, time.Now())
-			}
-		}()
+	for _, job := range r.dueRefreshes(time.Now()) {
+		check, cancel := context.WithCancel(ctx)
+		r.checks[job.ID] = cancel
+		workers.Go(func() {
+			s, err := fetchQuota(check, job, proxy)
+			r.record(check, job.ID, job.source, s, err, time.Now())
+			cancel()
+			r.mu.Lock()
+			delete(r.checks, job.ID)
+			r.mu.Unlock()
+			r.signalRefresh()
+		})
 	}
-	for _, a := range due {
-		select {
-		case jobs <- a:
-		case <-ctx.Done():
-			close(jobs)
-			workers.Wait()
-			return
-		}
-	}
-	close(jobs)
-	workers.Wait()
 }
-func (r *router) record(ctx context.Context, id string, windows *quotaWindows, err error, now time.Time) {
+func (r *router) record(ctx context.Context, id, source string, windows *quotaWindows, err error, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if ctx.Err() != nil {
@@ -335,7 +389,8 @@ func (r *router) record(ctx context.Context, id string, windows *quotaWindows, e
 	o.Refreshing = false
 	o.RefreshAfter = now.Add(manualRefreshInterval)
 	if windows != nil {
-		applyQuotaWindows(&o, *windows, "manual")
+		applyQuotaWindows(&o, *windows, source)
+		r.observeQuota(id, r.readings[id], o)
 	}
 	if err != nil {
 		o.Error = err.Error()
@@ -348,12 +403,13 @@ func (r *router) record(ctx context.Context, id string, windows *quotaWindows, e
 			o.RefreshAfter = now.Add(backoff.delay)
 		}
 	}
+	o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
 	r.readings[id] = o
 }
 
 func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
 	if windows.Weekly != nil && windows.Weekly.At.After(o.WeeklyAbsentAt) && newerSample(o.Current, windows.Weekly) {
-		if o.Current != nil && !o.Current.Reset.Equal(windows.Weekly.Reset) {
+		if o.Current != nil && !sameWindow(o.Current.Reset, windows.Weekly.Reset, windows.Weekly.At) {
 			o.Previous = o.Current
 		}
 		o.Current, o.SampleSource, o.Error, o.WeeklyAbsentAt = windows.Weekly, source, "", time.Time{}
@@ -408,7 +464,10 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 	if p.Limit == nil {
 		return "", false
 	}
-	if s.fresh(now) && p.Until != nil && p.Until.Equal(s.Reset) && now.Before(*p.Until) {
+	// A quiet account cannot produce a new usage header if the old one locks it
+	// out. Keep the last measured balance until its reset, never into a new week.
+	current := s != nil && !s.At.IsZero() && !s.At.After(now) && now.Before(s.Reset)
+	if current && p.Until != nil && sameWindow(*p.Until, s.Reset, now) {
 		if s.Used >= 100 {
 			return "limit", true
 		}
@@ -417,7 +476,7 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 	if *p.Limit == 0 {
 		return "limit", false
 	}
-	if !s.fresh(now) {
+	if !current {
 		return "unknown", false
 	}
 	if s.Used >= *p.Limit {
@@ -429,10 +488,19 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 // Inventory refreshes can add or remove a connection while a stream is open.
 // Both replaceInventory and setAttempt run under the router's write lock.
 func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
+	for key, visit := range r.sessions {
+		if _, ok := inventory[visit.account]; !ok || now.Sub(visit.at) >= time.Hour {
+			delete(r.sessions, key)
+		}
+	}
 	for id := range r.inventory {
 		if _, exists := inventory[id]; !exists {
+			key := accountKey(r.inventory[id])
+			delete(r.trends.series, seriesKey{key, "weekly"})
+			delete(r.trends.series, seriesKey{key, "five_hour"})
 			delete(r.usage, id)
 			delete(r.last, id)
+			delete(r.lastActive, id)
 		}
 	}
 	levels := make(map[string]activityLevel, len(r.providerHistory))
@@ -468,6 +536,11 @@ func (r *router) setAttempt(requestID string, next attempt, now time.Time) {
 		return
 	}
 	before := r.active[requestID]
+	// A short request may start and finish between dashboard polls. Reassignment
+	// ends the previous account's attempt even when no successful usage follows.
+	if _, known := r.inventory[before.ID]; known && before.ID != next.ID && now.After(r.lastActive[before.ID]) {
+		r.lastActive[before.ID] = now.UTC()
+	}
 	previous := r.providerHistory[r.inventory[before.ID].Provider]
 	current := r.providerHistory[r.inventory[next.ID].Provider]
 	if before.chartModel != "" {
@@ -531,10 +604,15 @@ func (r *router) overview(now time.Time) any {
 	rows := make([]row, 0, len(r.inventory))
 	for id, a := range r.inventory {
 		rr := row{account: a, observation: r.readings[id], Policy: r.config.Accounts[id], Active: map[string]int{}}
+		if !r.config.AutoRefresh || a.Disabled {
+			rr.NextAutoRefresh = time.Time{}
+		}
 		rr.Usage = r.usage[id].stats(now)
+		rr.LastActiveAt = r.lastActive[id]
 		rr.Fresh = rr.Current.fresh(now)
 		rr.FiveHourFresh = rr.FiveHour != nil && now.Before(rr.FiveHour.At.Add(sampleTTL)) && now.Before(rr.FiveHour.Reset)
 		rr.Gate, rr.Override = decision(rr.Policy, rr.Current, now)
+		rr.Forecast = r.trends.forecast(rr, now)
 		for _, running := range r.active {
 			if running.ID == id {
 				rr.Active[running.Model]++
@@ -551,6 +629,8 @@ func (r *router) overview(now time.Time) any {
 		}
 		return rows[i].Priority > rows[j].Priority
 	})
+	r.trends.setPoolRates(rows, now)
+	rankForecasts(rows, r.config, now)
 	providerHistory := make(map[string][]int, len(r.providerHistory))
 	providerModels := make(map[string]map[string][]int, len(r.providerHistory))
 	activeModels := make(map[string]map[string]int, len(r.providerHistory))
@@ -565,6 +645,14 @@ func (r *router) overview(now time.Time) any {
 	}
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
+		"settings": map[string]bool{
+			"history_enabled":   r.config.HistoryEnabled,
+			"auto_refresh":      r.config.AutoRefresh,
+			"claude_routing":    r.config.ClaudeRouting,
+			"codex_routing":     r.config.CodexRouting,
+			"routing_supported": false,
+		},
+		"forecast":                  summarizeForecast(rows, r.trends.storage, now),
 		"history_by_provider":       providerHistory,
 		"history_by_model":          models,
 		"history_by_provider_model": providerModels,

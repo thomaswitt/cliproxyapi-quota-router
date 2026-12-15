@@ -3,15 +3,18 @@ const byId = (id) => document.getElementById(id);
 const plugin = "weekly-quota-router";
 const api = "/v0/management/plugins/" + plugin;
 const configPath = "/v8/management/config/plugins/configs/" + plugin;
+const settingDefaults = { claude_routing: true, codex_routing: false, history_enabled: true, auto_refresh: true };
 const number = new Intl.NumberFormat("en-GB", { maximumFractionDigits: 2 });
-const date = (value, showSeconds = false) =>
-  new Date(value).toLocaleString("en-GB", {
-    day: "2-digit",
-    month: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: showSeconds ? "2-digit" : undefined,
-  });
+const twoDigits = (n) => String(n).padStart(2, "0");
+function localDay(d) {
+  return `${d.getFullYear()}-${twoDigits(d.getMonth() + 1)}-${twoDigits(d.getDate())}`;
+}
+function date(value, showSeconds = false) {
+  const d = new Date(value);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const time = `${twoDigits(d.getHours())}:${twoDigits(d.getMinutes())}`;
+  return localDay(d) + " " + time + (showSeconds ? ":" + twoDigits(d.getSeconds()) : "");
+}
 const pct = (n) => number.format(n) + "%";
 const minute = 60_000;
 // The persisted rule is a usage cap. Keep the edit form in remaining-quota units.
@@ -20,7 +23,8 @@ let key = "",
   rows = [],
   provider = "all",
   snapshot = {},
-  loading = false,
+  nextRoutingRead = 0,
+  loading = null,
   writing = false,
   edit = null;
 const el = (tag, text, cls) => {
@@ -34,14 +38,17 @@ function notify(text) {
   byId("message").textContent = text || "";
   byId("message").hidden = !text;
 }
-async function request(path, options = {}) {
-  const res = await fetch(path, {
+function managementFetch(path, options = {}) {
+  return fetch(path, {
     ...options,
     cache: "no-store",
     redirect: "error",
     credentials: "same-origin",
     headers: { Authorization: "Bearer " + key, ...options.headers },
   });
+}
+async function request(path, options) {
+  const res = await managementFetch(path, options);
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       key = "";
@@ -69,11 +76,15 @@ function availability(a, now) {
   if (a.gate === "limit" && a.policy.limit === 0 && !a.override)
     return indefinite("Weekly reserve reached");
 
-  let blocked = "", availableAt = 0;
-  function waitUntil(time, reason) {
-    if (time > now && time >= availableAt) {
+  let blocked = "", availableAt = 0, quotaClass = "", latestLimit = "";
+  function waitUntil(time, reason, limit = "") {
+    if (!(time > now)) return;
+    // The weekly alert wins even if a shorter window resets later.
+    if (limit && quotaClass !== "weeklyExhausted") quotaClass = limit;
+    if (time >= availableAt) {
       availableAt = time;
       blocked = reason;
+      latestLimit = limit;
     }
   }
   const cooldowns = activeCooldowns(a, now);
@@ -90,31 +101,34 @@ function availability(a, now) {
   const weeklyReached = weekly && (weekly.rejected || weekly.used >= 100);
   const sessionReset = Date.parse(session?.reset), weeklyReset = Date.parse(weekly?.reset);
   if (sessionReached)
-    waitUntil(sessionReset, "5-hour limit reached · resets " + date(sessionReset));
-  const weeklyReason = a.override || a.policy?.limit === 100 || a.sample?.used >= 100
-    ? "Weekly quota exhausted" : "Weekly reserve reached";
+    waitUntil(sessionReset, "5-hour limit reached · resets " + date(sessionReset), "fiveHourLimited");
+  const exhausted = a.override || a.policy?.limit === 100 || a.sample?.used >= 100;
+  const weeklyReason = exhausted ? "Weekly quota exhausted" : "Weekly reserve reached";
   if (a.gate === "limit") {
     const reset = Date.parse(a.sample?.reset);
-    waitUntil(reset, weeklyReason + " · resets " + date(reset));
+    waitUntil(reset, weeklyReason + " · resets " + date(reset), exhausted ? "weeklyExhausted" : "");
   } else if (a.gate === "unknown" && a.policy?.limit > 0 && weekly?.used >= a.policy.limit &&
              Date.parse(a.policy.override_until) !== weeklyReset) {
     waitUntil(weeklyReset, "Weekly reserve reached · resets " + date(weeklyReset));
   }
   if (weeklyReached)
-    waitUntil(weeklyReset, "Weekly quota exhausted · resets " + date(weeklyReset));
+    waitUntil(weeklyReset, "Weekly quota exhausted · resets " + date(weeklyReset), "weeklyExhausted");
 
   const credentials = cooldowns.filter((c) => c.scope === "credential");
   for (const c of credentials) {
     const retry = Date.parse(c.retry_at);
-    let reason = "Cooling until " + date(retry, true);
     // The host can add a short grace period to a provider quota reset.
     if (["quota", "credential_quota"].includes(c.reason)) {
-      if (weeklyReached && retry >= weeklyReset && retry - weeklyReset <= minute)
-        reason = "Weekly quota exhausted · retry " + date(retry, true);
-      else if (sessionReached && retry >= sessionReset && retry - sessionReset <= minute)
-        reason = "5-hour limit reached · retry " + date(retry, true);
+      if (weeklyReached && retry >= weeklyReset && retry - weeklyReset <= minute) {
+        waitUntil(retry, "Weekly quota exhausted · retry " + date(retry, true), "weeklyExhausted");
+        continue;
+      }
+      if (sessionReached && retry >= sessionReset && retry - sessionReset <= minute) {
+        waitUntil(retry, "5-hour limit reached · retry " + date(retry, true), "fiveHourLimited");
+        continue;
+      }
     }
-    waitUntil(retry, reason);
+    waitUntil(retry, "Cooling until " + date(retry, true));
   }
   // An aggregate retry may describe just one model even when siblings can serve.
   if (!credentials.length && !(a.models?.length && modelRetries.size) && (a.unavailable || !a.cooldowns)) {
@@ -122,26 +136,88 @@ function availability(a, now) {
     if (retry > now) waitUntil(retry, "Cooling until " + date(retry, true));
     else if (a.unavailable && !(retry > 0)) return indefinite("Provider unavailable");
   }
-  if (a.gate === "unknown")
-    return blocked ? { blocked: blocked + " · quota check required", availableAt } : indefinite("Waiting for weekly quota");
+  if (a.gate === "unknown") {
+    const check = a.refreshing ? "Checking weekly quota"
+      : nextAutomaticCheck(a) ? "Weekly quota check scheduled"
+      : "Refresh quota to verify the weekly reserve";
+    if (!blocked) return indefinite(check);
+    blocked += " · " + check;
+  }
   if (a.gate === "limit" && !blocked) return indefinite(weeklyReason);
-  return { blocked, availableAt };
+  if (quotaClass === "weeklyExhausted" && latestLimit !== quotaClass)
+    blocked = "Weekly quota exhausted · " + blocked;
+  return { blocked, availableAt, quotaClass };
 }
 
-function routeOrder(accounts, now = Date.now()) {
+function routeOrder(accounts, now = Date.now(), settings) {
   const routes = accounts.map((account) => ({
     account,
     count: Object.values(account.active).reduce((sum, n) => sum + n, 0),
     ...availability(account, now),
   }));
-  // The host chooses among tied credentials per request. Keep ties stable on screen.
+  const nextPriority = new Map(), activePriority = new Map();
+  for (const { account: a, count, blocked } of routes) {
+    if (blocked) continue;
+    const priorities = count ? activePriority : nextPriority;
+    priorities.set(a.provider, Math.max(priorities.get(a.provider) ?? -Infinity, a.priority));
+  }
+  for (const route of routes) {
+    const { account: a, count, blocked } = route;
+    if (count) {
+      route.state = "Serving now × " + count;
+      route.light = "serving";
+    } else if (blocked) {
+      route.state = blocked;
+      route.light = a.disabled ? "disabled" : route.quotaClass || "blocked";
+    } else if (settings?.routing_supported && settings[a.provider + "_routing"]) {
+      const rank = staleEstimate(a) ? 0 : a.forecast?.rank;
+      route.state = rank ? "New session rank " + rank : "Available";
+      route.light = rank === 1 ? "next" : "fallback";
+    } else {
+      const first = a.priority === nextPriority.get(a.provider);
+      const next = first && a.priority >= (activePriority.get(a.provider) ?? -Infinity);
+      const provider = a.provider === "claude" ? "Claude" : "Codex";
+      route.upNext = next;
+      route.state = (next ? "Up next for " : first ? "Next fallback for " : "Fallback for ") + provider;
+      route.light = next ? "next" : "fallback";
+    }
+  }
   return routes.sort(
     (a, b) =>
-      Number(b.count > 0) - Number(a.count > 0) ||
-      (!a.count && a.availableAt !== b.availableAt ? a.availableAt - b.availableAt : 0) ||
+      (a.availableAt !== b.availableAt ? a.availableAt - b.availableAt : 0) ||
       b.account.priority - a.account.priority ||
       a.account.id.localeCompare(b.account.id),
   );
+}
+
+// Keep promotion order across provider tabs. Only the request count drives the live light.
+let promoted = new Map();
+function displayRoutes(accounts, now, settings, selected = "all") {
+  const recent = [], rest = [];
+  for (const route of routeOrder(accounts, now, settings)) {
+    const last = Date.parse(route.account.last_active_at);
+    if (route.count || (!route.blocked && last <= now && now < last + minute))
+      recent.push(route);
+    else rest.push(route);
+  }
+  const position = ({ account, count }) => promoted.get(account.id) ?? promoted.size + (count ? 0 : 1);
+  recent.sort((a, b) => position(a) - position(b));
+  promoted = new Map(recent.map(({ account }, i) => [account.id, i]));
+  return recent.concat(rest).filter(({ account }) => selected === "all" || account.provider === selected);
+}
+
+function drawConnectionLights(routes) {
+  const lights = byId("connectionLights");
+  lights.replaceChildren();
+  const names = routes.map(({ account }) => label(account).split("@").at(-1));
+  for (const [i, { account, state, light, count, blocked }] of routes.entries()) {
+    const name = names[i];
+    const short = names.indexOf(name) === names.lastIndexOf(name) ? name : label(account);
+    const item = el("li", short, light);
+    item.title = label(account) + " · " + state + (count && blocked ? " · " + blocked + " for new requests" : "");
+    item.setAttribute("aria-label", item.title);
+    lights.append(item);
+  }
 }
 
 function modelStyle(name) {
@@ -233,7 +309,7 @@ function button(text, fn, cls) {
   return b;
 }
 
-function usageDetails(usage, expanded) {
+function usageDetails(usage, expanded, account) {
   const details = el("details", undefined, "usage");
   details.open = expanded;
   const summary = el("summary");
@@ -254,7 +330,7 @@ function usageDetails(usage, expanded) {
         ? number.format(ttft) + " ms"
         : number.format(ttft / 1000) + " s";
   const timing = el(
-    "span",
+    "small",
     "P95 first token " +
       latency +
       " (n=" +
@@ -263,20 +339,24 @@ function usageDetails(usage, expanded) {
   );
   timing.title =
     "95th percentile of time to first token, after 20 successful streaming samples";
-  summary.append(timing);
   details.append(summary);
+  if (account?.last)
+    details.append(el("small", "Last success " + date(account.last.at) + " · " + account.last.model));
+  details.append(timing);
   const breakdown = el("div", undefined, "breakdown");
   const tokens = el("dl");
   for (const [label, key] of [
-    ["Input", "input_tokens"],
-    ["Output", "output_tokens"],
-    ["Cached", "cached_tokens"],
-    ["Reasoning", "reasoning_tokens"],
+    ["Input tokens", "input_tokens"],
+    ["Output tokens", "output_tokens"],
+    ["Cached tokens", "cached_tokens"],
+    ["Cache read tokens", "cache_read_tokens"],
+    ["Cache creation tokens", "cache_creation_tokens"],
+    ["Reasoning tokens", "reasoning_tokens"],
+    ["Tracked requests", "tracked_requests"],
+    ["Session account switches", "session_switches"],
   ]) {
-    tokens.append(
-      el("dt", label + " tokens"),
-      el("dd", number.format(usage[key])),
-    );
+    if (usage[key] != null)
+      tokens.append(el("dt", label), el("dd", number.format(usage[key])));
   }
   breakdown.append(tokens);
   if (usage.models.length) {
@@ -346,9 +426,14 @@ function chooseTab(tab) {
   tab.focus();
 }
 
-function canRefreshQuota(account) {
-  const waiting = Date.parse(account.refresh_after) > Date.now();
+function canRefreshQuota(account, now = Date.now()) {
+  const waiting = Date.parse(account.refresh_after) > now;
   return !account.disabled && !account.refreshing && !waiting;
+}
+
+function nextAutomaticCheck(a) {
+  const next = Date.parse(a.next_auto_refresh);
+  return next > 0 ? next : null;
 }
 
 function timeUntil(reset, now) {
@@ -359,25 +444,233 @@ function timeUntil(reset, now) {
   return hours + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
 }
 
-function quotaWindow(title, sample, source, fresh, now, reserve = null, missing = "No reading yet") {
-  const cell = el("div", undefined, "quotaWindow");
-  cell.append(el("div", title, "cellTitle"));
+// Host data can supersede an estimate between the two management reads.
+function staleEstimate(a) {
+  return ["weekly", "five_hour"].some((kind) =>
+    (a.forecast?.[kind] && !a[kind + "_estimate"]) ||
+    (a[kind + "_absent_at"] && a[kind]),
+  );
+}
+
+// The v8 inventory includes the tier even when the displayed plan is Team.
+// Tier multipliers approximate relative capacity. They are never routing weights.
+function claudePlan(file) {
+  const tier = String(file?.rate_limit_tier ?? "").trim().toLowerCase();
+  const org = String(file?.organization_type ?? "").trim().toLowerCase();
+  const match = tier.match(/(?:^|_)claude_max_(5|20)x$/);
+  const weight = match ? Number(match[1]) : org === "claude_pro" ? 1 : null;
+  const name = org === "claude_team" ? "Team" : match ? "Max " + weight + "x" :
+    org === "claude_pro" ? "Pro" : org === "claude_max" ? "Max" : "";
+  return { name, weight };
+}
+
+function weeklyPool(accounts, now) {
+  const members = accounts.filter((a) => !a.disabled && (a.policy?.limit !== 0 || a.override));
+  if (!members.length) return "";
+  let capacity = 0, remaining = 0, rate = 0, covered = 0, nextReset = Infinity;
+  for (const a of members) {
+    const w = a.weekly ?? a.sample;
+    const at = Date.parse(w?.at), reset = Date.parse(w?.reset);
+    const used = w?.rejected ? 100 : w?.used;
+    if (a.requiresSignIn || !(at <= now && now - at <= 75 * minute && reset > now) || !Number.isFinite(used))
+      return "";
+    // A newer host reading can already describe a different week.
+    if (a.sample && (Math.abs(reset - Date.parse(a.sample.reset)) > 1000 || used < a.sample.used - 1e-10))
+      return "";
+    const weight = members.length === 1 ? 1 : a.plan?.weight;
+    if (!weight) return "";
+    const limit = a.override ? 100 : a.policy?.limit ?? 100;
+    capacity += weight * 100;
+    remaining += weight * Math.max(0, limit - used);
+    rate += weight * (a.forecast?.pool_rate ?? 0);
+    covered = Math.max(covered, a.forecast?.pool_seconds ?? 0);
+    nextReset = Math.min(nextReset, reset);
+  }
+  if (remaining === 0) return "No usable weekly quota until " + date(nextReset);
+  const balance = "~" + pct(Math.round(1000 * remaining / capacity) / 10) + " of weekly quota usable";
+  const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
+  if (!rate) return balance + " · no recent usage trend" + history;
+  const until = now + remaining / rate * 60 * minute;
+  return balance + (until >= nextReset
+    ? " · enough until the next reset"
+    : " · estimated to run out " + date(until)) + history;
+}
+
+function poolForecast(pool, accounts, now) {
+  if (pool.complete && accounts.some(staleEstimate))
+    return "Awaiting an updated forecast";
+  if (!pool.complete || (!pool.empty_at && pool.accounts > 1)) {
+    const weekly = weeklyPool(accounts, now);
+    if (weekly) return weekly;
+  }
+  if (!pool.complete)
+    return `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
+  if (!pool.empty_at) return "No quota gap projected";
+  const start = Date.parse(pool.empty_at);
+  const end = Date.parse(pool.until);
+  if (end <= now) return "Awaiting an updated forecast";
+  return "Projected quota gap " + (start <= now ? "now" : "from " + date(start)) +
+    (end > start ? " until " + date(end) : "");
+}
+
+// Host counters survive plugin reloads. Quota checks alone are not model traffic.
+function hasModelTraffic(a) {
+  return a.hostRequests || a.last || a.usage?.success > 0 || a.usage?.failed > 0 ||
+    Object.values(a.active ?? {}).some((count) => count > 0);
+}
+
+function preferredAccount(accounts, now) {
+  let first;
+  for (const a of accounts) {
+    if (!(a.forecast?.rank > 0) || availability(a, now).blocked) continue;
+    if (staleEstimate(a)) return;
+    if (!first || a.forecast.rank < first.forecast.rank) first = a;
+  }
+  return first;
+}
+
+function routingAdvice(routing) {
+  if (!routing || typeof routing !== "object" || Array.isArray(routing)) return "";
+  const changes = [];
+  if (!routing["session-affinity"]) changes.push("session-affinity to true");
+  const ttl = String(routing["session-affinity-ttl"] ?? "").trim();
+  // An omitted TTL already defaults to one hour.
+  if (ttl && !/^(?:1h(?:0m)?(?:0s)?|60m(?:0s)?|3600s)$/.test(ttl))
+    changes.push("session-affinity-ttl to 1h");
+  if (String(routing["session-affinity-rebind-on"]).trim().toLowerCase() !== "quota")
+    changes.push("session-affinity-rebind-on to quota");
+  return changes.length
+    ? "For Claude cache reuse, consider setting " + changes.join(", ") + " in CLIProxyAPI routing."
+    : "";
+}
+
+async function updateRoutingAdvice() {
+  const note = byId("routingAdvice");
+  note.hidden = !snapshot.settings?.claude_routing || !note.textContent;
+  if (!snapshot.settings?.claude_routing || Date.now() < nextRoutingRead) return;
+  nextRoutingRead = Date.now() + 5 * minute;
+  const login = key;
+  let advice = "";
+  try {
+    const res = await managementFetch("/v8/management/config/routing");
+    if (res.ok) advice = routingAdvice(await res.json());
+  } catch {
+    // Optional host settings must not interrupt dashboard updates or sign out the user.
+  }
+  if (key !== login) return;
+  note.textContent = advice;
+  note.hidden = !snapshot.settings?.claude_routing || !advice;
+}
+
+function routeBadge(label, kind, hint) {
+  const badge = el("span", label, "routeBadge " + kind);
+  badge.tabIndex = 0;
+  badge.setAttribute("data-hint", hint);
+  badge.setAttribute("aria-label", hint);
+  return badge;
+}
+
+function drawForecast(forecast, visible, now, settings) {
+  byId("forecastSettings").hidden = !settings;
+  const hint = byId("routingHint");
+  const refresh = byId("refreshHint");
+  refresh.hidden = !settings;
+  hint.hidden = !settings;
+  if (settings) {
+    for (const name of Object.keys(settingDefaults))
+      byId(name).setAttribute("aria-checked", String(settings[name] ?? settingDefaults[name]));
+    hint.className = settings.routing_supported ? "" : "warn";
+    hint.textContent = settings.routing_supported
+      ? "Forecast routing prefers accounts with at least an hour of quota for new sessions."
+      : "Forecast only. This version of CLIProxyAPI cannot apply the saved routing preferences.";
+    refresh.textContent = settings.auto_refresh === false
+      ? "Hourly checks are off. Refresh manually or use readings from traffic."
+      : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts. Missing readings trigger a check at startup.";
+  }
+  const pools = byId("forecastPools");
+  const badges = new Map();
+  pools.replaceChildren();
+  for (const name of ["claude", "codex"]) {
+    const pool = forecast?.providers?.[name];
+    const accounts = visible.filter((a) => a.provider === name);
+    if (!pool?.accounts || !accounts.some(hasModelTraffic)) continue;
+    const line = el("p");
+    const providerName = name === "claude" ? "Claude" : "Codex";
+    const text = poolForecast(pool, accounts, now);
+    line.append(
+      el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
+      el("span", text, pool.empty_at && pool.complete ? "warn" : ""),
+    );
+    if (settings?.[name + "_routing"]) {
+      const first = preferredAccount(accounts, now);
+      if (first) {
+        const verb = settings.routing_supported ? "prefer" : "would prefer";
+        const text = `New ${providerName} sessions ${verb} ${label(first)} if the model is available.`;
+        badges.set(first.id, routeBadge("Preferred", "preferred", text));
+      }
+    }
+    pools.append(line);
+  }
+  const storage = byId("forecastStorage");
+  const degraded = forecast?.storage === "unavailable";
+  storage.className = degraded ? "warn" : "";
+  storage.textContent = degraded
+    ? "History storage unavailable. Estimates use in-memory readings only."
+    : settings?.history_enabled === false
+      ? "Forecasts continue in memory. Previously saved history stays on disk."
+      : forecast?.storage === "memory" ? "History is kept in memory only." : "";
+  storage.hidden = !storage.textContent;
+  byId("forecast").hidden = !pools.childElementCount;
+  byId("forecastDetails").hidden = !settings && !storage.textContent;
+  return badges;
+}
+
+function estimateText(estimate, reserve, now) {
+  const limit = Date.parse(estimate.limit_at);
+  const rate = estimate.rate > 0 && estimate.rate < 0.01 ? "<0.01" : number.format(estimate.rate);
+  const pace = rate + " pts/h";
+  if (Number.isFinite(limit)) {
+    const when = limit > now ? "in " + timeUntil(limit, now) : "now";
+    return `Est. ${reserve ? "reserve" : "limit"} ${when} · ${pace}`;
+  }
+  const left = estimate.unused == null ? "Reset first" : `Est. ${pct(estimate.unused)} unused at reset`;
+  return left + " · " + pace;
+}
+
+function quotaWindow(account, kind, now, horizon, expanded = false) {
+  const weekly = kind === "weekly";
+  const sample = account[kind];
+  const source = account[kind + "_source"];
+  const fresh = account[kind + "_fresh"] && !(weekly && account.gate === "unknown");
+  const estimate = account[kind + "_estimate"];
+  const reserve = weekly && account.policy.limit != null ? complement(account.policy.limit) : null;
+  const checked = Date.parse(account[kind + "_absent_at"]);
+  const expandable = sample || checked > 0;
+  const cell = el(expandable ? "details" : "div", undefined, "quotaWindow " + kind);
+  const head = el(expandable ? "summary" : "div", undefined, "windowHead");
+  if (expandable) cell.open = expanded;
+  head.append(el("span", weekly ? "Weekly quota" : "5-hour limit", "cellTitle"));
+  cell.append(head);
   if (!sample) {
-    cell.append(el("small", missing));
+    head.append(el("small", checked > 0 ? "No window reported" : "No reading yet"));
+    if (checked > 0) cell.append(el("small", "Last checked " + date(checked)));
     return cell;
   }
   const reset = Date.parse(sample.reset);
   if (reset <= now) {
-    cell.append(el("b", "Awaiting new window"), el("small", "Last window ended " + date(reset)));
+    head.append(el("small", "No reading since reset"));
+    cell.append(el("small", "Last window ended " + date(reset)));
     return cell;
   }
+  const prefix = fresh ? "" : "Last known · ";
+  const limitClass = weekly ? "weeklyExhausted" : "fiveHourLimited";
   if (sample.used == null) {
-    cell.append(el("b", "Limit reached", "warn"));
+    head.append(el("b", prefix + "Limit reached", limitClass));
   } else {
     const left = complement(sample.used);
     const balance = left > 0 && left < 0.01 ? "<0.01%" : pct(left);
-    cell.append(el("b", balance + " left", left === 0 || sample.rejected ? "num warn" : "num"));
-    const meter = el("div", undefined, "meter"), bar = el("i");
+    head.append(el("b", prefix + balance + " left", left === 0 || sample.rejected ? "num " + limitClass : "num"));
+    const meter = el("span", undefined, fresh ? "meter" : "meter historical"), bar = el("i");
     bar.style.width = left + "%";
     meter.append(bar);
     if (reserve != null) {
@@ -386,14 +679,64 @@ function quotaWindow(title, sample, source, fresh, now, reserve = null, missing 
       mark.title = "Reserve " + pct(reserve);
       meter.append(mark);
     }
-    cell.append(meter);
+    head.append(meter);
   }
-  cell.append(
-    el("small", "Resets " + date(reset) + " · in " + timeUntil(reset, now)),
-    el("small", (fresh ? "Updated " : "Stale · ") + date(sample.at) +
-      (source === "passive" ? " · from traffic" : ""), fresh ? "" : "warn"),
-  );
+  const origin = source === "passive" ? " · from traffic" : source === "automatic" ? " · automatic" : "";
+  head.append(el("small", "Resets " + date(reset) + " · in " + timeUntil(reset, now), "reset"));
+  cell.append(el("small", (fresh ? "Updated " : "Measured ") + date(sample.at) + origin));
+  if (fresh && estimate && !estimate.reached) {
+    const limit = Date.parse(estimate.limit_at);
+    const soon = account.forecast?.at_risk && limit < now + horizon * minute;
+    if (soon) head.className += " atRisk";
+    const note = el("small", estimateText(estimate, reserve && !account.override, now), soon ? "warn" : "");
+    note.title = "Pace in percentage points per hour" +
+      (limit > now ? " · Estimated cutoff " + date(limit) : "");
+    cell.append(note);
+  }
   return cell;
+}
+
+function appendRefreshControls(cell, account, now) {
+  if (account.disabled) return;
+  const readQuota = button("", () => refreshQuotas({ account_id: account.id }), "refreshQuota");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", "M21 4v6h-6 M21 10a9 9 0 1 0 0 4");
+  svg.append(path);
+  readQuota.append(svg);
+  const hint = [account.refreshing ? "Refreshing quota…" : "Refresh quota"];
+  readQuota.disabled = !canRefreshQuota(account, now);
+  if (account.refreshing) readQuota.setAttribute("aria-busy", "true");
+  else if (readQuota.disabled) {
+    const seconds = Math.ceil((Date.parse(account.refresh_after) - now) / 1000);
+    const when = seconds < 60 ? "in " + seconds + "s" : date(account.refresh_after);
+    hint.push("Refresh available " + when);
+  }
+  const next = nextAutomaticCheck(account);
+  if (next && !account.refreshing)
+    hint.push(next > now ? "Next automatic check " + date(next) : "Automatic check due now");
+  readQuota.setAttribute("data-hint", hint.join("\n"));
+  readQuota.setAttribute("aria-label", ["Refresh quota for " + label(account), ...hint.slice(1)].join(". "));
+  cell.append(readQuota);
+}
+
+function freshReading(sample, now) {
+  const at = Date.parse(sample?.at);
+  return at <= now && now < at + 5 * minute && now < Date.parse(sample.reset);
+}
+
+function reserveAction(a, now) {
+  const granted = a.override || (!a.fresh && Date.parse(a.policy.override_until) > now);
+  const canGrant = (when) => a.fresh && freshReading(a.sample, when);
+  const action = button(granted ? "Restore reserve" : "Use reserve this week", async () => {
+    // A background tab can retain an enabled button after the reading expires.
+    if (!granted && !canGrant(Date.now())) throw new Error("Refresh quota before using the reserve.");
+    await save(a, { ...a.policy, override_until: granted ? null : a.sample.reset });
+  }, "action");
+  action.disabled = !granted && !canGrant(now);
+  return action;
 }
 
 async function refreshQuotas(scope) {
@@ -427,6 +770,32 @@ byId("providers").onkeydown = (e) => {
   chooseTab(tabs[destinations[e.key]]);
 };
 
+function cardHeader({ account: a, state, light, upNext, blocked, count, quotaClass }, preferred, now) {
+  const identity = el("div", undefined, "cardHead");
+  const meta = el("div", undefined, "cardMeta");
+  meta.append(el("span", [a.provider, a.plan?.name, "Priority " + a.priority].filter(Boolean).join(" · "), "provider"));
+  if (preferred || upNext) {
+    const badges = el("span", undefined, "routeBadges");
+    if (preferred) badges.append(preferred);
+    if (upNext) badges.append(routeBadge("Up next", "upNext", state));
+    meta.append(badges);
+  }
+  identity.append(meta, el("b", label(a)));
+  appendRefreshControls(identity, a, now);
+  if (upNext) return identity;
+
+  const routing = el("div", undefined, "routing");
+  routing.append(el("b", state, light));
+  const activity = Object.entries(a.active)
+    .map(([m, n], _, models) => models.length === 1 ? m : n + " × " + m)
+    .join(", ");
+  if (activity) routing.append(el("span", activity, "models"));
+  if (blocked && count)
+    routing.append(el("small", blocked + " for new requests", quotaClass || "warn"));
+  identity.append(routing);
+  return identity;
+}
+
 function draw() {
   drawTabs();
   const now = Date.now();
@@ -436,8 +805,10 @@ function draw() {
   refresh.textContent = provider === "all"
     ? "Refresh all quotas"
     : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
-  refresh.disabled = !visible.some(canRefreshQuota);
-  const routes = routeOrder(visible, now);
+  refresh.disabled = !visible.some((a) => canRefreshQuota(a, now));
+  const routes = displayRoutes(rows, now, snapshot.settings, provider);
+  drawConnectionLights(routes);
+  const badges = drawForecast(snapshot.forecast, visible, now, snapshot.settings);
   const activeByModel =
     provider === "all"
       ? snapshot.active_by_model
@@ -474,22 +845,9 @@ function draw() {
     .map((r) => label(r.account) + " × " + r.count)
     .join(" · ");
   byId("subtitle").textContent = rows.length + " OAuth connections";
-  const nextPriority = new Map(),
-    activePriority = new Map();
-  for (const { account: a, count, blocked } of routes) {
-    if (blocked) continue;
-    const priorities = count ? activePriority : nextPriority;
-    priorities.set(
-      a.provider,
-      Math.max(priorities.get(a.provider) ?? -Infinity, a.priority),
-    );
-  }
   const focused = document.activeElement?.closest(".row");
-  const expanded = new Set(
-    [...byId("accounts").querySelectorAll(".usage[open]")].map(
-      (d) => d.closest(".row").dataset.id,
-    ),
-  );
+  const focusedBadge = document.activeElement?.closest(".routeBadge");
+  const previous = new Map([...byId("accounts").querySelectorAll(".row")].map((row) => [row.dataset.id, row]));
   const focusID = focused?.dataset.id,
     focusIndex = focused
       ? [...focused.querySelectorAll("button, summary")].indexOf(
@@ -497,82 +855,31 @@ function draw() {
         )
       : -1;
   const content = document.createDocumentFragment();
-  for (const { account: a, count, blocked } of routes) {
+  for (const route of routes) {
+    const { account: a, count } = route;
     const row = el("article", undefined, "row");
     row.dataset.id = a.id;
     row.classList.toggle("isServing", count > 0);
-    const identity = el("div");
-    identity.append(
-      el("div", a.provider + " · Priority " + a.priority, "provider"),
-      el("b", label(a)),
-    );
-    const activity = Object.entries(a.active)
-      .map(([m, n]) => n + " × " + m)
-      .join(", ");
-    identity.append(
-      el("small", activity || "No requests in flight", activity ? "ok" : ""),
-    );
-    if (a.last)
-      identity.append(
-        el("small", "Last success " + date(a.last.at) + " · " + a.last.model),
-      );
-    const q = el("div", undefined, "quotaCell");
+    const expanded = (kind) => !!previous.get(a.id)?.querySelector("." + kind + "[open]");
     const windows = el("div", undefined, "quotaPair");
     windows.append(
-      quotaWindow("5-hour limit", a.five_hour, a.five_hour_source, a.five_hour_fresh, now,
-        null, a.five_hour_absent_at ? "No window reported" : "No reading yet"),
-      quotaWindow("Weekly quota", a.weekly, a.weekly_source, a.weekly_fresh, now,
-        a.policy.limit == null ? null : complement(a.policy.limit),
-        a.weekly_absent_at ? "No window reported" : "No reading yet"),
+      quotaWindow(a, "five_hour", now, snapshot.forecast?.horizon_minutes, expanded("five_hour")),
+      quotaWindow(a, "weekly", now, snapshot.forecast?.horizon_minutes, expanded("weekly")),
     );
-    q.append(windows);
-    if (a.error) q.append(el("small", a.error, "warn"));
-    if (!a.disabled) {
-      const readQuota = button(
-        a.refreshing ? "Refreshing…" : "Refresh quota",
-        () => refreshQuotas({ account_id: a.id }),
-      );
-      readQuota.setAttribute("aria-label", "Refresh quota for " + label(a));
-      readQuota.disabled = !canRefreshQuota(a);
-      q.append(readQuota);
-      if (readQuota.disabled && !a.refreshing && a.refresh_after) {
-        const seconds = Math.ceil((Date.parse(a.refresh_after) - Date.now()) / 1000);
-        const when = seconds < 60 ? "in " + seconds + "s" : date(a.refresh_after);
-        q.append(el("small", "Refresh available " + when));
-      }
-    }
-    const controls = el("div");
-    controls.append(el("div", "Weekly reserve", "cellTitle"));
+    if (a.error) windows.append(el("small", a.error, "warn"));
+    const controls = el("div", undefined, "reserveControls");
     const change = button(
-      a.policy.limit == null
-        ? "No reserve set"
-        : "Keep " + pct(complement(a.policy.limit)),
+      a.policy.limit == null ? "Set reserve" : "Reserve " + pct(complement(a.policy.limit)),
       () => openEditor(a),
     );
     change.setAttribute("aria-label", "Edit weekly reserve for " + label(a));
     controls.append(change);
-    if (a.policy.limit != null)
-      controls.append(
-        el(
-          "small",
-          "Use up to " + pct(a.policy.limit) + " of the weekly quota",
-        ),
-      );
+    if (a.policy.limit != null) change.title = "Use up to " + pct(a.policy.limit) + " of the weekly quota";
     if (a.policy.limit != null && a.policy.limit < 100) {
-      const granted =
-        a.override ||
-        (!a.fresh && Date.parse(a.policy.override_until) > Date.now());
-      const action = button(
-        granted ? "Restore reserve" : "Use reserve this week",
-        () =>
-          save(a, {
-            ...a.policy,
-            override_until: granted ? null : a.sample.reset,
-          }),
-        "action",
-      );
-      action.disabled = !granted && !a.fresh;
+      const action = reserveAction(a, now);
       controls.append(action);
+      if (action.disabled && !a.disabled && a.gate !== "unknown" && !a.refreshing)
+        action.title = "Refresh quota before using the reserve.";
       if (a.override)
         controls.append(
           el(
@@ -582,30 +889,8 @@ function draw() {
           ),
         );
     }
-    const routing = el("div");
-    let state = blocked;
-    if (count) state = "Serving now";
-    else if (!blocked) {
-      const provider = a.provider === "claude" ? "Claude" : "Codex";
-      const preferredActive = activePriority.get(a.provider) > a.priority;
-      state =
-        a.priority === nextPriority.get(a.provider)
-          ? (preferredActive ? "Next fallback for " : "Up next for ") + provider
-          : "Fallback for " + provider;
-    }
-    routing.append(
-      el("div", "Routing", "cellTitle"),
-      el("b", state, blocked && !count ? "warn" : "ok"),
-    );
-    if (blocked && count)
-      routing.append(el("small", blocked + " for new requests", "warn"));
-    const cooldowns = activeCooldowns(a, now);
-    if (!cooldowns.some((c) => c.scope === "credential")) {
-      for (const c of cooldowns.filter((c) => c.scope === "model"))
-        routing.append(el("small", c.model_key + " cooling until " + date(c.retry_at, true), "warn"));
-    }
-    row.append(identity, q, controls, routing);
-    if (a.usage) row.append(usageDetails(a.usage, expanded.has(a.id)));
+    row.append(cardHeader(route, badges.get(a.id), now), windows, controls);
+    if (a.usage) row.append(usageDetails(a.usage, expanded("usage"), a));
     content.append(row);
   }
   if (!rows.length)
@@ -613,11 +898,13 @@ function draw() {
       el("p", "No Claude or Codex OAuth connections found.", "empty"),
     );
   byId("accounts").replaceChildren(content);
-  if (focusIndex >= 0)
-    [...byId("accounts").children]
-      .find((row) => row.dataset.id === focusID)
-      ?.querySelectorAll("button, summary")
-      [focusIndex]?.focus({ preventScroll: true });
+  if (focused) {
+    const row = [...byId("accounts").children].find((row) => row.dataset.id === focusID);
+    const target = focusedBadge
+      ? row?.getElementsByClassName(focusedBadge.className)[0]
+      : row?.querySelectorAll("button, summary")[focusIndex];
+    target?.focus({ preventScroll: true });
+  }
   drawTimeline(routes.map((r) => r.account));
 }
 function drawTimeline(orderedAccounts) {
@@ -625,7 +912,8 @@ function drawTimeline(orderedAccounts) {
     today = new Date(),
     start = new Date(today);
   start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+  const todayIndex = (start.getDay() + 6) % 7;
+  start.setDate(start.getDate() - todayIndex);
   const end = new Date(start);
   end.setDate(end.getDate() + 14);
   const x = (t) =>
@@ -637,14 +925,13 @@ function drawTimeline(orderedAccounts) {
   for (let i = 0; i < 14; i++) {
     const d = new Date(start);
     d.setDate(start.getDate() + i);
-    const tick = el(
-      "time",
-      d.toLocaleDateString("en-GB", { day: "2-digit", month: "2-digit" }),
-    );
-    tick.dateTime = d.toLocaleDateString("sv-SE");
-    tick.title = d.toLocaleDateString("en-GB", { dateStyle: "full" });
-    if (d.toDateString() === today.toDateString())
-      tick.setAttribute("aria-current", "date");
+    const dayLabel = localDay(d);
+    const tick = el("time", dayLabel);
+    tick.dateTime = dayLabel;
+    tick.title = dayLabel;
+    if (i === todayIndex) tick.setAttribute("aria-current", "date");
+    if ((i - todayIndex) % 3 !== 0) tick.className = "minor";
+    if (i === todayIndex + 7) tick.className = "minor nextWeek";
     dates.append(tick);
   }
   fragment.append(header);
@@ -745,33 +1032,51 @@ function latestQuotaSample(current, next) {
   return !best.rejected && (next.rejected || current.rejected) ? { ...best, rejected: true } : best;
 }
 
+function matchesEstimate(estimate, original, visible, now) {
+  if (!estimate || !original || !visible) return false;
+  const at = Date.parse(estimate.at);
+  const reset = Date.parse(estimate.reset);
+  // The host can timestamp the same headers later than the provider's HTTP Date.
+  // A later matching observation must never extend the original estimate's TTL.
+  return at <= now && now < at + 5 * minute && at === Date.parse(original.at) &&
+    reset === Date.parse(original.reset) && now < reset && Math.abs(reset - Date.parse(visible.reset)) <= 1000 &&
+    !!original.rejected === !!visible.rejected &&
+    (original.used === visible.used || (original.used != null && visible.used != null &&
+      Math.abs(original.used - visible.used) < 1e-10));
+}
+
 function mergeQuotaWindows(account, file, now) {
   const observations = [file?.quota, ...Object.values(file?.model_quotas || {})];
   function merge(windowMinutes, sample, source, absent) {
+    const original = sample;
     const absentAt = Date.parse(absent);
     for (const obs of observations) {
       const candidate = hostQuotaWindow(account.provider, obs, now, windowMinutes);
       if (!candidate) continue;
       const at = Date.parse(candidate.at);
-      if (at <= absentAt || (source === "manual" && at <= Date.parse(sample.at))) continue;
+      if (at <= absentAt || (["manual", "automatic"].includes(source) && at <= Date.parse(sample.at))) continue;
       const next = latestQuotaSample(sample, candidate);
       if (sample !== next) {
         sample = next;
         source = "passive";
       }
     }
-    return { sample, source, fresh: !!sample && now < Date.parse(sample.reset) && now < Date.parse(sample.at) + 5 * minute };
+    const fresh = freshReading(sample, now);
+    const estimate = account.forecast?.[windowMinutes === 300 ? "five_hour" : "weekly"];
+    const matches = fresh && matchesEstimate(estimate, original, sample, now);
+    return { sample, source, fresh, estimate: matches ? estimate : undefined };
   }
   const fiveHour = merge(300, account.five_hour, account.five_hour_source, account.five_hour_absent_at);
   const weekly = merge(10080, account.sample, account.sample_source, account.weekly_absent_at);
   return {
     five_hour: fiveHour.sample, five_hour_source: fiveHour.source, five_hour_fresh: fiveHour.fresh,
     weekly: weekly.sample, weekly_source: weekly.source, weekly_fresh: weekly.fresh,
+    five_hour_estimate: fiveHour.estimate, weekly_estimate: weekly.estimate,
   };
 }
-async function load() {
-  if (!key || loading || writing) return;
-  loading = true;
+async function load(afterSave = false) {
+  if (!key || loading || (writing && !afterSave)) return;
+  const read = loading = Symbol();
   try {
     const [status, credentials] = await Promise.all([
       request(api + "/status"),
@@ -779,6 +1084,7 @@ async function load() {
     ]);
     const data = await status.json(),
       native = await credentials.json();
+    if (read !== loading) return;
     const byAuth = new Map((native.files || []).map((f) => [f.id, f]));
     const now = Date.now();
     rows = data.accounts.map((a) => {
@@ -786,6 +1092,8 @@ async function load() {
       return {
         ...a,
         ...mergeQuotaWindows(a, f, now),
+        plan: a.provider === "claude" ? claudePlan(f) : undefined,
+        hostRequests: f?.success > 0 || f?.failed > 0,
         cooldowns: f?.cooldowns,
         requiresSignIn: f?.requires_sign_in,
         unavailable: f?.unavailable ?? a.unavailable,
@@ -799,10 +1107,11 @@ async function load() {
     byId("login").hidden = true;
     if (data.error) notify(data.error);
     draw();
+    void updateRoutingAdvice();
   } catch (e) {
-    notify(e.message);
+    if (read === loading) notify(e.message);
   } finally {
-    loading = false;
+    if (read === loading) loading = null;
   }
 }
 async function openEditor(a) {
@@ -840,16 +1149,52 @@ function equalRule(a, b) {
     +new Date(a?.override_until || 0) === +new Date(b?.override_until || 0)
   );
 }
-async function save(a, policy) {
-  if (writing) return;
+async function saveConfig(update, message) {
+  if (writing) throw new Error("Another change is saving. Please try again.");
   writing = true;
+  // Discard any status poll that began before this edit.
+  loading = null;
+  for (const name of Object.keys(settingDefaults))
+    byId(name).setAttribute("aria-disabled", "true");
   try {
     const res = await request(configPath),
       cfg = await res.json(),
       etag = res.headers.get("ETag");
-    if (!etag || !equalRule(cfg.accounts?.[a.id], a.policy))
+    if (!etag) throw new Error("Missing configuration version. Refresh and try again.");
+    update(cfg);
+    await request(configPath, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "If-Match": etag },
+      body: JSON.stringify(cfg),
+    });
+    notify(message);
+  } finally {
+    await load(true);
+    writing = false;
+    for (const name of Object.keys(settingDefaults))
+      byId(name).setAttribute("aria-disabled", "false");
+  }
+}
+for (const name of Object.keys(settingDefaults)) {
+  const control = byId(name);
+  control.onclick = async () => {
+    if (!snapshot.settings || writing) return;
+    const previous = snapshot.settings[name] ?? settingDefaults[name];
+    try {
+      await saveConfig((cfg) => {
+        if ((cfg[name] ?? settingDefaults[name]) !== previous)
+          throw new Error("This setting has changed. Refresh and try again.");
+        cfg[name] = !previous;
+      }, control.textContent + " preference saved.");
+    } catch (e) {
+      notify(e.message);
+    }
+  };
+}
+async function save(a, policy) {
+  await saveConfig((cfg) => {
+    if (!equalRule(cfg.accounts?.[a.id], a.policy))
       throw new Error("This limit has changed. Refresh and try again.");
-    // Replace just this plugin's configuration with an optimistic lock. Removing a key also clears its exception.
     const accounts = { ...cfg.accounts };
     if (policy.limit == null) delete accounts[a.id];
     else {
@@ -857,17 +1202,9 @@ async function save(a, policy) {
       if (policy.override_until)
         accounts[a.id].override_until = policy.override_until;
     }
-    await request(configPath, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "If-Match": etag },
-      body: JSON.stringify({ ...cfg, accounts }),
-    });
-    if (byId("editor").open) byId("editor").close();
-    notify("Saved for " + label(a));
-  } finally {
-    writing = false;
-    await load();
-  }
+    cfg.accounts = accounts;
+  }, "Saved for " + label(a));
+  if (byId("editor").open) byId("editor").close();
 }
 byId("cancel").onclick = () => byId("editor").close();
 byId("editForm").onsubmit = (e) => {
@@ -898,6 +1235,8 @@ byId("refresh").onclick = async () => {
 };
 byId("login").onsubmit = async (e) => {
   e.preventDefault();
+  nextRoutingRead = 0;
+  byId("routingAdvice").textContent = "";
   key = byId("key").value;
   byId("key").value = "";
   notify("");

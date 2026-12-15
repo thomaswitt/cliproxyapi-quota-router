@@ -34,6 +34,12 @@ func (s *sample) fresh(now time.Time) bool {
 	return s != nil && now.Before(s.At.Add(sampleTTL)) && now.Before(s.Reset)
 }
 
+// Traffic headers and quota checks can round the same reset one second apart.
+// Neither deadline may be extended by treating them as the same window.
+func sameWindow(a, b, at time.Time) bool {
+	return at.Before(a) && at.Before(b) && a.Sub(b).Abs() <= time.Second
+}
+
 type credential struct {
 	AccessToken string `json:"access_token"`
 	AccountID   string `json:"account_id"`
@@ -162,18 +168,14 @@ func manualWindow(used *float64, reset time.Time, length time.Duration, now time
 	if used == nil || *used < 0 || *used > 100 || reset.IsZero() {
 		return nil, invalidQuota
 	}
-	if length == fiveHours {
-		if !reset.After(now) {
-			return nil, noWindow
-		}
-		if reset.After(now.Add(length + time.Minute)) {
-			return nil, invalidQuota
-		}
+	reset = reset.UTC().Truncate(time.Second)
+	if length == fiveHours && !reset.After(now) {
+		return nil, noWindow
 	}
-	if !reset.After(now) {
+	if !reset.After(now) || reset.After(now.Add(length+time.Minute)) {
 		return nil, invalidQuota
 	}
-	return &sample{Used: *used, Reset: reset.UTC().Truncate(time.Second), At: now.UTC()}, nil
+	return &sample{Used: *used, Reset: reset, At: now.UTC()}, nil
 }
 
 // Only fixed provider URLs receive credentials. Redirects never carry bearer tokens.
@@ -183,14 +185,14 @@ func quotaURL(provider string) string {
 	}
 	return "https://chatgpt.com/backend-api/wham/usage"
 }
-func fetchQuota(ctx context.Context, a account, hostProxy string) (*quotaWindows, error) {
+func fetchQuota(ctx context.Context, a refreshJob, hostProxy string) (*quotaWindows, error) {
 	var stored struct {
 		JSON credential `json:"json"`
 	}
 	if err := hostCall("host.auth.get", map[string]string{"auth_index": a.Index}, &stored); err != nil {
 		return nil, err
 	}
-	return readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider), hostProxy)
+	return readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider), hostProxy, a.source)
 }
 
 func workspaceID(c credential) string {
@@ -216,7 +218,7 @@ func workspaceID(c credential) string {
 	return claims.Auth.ID
 }
 
-func readProvider(ctx context.Context, provider string, c credential, endpoint, hostProxy string) (*quotaWindows, error) {
+func readProvider(ctx context.Context, provider string, c credential, endpoint, hostProxy, source string) (*quotaWindows, error) {
 	if c.AccessToken == "" {
 		return nil, errors.New("Missing OAuth token")
 	}
@@ -232,6 +234,7 @@ func readProvider(ctx context.Context, provider string, c credential, endpoint, 
 	}
 	req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", pluginID+"/"+pluginVersion+" ("+source+" quota refresh)")
 	if provider == "claude" {
 		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	} else {

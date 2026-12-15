@@ -58,11 +58,35 @@
               </figcaption>
             </figure>
           </section>
+          <section id="forecast" aria-labelledby="forecastTitle" hidden>
+            <h2 id="forecastTitle">Forecast</h2>
+            <div id="forecastPools"></div>
+          </section>
+          <ul id="connectionLights" aria-label="Connection status"></ul>
           <h2 class="sectionHead">Connections</h2>
           <div id="accounts"></div>
           <section id="windows" aria-labelledby="windowTitle">
             <h2 id="windowTitle">Quota windows <span>14 days</span></h2>
             <div id="timeline"></div>
+          </section>
+          <section id="forecastDetails" aria-labelledby="forecastSettingsTitle" hidden>
+            <div class="forecastHead">
+              <h2 id="forecastSettingsTitle">Forecast settings</h2>
+              <div id="forecastSettings" role="group" aria-label="Forecast settings" hidden>
+                <button type="button" role="switch" id="claude_routing" aria-checked="false" aria-describedby="routingHint">Claude routing</button>
+                <button type="button" role="switch" id="codex_routing" aria-checked="false" aria-describedby="routingHint">Codex routing</button>
+                <button type="button" role="switch" id="history_enabled" aria-checked="false" aria-describedby="forecastStorage">SQLite history</button>
+                <button type="button" role="switch" id="auto_refresh" aria-checked="false" aria-describedby="refreshHint">Hourly quota checks</button>
+              </div>
+            </div>
+            <small id="routingHint" hidden></small>
+            <small id="routingAdvice" hidden></small>
+            <small id="refreshHint" hidden></small>
+            <small>
+              Pool estimates average observed usage over the last seven days, including quiet periods, and subtract reserves.
+              Claude plan tiers approximate relative capacity. Five-hour limits can interrupt service sooner.
+            </small>
+            <small id="forecastStorage"></small>
           </section>
         </div>
       </section>

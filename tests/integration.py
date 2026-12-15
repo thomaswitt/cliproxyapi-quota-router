@@ -1,5 +1,5 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
-Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.18 [--serve]
+Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.25 [--serve]
 The host and plugin use loopback upstreams. The plugin's manual double-click
 cooldown is shortened in the test build.
 """
@@ -7,13 +7,16 @@ cooldown is shortened in the test build.
 import argparse
 import concurrent.futures
 import json
+import os
 import secrets
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 from datetime import UTC, datetime
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +32,7 @@ MODEL = "claude-opus-5-5"
 SONNET = "claude-sonnet-5-5"
 MANAGEMENT = "/v0/management/plugins/" + PLUGIN
 CONFIG = "/v8/management/config/plugins/configs/" + PLUGIN
+SESSION = "fixture-test-session"
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -42,6 +46,7 @@ class Provider(BaseHTTPRequestHandler):
     five_hour_reset = int(time.time()) + 2 * 3600
     hits: ClassVar[list[str]] = []
     quota_reads: ClassVar[list[tuple[str, bool]]] = []
+    quota_agents: ClassVar[list[str]] = []
     rate_limited: ClassVar[set[str]] = set()
     release = threading.Event()
     entered = threading.Event()
@@ -97,9 +102,10 @@ class Provider(BaseHTTPRequestHandler):
         else:
             return self.send_error(404)
         self.quota_reads.append((name, via_proxy))
+        self.quota_agents.append(self.headers.get("User-Agent", ""))
         if name in self.rate_limited:
             self.send_response(429)
-            self.send_header("Retry-After", "3600")
+            self.send_header("Retry-After", "7200")
             self.end_headers()
             return
         self.reply(json.dumps(result))
@@ -152,7 +158,12 @@ class Provider(BaseHTTPRequestHandler):
             "model": body["model"],
             "content": [{"type": "text", "text": name}],
             "stop_reason": "end_turn",
-            "usage": {"input_tokens": 4, "output_tokens": 1},
+            "usage": {
+                "input_tokens": 4,
+                "output_tokens": 1,
+                "cache_read_input_tokens": 123,
+                "cache_creation_input_tokens": 45,
+            },
         }
         if body.get("stream"):
             self.entered.set()
@@ -211,6 +222,21 @@ def eventually(check):
 def build(cwd, files, out, package, shared=False):
     overlay = out.parent / (out.name + ".overlay.json")
     replace = {}
+    # Fail closed if a new host or plugin HTTP path misses a fixture URL.
+    # This overlay applies to the two disposable builds only.
+    goroot = subprocess.check_output(["go", "env", "GOROOT"], cwd=cwd, text=True)
+    dial = "func (d *Dialer) DialContext(ctx context.Context, network, address string) (Conn, error) {"
+    files[Path(goroot.strip()) / "src/net/dial.go"] = [
+        (
+            dial,
+            dial
+            + """
+        if host, _, _ := SplitHostPort(address); !ParseIP(host).IsLoopback() {
+            return nil, &AddrError{Err: "fixture requires loopback", Addr: address}
+        }
+        """,
+        )
+    ]
     for path, pairs in files.items():
         text = path.read_text()
         for old, new in pairs:
@@ -298,6 +324,7 @@ def run(source, folder, serve):
     url = "http://127.0.0.1:" + str(port)
     admin = secrets.token_urlsafe(24)
     client = secrets.token_urlsafe(24)
+    history = folder / "history.sqlite"
     cfg = {
         "config-version": 8,
         "server": {
@@ -308,7 +335,11 @@ def run(source, folder, serve):
         "access": {"api-keys": [client]},
         "management": {"secret-key": admin, "disable-control-panel": True},
         "requests": {"proxy-url": f"http://127.0.0.1:{broken_proxy.getsockname()[1]}"},
-        "routing": {"strategy": "fill-first"},
+        "routing": {
+            "strategy": "fill-first",
+            "session-affinity": True,
+            "session-affinity-rebind-on": "quota",
+        },
         "oauth": {"auth-dir": str(auth)},
         "observability": {"usage": {"usage-statistics-enabled": True}},
         "plugins": {
@@ -317,6 +348,8 @@ def run(source, folder, serve):
             "configs": {
                 PLUGIN: {
                     "enabled": True,
+                    "auto_refresh": False,
+                    "history_path": str(history),
                     "accounts": {
                         "personal.json": {"limit": 20},
                         "engineering.json": {"limit": 80},
@@ -333,6 +366,7 @@ def run(source, folder, serve):
         return subprocess.Popen(
             [host, "--local-model", "-config", config],
             cwd=folder,
+            env={**os.environ, "HOME": str(folder), "USERPROFILE": str(folder)},
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -365,7 +399,7 @@ def run(source, folder, serve):
     def status():
         return {r["id"]: r for r in overview()["accounts"]}
 
-    def message(stream=False, model=MODEL):
+    def message(stream=False, model=MODEL, session=None):
         return api(
             "/v1/messages",
             "POST",
@@ -376,7 +410,10 @@ def run(source, folder, serve):
                 "messages": [{"role": "user", "content": "fixture"}],
             },
             client,
-            {"anthropic-version": "2023-06-01"},
+            {
+                "anthropic-version": "2023-06-01",
+                "X-Session-ID": session or secrets.token_hex(16),
+            },
         )[0]
 
     def rule(policy):
@@ -384,6 +421,25 @@ def run(source, folder, serve):
         config = json.loads(raw)
         config["accounts"]["personal.json"] = policy
         api(CONFIG, "PUT", config, headers={"If-Match": headers["ETag"]})
+
+    def switches(**changes):
+        raw, headers = api(CONFIG)
+        config = json.loads(raw)
+        assert config["history_path"] == str(history)
+        api(CONFIG, "PUT", {**config, **changes}, headers={"If-Match": headers["ETag"]})
+        storage = "sqlite" if changes["history_enabled"] else "memory"
+        eventually(
+            lambda: (
+                changes.items() <= (data := overview())["settings"].items()
+                and data["forecast"]["storage"] == storage
+            )
+        )
+
+    def stored_weekly():
+        with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(
+                "SELECT reset_ns, used FROM quota_history WHERE window = 'weekly'"
+            ).fetchall()
 
     def refresh(**scope):
         return json.loads(api(MANAGEMENT + "/refresh", "POST", scope)[0])
@@ -410,6 +466,25 @@ def run(source, folder, serve):
         eventually(lambda: overview()["accounts"] == [])
         add_accounts()
         eventually(lambda: len(status()) == 3)
+        eventually(lambda: overview()["forecast"]["storage"] == "sqlite")
+        defaults = {
+            "claude_routing": True,
+            "codex_routing": False,
+            "history_enabled": True,
+        }
+        assert defaults.items() <= overview()["settings"].items()
+        assert overview()["settings"]["auto_refresh"] is False
+        assert overview()["settings"]["routing_supported"] is False
+        routing = json.loads(api("/v8/management/config/routing")[0])
+        assert routing["session-affinity"] is True
+        assert routing["session-affinity-rebind-on"] == "quota"
+        forecasts = overview()["forecast"]["providers"]
+        assert (
+            forecasts["claude"]["accounts"] == 2 and not forecasts["claude"]["complete"]
+        )
+        assert (
+            forecasts["codex"]["accounts"] == 1 and not forecasts["codex"]["complete"]
+        )
         # Cover the dashboard assets, its two read APIs and at least one five-second inventory tick.
         assets = "/v0/resource/plugins/" + PLUGIN + "/"
         for asset in ("overview", "dashboard.js", "dashboard.css"):
@@ -423,7 +498,7 @@ def run(source, folder, serve):
             )
             time.sleep(0.3)
         assert not Provider.quota_reads, Provider.quota_reads
-        assert json.loads(message())["content"][0]["text"] == "team"
+        assert json.loads(message(session=SESSION))["content"][0]["text"] == "team"
         eventually(lambda: used("team.json") == 10)
         assert status()["team.json"]["sample_source"] == "passive"
         assert_five_hour("team.json", 55, "passive")
@@ -469,6 +544,10 @@ def run(source, folder, serve):
             {"model": MODEL, "success": 1, "failed": 0}
         ]
         assert usage["input_tokens"] == 4 and usage["output_tokens"] == 1
+        assert (
+            usage["cache_read_tokens"] == 123 and usage["cache_creation_tokens"] == 45
+        )
+        assert usage["tracked_requests"] == 1 and usage["session_switches"] == 0
         assert usage["ttft_samples"] == 0 and usage["p95_ttft_ms"] is None
         Provider.five_hour_used["team"] = 61
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
@@ -562,11 +641,47 @@ def run(source, folder, serve):
             assert error.code == 412
         else:
             raise AssertionError("stale config write was accepted")
+        # A reserve veto may leave native affinity on the first pick. Measure
+        # the actual switch without overriding the host's decision.
+        previous = status()
+        selected = json.loads(message(session=SESSION))["content"][0]["text"] + ".json"
+        eventually(
+            lambda: (
+                status()[selected]["usage"]["tracked_requests"]
+                > previous[selected]["usage"]["tracked_requests"]
+            )
+        )
+        assert status()[selected]["usage"]["session_switches"] == (
+            selected == "personal.json"
+        )
         assert b"personal" in message()
         before_restart = Provider.quota_reads.copy()
         stop(p)
+        with closing(sqlite3.connect(history)) as db:
+            samples = db.execute("SELECT account, window FROM quota_history").fetchall()
+            assert {window for _, window in samples} == {"weekly", "five_hour"}
+            assert len({key for key, _ in samples}) == 3
+            assert all(len(key) == 64 and int(key, 16) for key, _ in samples)
+            dump = "\n".join(db.iterdump())
+            assert not any(
+                name in dump for name in (*Provider.samples, SESSION, "fixture-")
+            )
+            # Give the team account a measurable pace without waiting ten minutes.
+            for step in (1, 2):
+                db.execute(
+                    """INSERT INTO quota_history
+                       SELECT bucket - ? * 3, account, window, reset_ns,
+                              observed_ns - ? * 900000000000, used - ?
+                       FROM quota_history WHERE window = 'weekly' AND used = 10
+                       ORDER BY observed_ns DESC LIMIT 1""",
+                    (step, step, step),
+                )
+            db.commit()
         p = start()
         eventually(lambda: len(status()) == 3)
+        eventually(lambda: overview()["forecast"]["storage"] == "sqlite")
+        assert status()["personal.json"]["gate"] == "unknown"
+        assert overview()["settings"]["auto_refresh"] is False
         assert all(
             not row["sample"] and not row["five_hour"] and not row.get("error")
             for row in status().values()
@@ -588,6 +703,25 @@ def run(source, folder, serve):
         )
         rule({"limit": 20})
         eventually(lambda: status()["personal.json"]["gate"] == "limit")
+        # Switch the running plugin to memory without losing the restored trend.
+        pace = status()["team.json"]["forecast"]["weekly"]["rate"]
+        assert pace > 0
+        assert status()["team.json"]["forecast"]["pool_rate"] > 0
+        switches(claude_routing=False, codex_routing=True, history_enabled=False)
+        assert status()["team.json"]["forecast"]["weekly"]["rate"] == pace
+        saved = stored_weekly()
+        assert saved
+        Provider.samples["team"] = 11
+        after_manual = int(time.time())
+        eventually(lambda: int(time.time()) > after_manual)
+        assert b"team" in message()
+        eventually(lambda: used("team.json") == 11)
+        assert status()["team.json"]["forecast"]["weekly"]["rate"] > pace
+        assert stored_weekly() == saved
+        switches(**defaults)
+        assert used("team.json") == 11
+        assert status()["team.json"]["forecast"]["weekly"]["rate"] > pace
+        Provider.samples["team"] = 10
         rule({"limit": 20, "override_until": reset})
         eventually(lambda: status()["personal.json"]["override"])
         Provider.reset += 3600
@@ -608,7 +742,11 @@ def run(source, folder, serve):
         Provider.samples["personal"] = 10
         assert refresh(provider="claude")["scheduled"] == 2
         eventually(lambda: status()["personal.json"]["gate"] == "")
-        assert b"personal" in message()
+        tracked = status()["personal.json"]["usage"]["tracked_requests"]
+        assert b"personal" in message(session=SESSION)
+        eventually(
+            lambda: status()["personal.json"]["usage"]["tracked_requests"] > tracked
+        )
         assert all(
             via_proxy == (name == "engineering")
             for name, via_proxy in Provider.quota_reads
@@ -619,12 +757,69 @@ def run(source, folder, serve):
         eventually(lambda: int(time.time()) > after_manual)
         before_rejection = Provider.quota_reads.copy()
         Provider.five_hour_used["personal"] = 100
-        assert b"team" in message()
+        assert b"team" in message(session=SESSION)
+        eventually(lambda: status()["team.json"]["usage"]["session_switches"] == 1)
         assert_five_hour("personal.json", 100, "passive")
         assert used("personal.json") == 10 and status()["personal.json"]["gate"] == ""
         assert Provider.quota_reads == before_rejection
+        # A new reset makes later observations distinct from the paused sample.
+        eventually(lambda: (Provider.reset * 10**9, 10) in stored_weekly())
+        assert all(used != 11 for _, used in stored_weekly()), (
+            "paused data was backfilled"
+        )
+
+        # An existing installation without the switch picks up the new default.
+        stop(p)
+        del cfg["plugins"]["configs"][PLUGIN]["auto_refresh"]
+        cfg["requests"]["proxy-url"] = base
+        config.write_text(json.dumps(cfg))
+        Provider.rate_limited = {"personal"}
+        Provider.quota_reads.clear()
+        Provider.quota_agents.clear()
+        started = time.time()
+        p = start()
+        eventually(lambda: len(status()) == 3)
+        assert defaults.items() <= overview()["settings"].items()
+        assert overview()["settings"]["auto_refresh"] is True
+        for name in ("team", "engineering"):
+            account = name + ".json"
+            assert_five_hour(account, Provider.five_hour_used[name], "automatic")
+            row = status()[account]
+            assert row["sample_source"] == "automatic"
+            assert row["sample"]["used"] == Provider.samples[name]
+            due = datetime.fromisoformat(row["next_auto_refresh"]).timestamp()
+            observed = datetime.fromisoformat(row["sample"]["at"]).timestamp()
+            assert observed + 45 * 60 <= due <= time.time() + 75 * 60
+        limited = eventually(
+            lambda: (
+                (r := status()["personal.json"]).get("error")
+                == "Quota service returned HTTP 429"
+                and r
+            )
+        )
+        assert datetime.fromisoformat(limited["next_auto_refresh"]).timestamp() >= (
+            started + 7200
+        )
+        # Poll through an inventory tick. Neither polling nor a manual click
+        # during Retry-After should cause a duplicate automatic read.
+        until = time.monotonic() + 5.2
+        while time.monotonic() < until:
+            assert len(status()) == 3
+            time.sleep(0.3)
+        assert refresh(account_id="personal.json")["scheduled"] == 0
+        switches(auto_refresh=False, **defaults)
+        assert all("next_auto_refresh" not in row for row in status().values())
+        assert sorted(Provider.quota_reads) == [
+            ("engineering", True),
+            ("personal", False),
+            ("team", False),
+        ], Provider.quota_reads
+        assert all(
+            agent.startswith(PLUGIN + "/") and "automatic" in agent
+            for agent in Provider.quota_agents
+        ), Provider.quota_agents
         print(
-            "PASS: zero automatic quota requests, scoped manual refresh, independent five-hour and weekly windows, passive traffic updates, proxy precedence, double-click and Retry-After protection, reserve fallback, stacked concurrency, SSE cleanup, restart, override and window replacement.",
+            "PASS: loopback only, default automatic refresh and opt-out, scoped manual refresh, independent five-hour and weekly windows, passive traffic updates, proxy precedence, double-click and Retry-After protection, reserve fallback, stacked concurrency, SSE cleanup, restart, override, window replacement, SQLite pause and resume, routing preferences, session switches and cache usage.",
             flush=True,
         )
         if serve:

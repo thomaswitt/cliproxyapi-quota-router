@@ -46,8 +46,6 @@ import (
 var app = newRouter()
 var hostAPI *C.host_api
 
-func main() {}
-
 //export cliproxy_plugin_init
 func cliproxy_plugin_init(host *C.host_api, plugin *C.plugin_api) C.int {
 	if host == nil || plugin == nil || host.version != 1 {

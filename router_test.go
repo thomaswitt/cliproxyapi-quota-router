@@ -14,7 +14,7 @@ func TestMissingWeeklyWindowSupersedesRetainedHeaders(t *testing.T) {
 	at := time.Now().UTC()
 	s := &sample{Used: 100, At: at, Reset: at.Add(week)}
 	r.readings["account"] = observation{Current: s, SampleSource: "passive"}
-	r.record(context.Background(), "account", nil, noWindow, at)
+	r.record(context.Background(), "account", "manual", nil, noWindow, at)
 	o := r.readings["account"]
 	applyQuotaWindows(&o, quotaWindows{Weekly: s}, "passive")
 	if o.Current != nil || o.SampleSource != "" || !o.WeeklyAbsentAt.Equal(at) {
@@ -57,7 +57,7 @@ func TestHostProxyCallbackLifecycle(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	r.cancelRefresh = cancel
+	r.checks["account"] = cancel
 	static(`{"Host":{"ProxyURL":""}}`)
 	if ctx.Err() != nil {
 		t.Fatal("duplicate callback interrupted the current quota read")
@@ -66,7 +66,7 @@ func TestHostProxyCallbackLifecycle(t *testing.T) {
 	if ctx.Err() == nil {
 		t.Fatal("switched host proxy left an in-flight quota read running")
 	}
-	r.record(ctx, "account", &quotaWindows{Weekly: &sample{12, later, now}}, nil, now)
+	r.record(ctx, "account", "manual", &quotaWindows{Weekly: &sample{12, later, now}}, nil, now)
 	if r.readings["account"].Current != nil {
 		t.Fatal("accepted a sample from the obsolete route")
 	}
@@ -116,7 +116,7 @@ func TestManualQuotaRefreshScheduling(t *testing.T) {
 	refresh(claude, now, 1, 1)
 	refresh(claude, now.Add(time.Hour), 0, 2) // in flight even if a request is slow
 	<-r.wake
-	r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{25, now.Add(time.Hour), now}}, nil, now)
+	r.record(t.Context(), "a", "manual", &quotaWindows{Weekly: &sample{25, now.Add(time.Hour), now}}, nil, now)
 	refresh(claude, now.Add(manualRefreshInterval-time.Nanosecond), 0, 2)
 	select {
 	case <-r.wake:
@@ -146,7 +146,7 @@ func TestManualRateLimitSurvivesPassiveReadingAndConfigReload(t *testing.T) {
 	r.config.Enabled, r.inventoryReady = true, true
 	r.inventory["a"] = account{ID: "a", Provider: "claude"}
 	r.setHostProxyLocked(&proxy)
-	r.record(t.Context(), "a", nil, &quotaBackoff{time.Hour}, now)
+	r.record(t.Context(), "a", "manual", nil, &quotaBackoff{time.Hour}, now)
 	o := r.readings["a"]
 	applyQuotaWindows(&o, quotaWindows{Weekly: &sample{10, now.Add(24 * time.Hour), now}}, "passive")
 	r.readings["a"] = o
@@ -167,6 +167,127 @@ func TestManualRateLimitSurvivesPassiveReadingAndConfigReload(t *testing.T) {
 	result, err = r.requestRefresh(refreshScope{}, now.Add(time.Hour))
 	if err != nil || result.Scheduled != 1 {
 		t.Fatal(result, err)
+	}
+}
+
+func TestAutomaticRefreshScheduling(t *testing.T) {
+	now := time.Now().UTC()
+	r := newRouter()
+	r.config = settings{Enabled: true, AutoRefresh: true}
+	proxy := ""
+	r.setHostProxyLocked(&proxy)
+	r.inventory = map[string]account{
+		"a":   {ID: "a", Provider: "claude"},
+		"b":   {ID: "b", Provider: "codex"},
+		"off": {ID: "off", Provider: "claude", Disabled: true},
+	}
+	if jobs := r.dueRefreshes(now); len(jobs) != 0 {
+		t.Fatal("automatic reads before inventory loaded", jobs)
+	}
+	r.inventoryReady = true
+	jobs := r.dueRefreshes(now)
+	if len(jobs) != 2 || jobs[0].source != "automatic" || jobs[1].source != "automatic" {
+		t.Fatal("expected one initial read per enabled account", jobs)
+	}
+	if got, err := r.requestRefresh(refreshScope{}, now); err != nil || got.Scheduled > 0 {
+		t.Fatal("manual click duplicated an automatic read", got, err)
+	}
+	r.record(t.Context(), "a", "automatic", &quotaWindows{Weekly: &sample{2, now.Add(week), now}}, nil, now)
+	r.record(t.Context(), "b", "automatic", nil, &quotaBackoff{2 * time.Hour}, now)
+	a, b := r.readings["a"], r.readings["b"]
+	if a.SampleSource != "automatic" || a.NextAutoRefresh.Before(now.Add(45*time.Minute)) || a.NextAutoRefresh.After(now.Add(75*time.Minute)) {
+		t.Fatal("invalid automatic refresh time", a.NextAutoRefresh)
+	}
+	if !b.NextAutoRefresh.Equal(now.Add(2 * time.Hour)) {
+		t.Fatal("provider backoff lost", b.NextAutoRefresh)
+	}
+	if jobs := r.dueRefreshes(a.NextAutoRefresh.Add(-time.Nanosecond)); len(jobs) > 0 {
+		t.Fatal("checked too early", jobs)
+	}
+	jobs = r.dueRefreshes(a.NextAutoRefresh)
+	if len(jobs) != 1 || jobs[0].ID != "a" || jobs[0].source != "automatic" {
+		t.Fatal("wrong jobs at deadline", jobs)
+	}
+	r.record(t.Context(), "a", "automatic", nil, invalidQuota, a.NextAutoRefresh)
+	if len(r.dueRefreshes(a.NextAutoRefresh.Add(time.Minute))) != 0 {
+		t.Fatal("failed automatic read caused a retry loop")
+	}
+	r.config.AutoRefresh = false
+	if len(r.dueRefreshes(now.Add(3*time.Hour))) != 0 {
+		t.Fatal("disabled scheduler made a request")
+	}
+	if got, err := r.requestRefresh(refreshScope{AccountID: "b"}, now.Add(3*time.Hour)); err != nil || got.Scheduled != 1 {
+		t.Fatal("manual refresh disabled with automatic checks", got, err)
+	}
+	jobs = r.dueRefreshes(now.Add(3 * time.Hour))
+	if len(jobs) != 1 || jobs[0].ID != "b" || jobs[0].source != "manual" {
+		t.Fatal("manual refresh misclassified", jobs)
+	}
+}
+
+func TestIdleReserveUntilReset(t *testing.T) {
+	r := newRouter()
+	now := time.Now().UTC()
+	reset := now.Add(4 * 24 * time.Hour)
+	r.inventory["work"] = account{ID: "work", Provider: "claude"}
+	r.config = settings{Enabled: true, AutoRefresh: true, Accounts: map[string]rule{"work": {Limit: ptr(80)}}}
+	r.record(t.Context(), "work", "automatic", &quotaWindows{Weekly: &sample{2, reset, now}}, nil, now)
+	idle := now.Add(2 * time.Hour)
+	row := r.overview(idle).(map[string]any)["accounts"].([]row)[0]
+	if row.Fresh || row.Gate != "" || row.Forecast.Weekly != nil || row.Current.Used != 2 {
+		t.Fatal("last known balance must remain usable without inventing a forecast", row)
+	}
+	if _, blocked := r.intercept("quiet", "work", "m", idle).(map[string]any); blocked {
+		t.Fatal("quiet account cannot generate new headers")
+	}
+	if _, blocked := r.intercept("after-reset", "work", "m", reset).(map[string]any); !blocked {
+		t.Fatal("a prior week admitted a request")
+	}
+}
+
+func TestRefreshSlotsPrioritizeClicksAndRecheckCancelledJobs(t *testing.T) {
+	r := newRouter()
+	now := time.Now().UTC()
+	r.config = settings{Enabled: true, AutoRefresh: true}
+	r.inventoryReady = true
+	proxy := ""
+	r.setHostProxyLocked(&proxy)
+	for _, id := range []string{"a", "b", "c", "click", "idle", "busy"} {
+		r.inventory[id] = account{ID: id, Provider: "claude"}
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		r.checks[id] = func() {}
+		r.readings[id] = observation{Refreshing: true}
+	}
+	if got, err := r.requestRefresh(refreshScope{AccountID: "click"}, now); err != nil || got.Scheduled != 1 {
+		t.Fatal(got, err)
+	}
+	jobs := r.dueRefreshes(now)
+	if len(jobs) != 1 || jobs[0].ID != "click" || jobs[0].source != "manual" {
+		t.Fatal("manual request lost the last available slot", jobs)
+	}
+	r.checks["click"] = func() {}
+	if len(r.dueRefreshes(now)) != 0 || r.readings["idle"].Refreshing || !r.readings["idle"].NextAutoRefresh.IsZero() {
+		t.Fatal("queued work consumed a scheduled refresh")
+	}
+	// Traffic reached one account while the other was waiting for capacity.
+	r.readings["busy"] = observation{NextAutoRefresh: now.Add(time.Hour)}
+	delete(r.checks, "click")
+	r.record(t.Context(), "click", "manual", nil, invalidQuota, now)
+	jobs = r.dueRefreshes(now)
+	if len(jobs) != 1 || jobs[0].ID != "idle" || jobs[0].source != "automatic" {
+		t.Fatal("queued accounts were not re-evaluated", jobs)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.checks["idle"] = cancel
+	r.setHostProxyLocked(nil)
+	r.record(ctx, "idle", "automatic", nil, invalidQuota, now)
+	delete(r.checks, "idle")
+	r.setHostProxyLocked(&proxy)
+	jobs = r.dueRefreshes(now)
+	if ctx.Err() == nil || len(jobs) != 1 || jobs[0].ID != "idle" || jobs[0].source != "automatic" {
+		t.Fatal("cancelled startup check delayed by a full refresh interval", jobs)
 	}
 }
 
@@ -203,7 +324,11 @@ func TestWeeklyAdmission(t *testing.T) {
 		{"unlimited", rule{}, nil, "", false}, {"zero", rule{Limit: ptr(0)}, fresh(0), "limit", false}, {"missing", rule{Limit: ptr(20)}, nil, "unknown", false},
 		{"below", rule{Limit: ptr(20)}, fresh(19.9), "", false}, {"exactly", rule{Limit: ptr(20)}, fresh(20), "limit", false},
 		{"same-week exception", rule{ptr(20), &reset}, fresh(92), "", true}, {"provider exhausted", rule{ptr(20), &reset}, fresh(100), "limit", true},
-		{"different window", rule{ptr(20), &later}, fresh(21), "limit", false}, {"never extend from stale data", rule{ptr(20), &reset}, &sample{12, reset, now.Add(-sampleTTL)}, "unknown", false},
+		{"different window", rule{ptr(20), &later}, fresh(21), "limit", false},
+		{"same window override survives idle time", rule{ptr(20), &reset}, &sample{92, reset, now.Add(-sampleTTL)}, "", true},
+		{"last known 98 percent left", rule{Limit: ptr(80)}, &sample{2, reset, now.Add(-2 * time.Hour)}, "", false},
+		{"last known at reserve", rule{Limit: ptr(80)}, &sample{80, reset, now.Add(-2 * time.Hour)}, "limit", false},
+		{"future reading", rule{Limit: ptr(80)}, &sample{2, reset, now.Add(time.Second)}, "unknown", false},
 		{"reset needs confirmation", rule{ptr(20), &now}, &sample{3, now, now}, "unknown", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -239,7 +364,7 @@ func TestReserveAndExhaustedQuotaMessages(t *testing.T) {
 	} {
 		r := newRouter()
 		r.config.Accounts = map[string]rule{"a": tc.policy}
-		r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{tc.used, reset, now}}, nil, now)
+		r.record(t.Context(), "a", "manual", &quotaWindows{Weekly: &sample{tc.used, reset, now}}, nil, now)
 		got := r.intercept("R", "a", "opus", now).(map[string]any)
 		var payload struct{ Error struct{ Message string } }
 		if err := json.Unmarshal(got["ResponseBody"].([]byte), &payload); err != nil || got["StatusCode"] != 429 || payload.Error.Message != tc.message {
@@ -281,11 +406,45 @@ func TestRequestReassignmentAndTerminalEvents(t *testing.T) {
 		t.Fatal(r.active, r.last)
 	}
 }
+func TestLastActiveTracksCompletedAttemptsBetweenPolls(t *testing.T) {
+	r := newRouter()
+	r.inventory = map[string]account{"a": {ID: "a", Provider: "claude"}, "b": {ID: "b", Provider: "claude"}}
+	start := time.Now().In(time.FixedZone("local", 7200))
+	r.record(t.Context(), "a", "automatic", &quotaWindows{Weekly: &sample{25, start.Add(week), start}}, nil, start)
+	r.config.Accounts = map[string]rule{"b": {Limit: ptr(0)}}
+	r.intercept("veto", "b", "opus", start)
+	r.intercept("brief", "a", "opus", start)
+	body, err := json.Marshal(r.overview(start))
+	if err != nil || bytes.Contains(body, []byte("last_active_at")) {
+		t.Fatal("quota check, veto or start counted as a completed attempt", err)
+	}
+
+	moved := start.Add(time.Millisecond)
+	finished := moved.Add(time.Millisecond)
+	r.config.Accounts = nil
+	r.intercept("brief", "b", "opus", moved)
+	r.setAttempt("brief", attempt{}, finished)
+	r.setAttempt("brief", attempt{}, finished.Add(time.Second))
+	rows := r.overview(finished.Add(time.Second)).(map[string]any)["accounts"].([]row)
+	for i, want := range []time.Time{moved.UTC(), finished.UTC()} {
+		if got := rows[i]; got.LastActiveAt != want || got.Last != nil || len(got.Active) != 0 {
+			t.Fatalf("%s: last activity %v, want %v with no success or in-flight request", got.ID, got.LastActiveAt, want)
+		}
+	}
+
+	r.intercept("stream", "a", "opus", finished)
+	r.replaceInventory(nil, finished.Add(2*time.Second))
+	r.setAttempt("stream", attempt{}, finished.Add(3*time.Second))
+	if len(r.lastActive) != 0 {
+		t.Fatal("late completion restored activity for a removed account")
+	}
+}
+
 func TestRaceAtCutoff(t *testing.T) {
 	r := newRouter()
 	now := time.Now()
 	r.config.Accounts = map[string]rule{"a": {Limit: ptr(20)}}
-	r.record(t.Context(), "a", &quotaWindows{Weekly: &sample{20, now.Add(time.Hour), now}}, nil, now)
+	r.record(t.Context(), "a", "manual", &quotaWindows{Weekly: &sample{20, now.Add(time.Hour), now}}, nil, now)
 	var wg sync.WaitGroup
 	for i := range 50 {
 		wg.Add(1)
