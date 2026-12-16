@@ -67,6 +67,39 @@ func TestDecisionHistoryCorrelatesEitherOrderAndDeduplicates(t *testing.T) {
 		t.Fatal("paused event recorded")
 	}
 }
+func TestOutcomeCoverageAcrossHostUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	now := time.Now().UTC().Truncate(time.Hour)
+	r := testUsageRouter(path, now)
+	for i := 0; i < 3; i++ {
+		start := now.Add(time.Duration(i-3) * time.Hour)
+		h := usageHistory{run: [16]byte{byte(i + 1)}, start: start, outcomes: i == 2}
+		if err := s.saveUsage(h.nextBatch(start.Add(59*time.Minute), true), now); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			// A recording from before routing history existed.
+			if _, err := s.db.Exec("DELETE FROM routing_runs"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tt := range []struct {
+		hours int64
+		want  string
+	}{{1, "supported"}, {2, "partial"}, {3, "partial"}, {0, "unavailable"}} {
+		start, end := now.Unix()-tt.hours*3600, now.Unix()
+		if tt.hours == 0 {
+			start, end = end-7200, end-3600
+		}
+		out, err := r.statistics(statisticsRequest(start, end), now)
+		if err != nil || out.(statisticsReport).OutcomeCoverage != tt.want {
+			t.Fatal(tt, out, err)
+		}
+	}
+}
+
 func TestFailureClasses(t *testing.T) {
 	for code, want := range map[int]string{0: "unknown", 401: "authentication", 403: "authentication", 429: "rate_limit", 408: "timeout", 504: "timeout", 499: "cancelled", 500: "server", 400: "other_client"} {
 		if got := failureClass(code); got != want {

@@ -375,7 +375,7 @@ const usageReport = (() => {
       : restore_since > edges[0] ? "Restores before " + stamp(restore_since) + " may be incomplete." : "";
   }
 
-  function routing({ routing, routing_since, edges }) {
+  function routing({ routing, routing_since, outcome_coverage, edges }) {
     byId("statsRouting").hidden = !routing?.length;
     if (!routing?.length) return;
     const count = (kind, detail) => routing.reduce((n, r) =>
@@ -402,7 +402,11 @@ const usageReport = (() => {
     }
     byId("statsRouteRows").replaceChildren(table);
     const note = routing_since > edges[0] ? "Tracking since " + stamp(routing_since) + ". " : "";
-    byId("statsRouteNote").textContent = note + "Host reports can be missing or delayed. Switches record the serving account. A temporary fallback can count twice. Prior limits are context, not proof of cause.";
+    const coverage = outcome_coverage === "unavailable"
+      ? "The host could not report binding outcomes during this period."
+      : (outcome_coverage === "partial" ? "The host supported outcome reporting for only part of this period. " : "") +
+        "Host reports can be missing or delayed.";
+    byId("statsRouteNote").textContent = note + coverage + " Switches record the serving account. A temporary fallback can count twice. Prior limits alone cannot establish the cause.";
   }
 
   function availability({ quota_summary }) {

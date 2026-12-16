@@ -71,6 +71,27 @@ Open streams end at shutdown and the provider controls its own prompt cache.
 
 ## Local verification
 
+The compatibility suite runs the complete loopback test against each source
+tree and checks its ABI before starting. Use separate checkouts for each column.
+
+| CLIProxyAPI source | Schema | New binding advice | Outcome reporting | Restart lookup |
+|---|---|---|---|---|
+| v8.1.28 | 13 | No | No | No |
+| 88bc4f75 | 14 | Yes | No | No |
+| PR #9122 at 3454be74 | 15 | Yes | Yes | No |
+| 3454be74 with local patch | 15 | Yes | Yes | Yes |
+
+```sh
+python3 tests/compatibility.py /path/to/stock /path/to/advisor /path/to/observer --restore /path/to/patched
+```
+
+Omit `--restore` to skip the local patch and the stock-to-patched upgrade test.
+Before a stable release, rerun with the merged upstream revision as the
+observer. A passing test on the PR branch alone does not verify a merge.
+When changing from a preview to the stable build, keep the previous library
+as a backup outside the discovery directory. The host can sort a preview
+suffix after the stable filename. Verify the loaded version after reloading.
+
 Run `make integration CPA_SOURCE=/path/to/CLIProxyAPI` against upstream source.
 Set `QR_TEST_AFFINITY=1` only for the local prototype.
 The test uses temporary files and loopback providers.

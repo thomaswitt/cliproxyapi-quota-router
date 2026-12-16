@@ -146,6 +146,7 @@ type statisticsReport struct {
 	ForecastScores   []forecastScore   `json:"forecast_scores"`
 	Routing          []map[string]any  `json:"routing"`
 	RoutingSince     int64             `json:"routing_since"`
+	OutcomeCoverage  string            `json:"outcome_coverage,omitempty"`
 	Enabled          bool              `json:"enabled"`
 	Available        bool              `json:"available"`
 	From             int64             `json:"from"`

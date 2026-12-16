@@ -27,10 +27,17 @@ type routingKey struct {
 
 func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels map[string]string, edges []int64) error {
 	var exists bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='routing_5m')").Scan(&exists); err != nil || !exists {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*)=3 FROM sqlite_schema WHERE name IN ('routing_5m','routing_runs','usage_runs')").Scan(&exists); err != nil || !exists {
 		return err
 	}
-	if err := tx.QueryRowContext(ctx, "SELECT coalesce(min(started_ns)/1000000000,0) FROM routing_runs").Scan(&s.RoutingSince); err != nil {
+	// A database can span several host versions. Current capabilities do not
+	// tell us whether an older decision could have received a host report.
+	if err := tx.QueryRowContext(ctx, `SELECT coalesce(min(r.started_ns)/1000000000,0),
+		CASE WHEN coalesce(max(r.outcomes),0)=0 THEN 'unavailable'
+		     WHEN min(coalesce(r.outcomes,0))=0 THEN 'partial' ELSE 'supported' END
+		FROM usage_runs u LEFT JOIN routing_runs r ON r.run=u.run
+		WHERE u.through_ns>=? AND u.started_ns<?`,
+		edges[0]*int64(time.Second), edges[len(edges)-1]*int64(time.Second)).Scan(&s.RoutingSince, &s.OutcomeCoverage); err != nil {
 		return err
 	}
 	rows, err := statisticsRows(ctx, tx, labels, `SELECT provider,account,model,previous,kind,detail,sum(events) AS events

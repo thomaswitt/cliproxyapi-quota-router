@@ -308,6 +308,14 @@ test("routing summaries keep reports, successful returns and failures separate",
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, false);
   assert.match(elements.statsRouteSummary.textContent, /3 recommended · 2 applied of 2 host reports · 1 of 3 returning/);
+  data.outcome_coverage = "partial";
+  await report.refresh();
+  assert.match(elements.statsRouteNote.textContent, /only part/);
+  data.outcome_coverage = "unavailable";
+  data.routing = data.routing.filter(row => row.kind !== "outcome");
+  await report.refresh();
+  assert.match(elements.statsRouteNote.textContent, /could not report/);
+  assert.doesNotMatch(elements.statsRouteSummary.textContent, /0 applied/);
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, true);

@@ -484,6 +484,10 @@ def run(source, folder, serve):
             )
             return {key for (key,) in rows}
 
+    def team_priority(priority):
+        api("/v8/management/credentials/fields", "PATCH", {"name": "team.json", "priority": priority})
+        eventually(lambda: status()["team.json"]["priority"] == priority)
+
     def refresh(**scope):
         return json.loads(api(MANAGEMENT + "/refresh", "POST", scope)[0])
 
@@ -725,11 +729,16 @@ def run(source, folder, serve):
         eventually(lambda: used("engineering.json") == 37)
         resume_session = "fixture-resume-after-restart"
         if restore:
-            # Personal is gated. Only the successful team request should seed this chat.
             previous_bindings = stored_team_bindings()
+            if migrate_from:
+                # The old host's reserve failover serves team but stays bound to personal.
+                assert b"team" in message(claude_session="fixture-transient")
+                team_priority(11)
             assert b"team" in message(claude_session=resume_session)
             saved_bindings = eventually(lambda: stored_team_bindings() - previous_bindings)
             assert all(isinstance(key, bytes) and len(key) == 32 for key in saved_bindings)
+            if migrate_from:
+                team_priority(1)
         reset = status()["personal.json"]["sample"]["reset"]
         old, headers = api(CONFIG)
         rule({"limit": 20, "override_until": reset})
@@ -756,6 +765,8 @@ def run(source, folder, serve):
         assert b"personal" in message()
         before_restart = Provider.quota_reads.copy()
         stop(p)
+        if migrate_from:
+            assert len(stored_team_bindings() - previous_bindings) == 1, "saved a transient failover"
         with closing(sqlite3.connect(history)) as db:
             samples = db.execute("SELECT account, window FROM quota_history").fetchall()
             assert {window for _, window in samples} == {"weekly", "five_hour"}
@@ -891,6 +902,14 @@ def run(source, folder, serve):
                             "SELECT 1 FROM routing_5m WHERE kind='execution' AND detail='applied_succeeded'"
                         ).fetchone()
                 eventually(matched_execution)
+                hour = int(time.time()) // 3600 * 3600
+                raw, _ = api(
+                    MANAGEMENT + "/statistics", "POST", {"edges": [hour - 3600, hour, hour + 3600]}
+                )
+                report = json.loads(raw)
+                assert report["outcome_coverage"] == ("partial" if migrate_from else "supported")
+                assert any(row["kind"] == "execution" and row["detail"] == "applied_succeeded"
+                           for row in report["routing"])
             switches(claude_routing=False, history_enabled=True)
             assert b"personal" in message(session="native-order")
             assert b"team" in message(session="warm-team")
