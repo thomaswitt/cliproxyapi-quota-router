@@ -260,11 +260,26 @@ def build(cwd, files, out, package, shared=False):
     subprocess.run(args + [package], cwd=cwd, check=True)
 
 
-def run(source, folder, serve):
+def capabilities(source):
     abi = (source / "sdk/pluginabi/types.go").read_text()
-    affinity = "SchemaVersionSessionBindingAdvisor" in abi or os.environ.get("QR_TEST_AFFINITY") == "1"
-    outcomes = "SchemaVersionSessionBindingOutcomeObserver" in abi
+    rpc = (source / "internal/pluginhost/rpc_schema.go").read_text()
+    return {
+        "routing_supported": (
+            "SchemaVersionSessionBindingAdvisor" in abi or os.environ.get("QR_TEST_AFFINITY") == "1"
+        ),
+        "binding_outcomes_supported": "SchemaVersionSessionBindingOutcomeObserver" in abi,
+        "binding_restore_supported": "binding_restore_supported" in rpc,
+    }
+
+
+def run(source, folder, serve):
     migrate_from = os.environ.get("QR_MIGRATE_FROM")
+    expected = capabilities(source)
+    initial = capabilities(Path(migrate_from)) if migrate_from else expected
+    affinity = expected["routing_supported"]
+    outcomes = expected["binding_outcomes_supported"]
+    restore = expected["binding_restore_supported"]
+    stock_upgrade = bool(migrate_from) and not initial["routing_supported"]
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     upstream.daemon_threads = True
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -521,10 +536,7 @@ def run(source, folder, serve):
         }
         assert defaults.items() <= overview()["settings"].items()
         assert overview()["settings"]["auto_refresh"] is False
-        if not migrate_from:
-            assert overview()["settings"]["routing_supported"] is affinity
-            assert overview()["settings"]["binding_outcomes_supported"] is outcomes
-        restore = bool(migrate_from) or overview()["settings"].get("binding_restore_supported")
+        assert initial.items() <= overview()["settings"].items()
         routing = json.loads(api("/v8/management/config/routing")[0])
         assert routing["session-affinity"] is True
         assert routing["session-affinity-rebind-on"] == "quota"
@@ -728,16 +740,16 @@ def run(source, folder, serve):
         assert refresh(account_id="engineering.json")["scheduled"] == 1
         eventually(lambda: used("engineering.json") == 37)
         resume_session = "fixture-resume-after-restart"
-        if restore:
+        if restore or migrate_from:
             previous_bindings = stored_team_bindings()
-            if migrate_from:
+            if stock_upgrade:
                 # The old host's reserve failover serves team but stays bound to personal.
                 assert b"team" in message(claude_session="fixture-transient")
                 team_priority(11)
             assert b"team" in message(claude_session=resume_session)
             saved_bindings = eventually(lambda: stored_team_bindings() - previous_bindings)
             assert all(isinstance(key, bytes) and len(key) == 32 for key in saved_bindings)
-            if migrate_from:
+            if stock_upgrade:
                 team_priority(1)
         reset = status()["personal.json"]["sample"]["reset"]
         old, headers = api(CONFIG)
@@ -765,7 +777,7 @@ def run(source, folder, serve):
         assert b"personal" in message()
         before_restart = Provider.quota_reads.copy()
         stop(p)
-        if migrate_from:
+        if stock_upgrade:
             assert len(stored_team_bindings() - previous_bindings) == 1, "saved a transient failover"
         with closing(sqlite3.connect(history)) as db:
             samples = db.execute("SELECT account, window FROM quota_history").fetchall()
@@ -791,8 +803,7 @@ def run(source, folder, serve):
         p = start()
         eventually(lambda: len(status()) == 3)
         eventually(lambda: overview()["forecast"]["storage"] == "sqlite")
-        assert overview()["settings"]["routing_supported"] is affinity
-        assert overview()["settings"]["binding_outcomes_supported"] is outcomes
+        assert expected.items() <= overview()["settings"].items()
         assert status()["personal.json"]["gate"] == "unknown"
         assert overview()["settings"]["auto_refresh"] is False
         assert all(
@@ -831,7 +842,6 @@ def run(source, folder, serve):
             [("engineering", True), ("personal", False), ("team", False)]
         )
         if restore:
-            assert overview()["settings"]["binding_restore_supported"] is True
             assert b"personal" in message(claude_session="fresh-after-restart")
             before = overview()["affinity_preferences"]["claude"]
             assert overview()["binding_restores"].get("claude", 0) == 0
@@ -881,6 +891,10 @@ def run(source, folder, serve):
                 assert digest.hex().encode() not in raw
                 assert base64.b64encode(digest) not in raw
             print("PASS: explicit Claude session restored once across host restart.", flush=True)
+        elif migrate_from:
+            # A saved team binding alone cannot override the new host's native order.
+            assert b"personal" in message(claude_session=resume_session)
+            assert not overview()["binding_restores"]
         if affinity:
             assert overview()["settings"]["routing_supported"] is True
             assert b"personal" in message(session="warm-personal")
@@ -916,9 +930,15 @@ def run(source, folder, serve):
                     MANAGEMENT + "/statistics", "POST", {"edges": [hour - 3600, hour, hour + 3600]}
                 )
                 report = json.loads(raw)
-                assert report["outcome_coverage"] == ("partial" if migrate_from else "supported")
+                coverage = "supported" if initial["binding_outcomes_supported"] else "partial"
+                assert report["outcome_coverage"] == coverage
                 assert any(row["kind"] == "execution" and row["detail"] == "applied_succeeded"
                            for row in report["routing"])
+                if migrate_from and not restore:
+                    assert not report["restore_supported"] and not report["restore_since"]
+                    assert not report["restores"]
+                    assert report["bindings"] and all(row["restored"] == 0 for row in report["bindings"])
+                    print(f"PASS: {coverage} outcome coverage across upgrade, no restores.", flush=True)
             switches(claude_routing=False, history_enabled=True)
             assert b"personal" in message(session="native-order")
             assert b"team" in message(session="warm-team")

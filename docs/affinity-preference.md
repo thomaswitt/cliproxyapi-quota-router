@@ -72,7 +72,7 @@ Open streams end at shutdown and the provider controls its own prompt cache.
 ## Local verification
 
 The compatibility suite runs the complete loopback test against each source
-tree and checks its ABI before starting. Use separate checkouts for each column.
+tree and checks its ABI before starting. Use a separate checkout for each row.
 
 | CLIProxyAPI source | Schema | New binding advice | Outcome reporting | Restart lookup |
 |---|---|---|---|---|
@@ -85,7 +85,12 @@ tree and checks its ABI before starting. Use separate checkouts for each column.
 python3 tests/compatibility.py /path/to/stock /path/to/advisor /path/to/observer --restore /path/to/patched
 ```
 
-Omit `--restore` to skip the local patch and the stock-to-patched upgrade test.
+The advisor-to-observer upgrade reuses the same SQLite database. The report
+must show partial outcome coverage across the upgrade and zero restorations.
+The returning chat follows the new host's normal account order even though
+the previous account was saved. Adding `--restore` also tests the patched
+host and the stock-to-patched upgrade.
+
 Before a stable release, rerun with the merged upstream revision as the
 observer. A passing test on the PR branch alone does not verify a merge.
 When changing from a preview to the stable build, keep the previous library
@@ -108,8 +113,9 @@ make integration CPA_SOURCE="$host"
 ```
 
 Set `QR_MIGRATE_FROM` to an older compatible checkout for the first process
-in the test. The test verifies that a fresh chat picks A while the returning
-chat stays on B for two requests with one confirmed restoration.
+in a single integration test. The suite checks both hosts' capabilities.
+With the local patch, a fresh chat picks A while the returning chat stays
+on B for two requests with one confirmed restoration.
 
 The plugin abstains for mixed providers, unknown accounts, incomplete inventory,
 disabled routing and equivalent top choices. It uses only in-memory measurements.

@@ -60,6 +60,8 @@ def main():
         cli.error(str(error))
     for role, source in hosts.items():
         exercise(role, source)
+    if args.observer:
+        exercise("advisor → observer", hosts["observer"], hosts["advisor"])
     if args.restore:
         exercise("stock → restore", hosts["restore"], hosts["stock"])
 
