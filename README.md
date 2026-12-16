@@ -6,7 +6,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
-The [v0.4.0-pre1 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre1) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre1`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+The [v0.4.0-pre2 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre2) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre2`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -122,9 +122,9 @@ While enabled, a background worker saves observations every 15 seconds and keeps
 
 The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The comparison runs in memory. Restarts, requests missing session identity and late arrivals can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity (v0.4.0-pre1).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity (v0.4.0-pre2).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
 
-## Usage history (v0.4.0-pre1)
+## Usage history (v0.4.0-pre2)
 
 Open **Statistics** at the right of the provider tabs. The report covers all providers. Choose today or yesterday for hourly bars, or 7, 30 or 90 local calendar days for daily bars. Switch the chart between tokens, requests and estimated API cost. Group the table by model, account or day. The page reads SQLite on opening, on a range change and once a minute while visible. You can also refresh it manually.
 

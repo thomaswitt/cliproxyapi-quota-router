@@ -176,7 +176,8 @@ func TestUsageRetentionBoundedBacklogAndModelLimit(t *testing.T) {
 
 func TestUsageHistoryOptOutAndResume(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
-	now := time.Now().UTC()
+	// Separate the old callback from the resume boundary even on coarse clocks.
+	now := time.Now().UTC().Add(-time.Second)
 	r := testUsageRouter(path, now)
 	u := usageRecord{AuthID: "example.json", Generate: true, Model: "claude", RequestedAt: now, RequestID: "before"}
 	r.recordUsage(u, now)
@@ -192,7 +193,7 @@ func TestUsageHistoryOptOutAndResume(t *testing.T) {
 	r.applySettings(cfg)
 	u.RequestID = "delayed"
 	r.recordUsage(u, time.Now())
-	u.RequestedAt = time.Now()
+	u.RequestedAt = r.trends.resumedAt.Add(time.Millisecond)
 	u.RequestID = "after"
 	r.recordUsage(u, u.RequestedAt)
 	r.stop()
@@ -200,7 +201,7 @@ func TestUsageHistoryOptOutAndResume(t *testing.T) {
 	if usageValue(t, s, "SELECT sum(success) FROM usage_5m") != 1 || usageValue(t, s, "SELECT count(*) FROM usage_seen") != 1 {
 		t.Fatal("pause or shutdown flush failed")
 	}
-	if got := r.usage[u.AuthID].stats(time.Now()).Success; got != 4 {
+	if got := r.usage[u.AuthID].stats(u.RequestedAt).Success; got != 4 {
 		t.Fatal("live usage", got)
 	}
 }
@@ -332,7 +333,7 @@ func TestUsageChangePathAndDisable(t *testing.T) {
 	r.inventory["account"] = account{ID: "account", Provider: "codex"}
 	r.applySettings(cfg)
 	defer r.stop()
-	u := usageRecord{Generate: true, Model: "gpt-test", AuthID: "account", RequestID: "first", RequestedAt: time.Now()}
+	u := usageRecord{Generate: true, Model: "gpt-test", AuthID: "account", RequestID: "first", RequestedAt: time.Now().Add(-time.Second)}
 	r.recordUsage(u, u.RequestedAt)
 	old := cfg.HistoryPath
 	cfg.HistoryPath = filepath.Join(t.TempDir(), "new.db")
@@ -340,14 +341,14 @@ func TestUsageChangePathAndDisable(t *testing.T) {
 	u.RequestID = "old callback"
 	r.recordUsage(u, time.Now())
 	u.RequestID = "second"
-	u.RequestedAt = time.Now()
+	u.RequestedAt = r.trends.resumedAt.Add(time.Millisecond)
 	r.recordUsage(u, u.RequestedAt)
 	cfg.Enabled = false
 	r.applySettings(cfg)
 	cfg.Enabled = true
 	r.applySettings(cfg)
 	u.RequestID = "third"
-	u.RequestedAt = time.Now()
+	u.RequestedAt = r.trends.resumedAt.Add(time.Millisecond)
 	r.recordUsage(u, u.RequestedAt)
 	r.stop()
 	s1 := testHistoryStore(t, old)
