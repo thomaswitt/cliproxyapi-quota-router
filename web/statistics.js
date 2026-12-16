@@ -1,11 +1,22 @@
 "use strict";
 
 // Local midnights bound days. Stepping by elapsed hours also covers 23/25-hour days.
-function statisticsEdges(range, now = new Date()) {
+function statisticsEdges(range, now = new Date(), from = "", through = "") {
   const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + (range === "yesterday" ? 0 : 1));
-  const hourly = range === "today" || range === "yesterday";
   const cursor = new Date(end);
-  cursor.setDate(end.getDate() - (hourly ? 1 : Number(range)));
+  if (range === "custom") {
+    const earliest = new Date(end);
+    earliest.setDate(end.getDate() - 90);
+    cursor.setTime(Date.parse(from + "T00:00:00"));
+    end.setTime(Date.parse(through + "T00:00:00"));
+    if (localDay(cursor) !== from || localDay(end) !== through || cursor < earliest || cursor > end || end > now)
+      return [];
+    end.setDate(end.getDate() + 1);
+  } else {
+    const days = range === "week" ? (now.getDay() + 6) % 7 + 1 : range === "month" ? now.getDate() : Number(range) || 1;
+    cursor.setDate(end.getDate() - days);
+  }
+  const hourly = end - cursor < 27 * 3600000;
   const edges = [];
   while (cursor < end) {
     edges.push(+cursor / 1000);
@@ -16,11 +27,48 @@ function statisticsEdges(range, now = new Date()) {
   return edges;
 }
 
+function statisticsCSV({ edges, usage }) {
+  const quote = value => {
+    const str = String(value);
+    const safe = /^\s*[=+@-]|^[\t\r\n]/.test(str) ? "'" + str : str;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  };
+  const rows = [["Start UTC", "End UTC (exclusive)", "Provider", "Account", "Model", "Attempts", "Failed",
+    "New input", "Output", "Reasoning", "Cache read", "Cache write", "5m writes", "1h writes",
+    "Total", "Priced attempts", "Estimated USD", "Comparable", "Switches"]];
+  for (const row of usage) {
+    const start = new Date(edges[row.slot] * 1000), end = new Date(edges[row.slot + 1] * 1000);
+    const s = usageTotals([row]);
+    rows.push([start.toISOString(), end.toISOString(), row.provider, row.account, row.model,
+      s.attempts, s.failed, s.input, s.output, s.reasoning, s.read, s.write, s.short, s.long, s.total,
+      s.priced, s.priced ? s.cost.toFixed(8) : "", s.continuations, s.switches]);
+  }
+  return rows.map(row => row.map(quote).join(",")).join("\r\n") + "\r\n";
+}
+
+function statisticsHeatmap({ edges, attempts_5m, coverage = [], through }, now) {
+  if (through && now - through <= 75) now = Math.min(now, through);
+  const cells = Array.from({ length: 168 }, () => ({ attempts: 0, covered: 0, elapsed: 0 }));
+  let run = 0;
+  for (const [index, count] of attempts_5m.entries()) {
+    const start = edges[0] + index * 300, end = Math.min(start + 300, now);
+    if (start >= now) break;
+    const local = new Date(start * 1000);
+    const cell = cells[(local.getDay() + 6) % 7 * 24 + local.getHours()];
+    cell.attempts += count;
+    cell.elapsed += end - start;
+    while (run < coverage.length && coverage[run][1] <= start) run++;
+    for (let i = run; i < coverage.length && coverage[i][0] < end; i++)
+      cell.covered += Math.max(0, Math.min(end, coverage[i][1]) - Math.max(start, coverage[i][0]));
+  }
+  return cells;
+}
+
 function usageTotals(usage) {
   const sum = {
     attempts: 0, failed: 0, total: 0, input: 0, output: 0, read: 0, write: 0,
     short: 0, long: 0, reasoning: 0, switches: 0, continuations: 0, switchWrites: 0,
-    missing: 0, cost: 0, priced: 0, unknown: 0,
+    missing: 0, cost: 0, priced: 0, unknown: 0, tracked: 0, shortReported: 0, longReported: 0,
   };
   for (const row of usage) {
     const attempts = row.success + row.failed;
@@ -35,6 +83,9 @@ function usageTotals(usage) {
     sum.short += row.cache_creation_5m_tokens;
     sum.long += row.cache_creation_1h_tokens;
     sum.reasoning += row.reasoning_tokens;
+    sum.tracked += row.tracked_requests || 0;
+    sum.shortReported += row.cache_5m_reported || 0;
+    sum.longReported += row.cache_1h_reported || 0;
     sum.switches += row.session_switches;
     sum.continuations += row.continuations;
     sum.switchWrites += row.switch_cache_creation_tokens;
@@ -83,6 +134,11 @@ const usageReport = (() => {
   const title = (d) => localDay(new Date(d * 1000));
   const stamp = (d) => date(d * 1000);
   const fmt = (n) => number.format(n);
+  const share = s => {
+    const prompt = s.input + s.read + s.write;
+    return prompt ? pct(s.read / prompt * 100) : "—";
+  };
+  const filters = { provider: "", account: "", model: "" };
   let range = "today", metric = "total", group = "model";
   let report, pending;
 
@@ -97,23 +153,21 @@ const usageReport = (() => {
   }
 
   function totals(sum) {
-    const prompt = sum.input + sum.read + sum.write;
-    const share = prompt ? pct(sum.read / prompt * 100) : "—";
     const summary = byId("statsTotals");
     summary.replaceChildren();
     for (const [label, value, note, tone] of [
       ["Tokens", compact.format(sum.total), fmt(sum.total) + " incl. cache"],
-      ["Requests", fmt(sum.attempts), fmt(sum.failed) + " failed", failureTone(sum.failed, sum.attempts)],
-      ["Cache read share", share, compact.format(sum.read) + " tokens read"],
-      ["Est. API cost", estimated(sum), fmt(sum.priced) + " of " + fmt(sum.attempts) + " requests priced"],
+      ["Attempts", fmt(sum.attempts), fmt(sum.failed) + " failed", failureTone(sum.failed, sum.attempts)],
+      ["Cache read share", share(sum), compact.format(sum.read) + " tokens read"],
+      ["Est. API cost", estimated(sum), fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts priced"],
     ]) {
       const cell = el("div");
       cell.append(el("span", label), el("strong", value), el("small", note, tone));
       summary.append(cell);
     }
     const notes = ["USD at base API rates from ccusage (2026-12-15). Subscription fees and request-specific pricing are excluded."];
-    if (sum.unknown) notes.push(fmt(sum.unknown) + " requests without a matching price.");
-    if (sum.missing) notes.push(fmt(sum.missing) + " requests without itemized token counts.");
+    if (sum.unknown) notes.push(fmt(sum.unknown) + " attempts without a matching price.");
+    if (sum.missing) notes.push(fmt(sum.missing) + " attempts without itemized token counts.");
     if (sum.priced && (sum.unknown || sum.missing)) notes.unshift("* Partial estimates.");
     byId("statsPricing").textContent = notes.join(" ");
   }
@@ -203,7 +257,7 @@ const usageReport = (() => {
     sorted.sort(([a, x], [b, y]) => group === "day" ? b.localeCompare(a) : y.total - x.total);
     const table = el("table");
     const header = table.createTHead().insertRow();
-    for (const name of [labels[group], "Requests", "Failed", "New input", "Output", "Cache write", "Cache read", "Total", "Est. API cost"])
+    for (const name of [labels[group], "Attempts", "Failed", "New input", "Output", "Cache write", "Cache read", "Total", "Read share", "Est. API cost"])
       header.append(el("th", name));
     const body = table.createTBody();
     function line(parent, label, values) {
@@ -215,7 +269,7 @@ const usageReport = (() => {
         const tone = value === "failed" ? failureTone(values.failed, values.attempts) : "";
         tr.append(el("td", fmt(values[value]), tone));
       }
-      tr.append(el("td", estimated(values)));
+      tr.append(el("td", share(values)), el("td", estimated(values)));
     }
     for (const [name, values] of sorted) line(body, name, values);
     line(table.createTFoot(), "Total", sum);
@@ -302,7 +356,7 @@ const usageReport = (() => {
     const legend = byId("statsEventLegend");
     legend.replaceChildren();
     for (const [name, rows, key, color] of [
-      ["Restores", restores, "restored", "#77d5eb"],
+      [filters.model ? "Restores (all models)" : "Restores", restores, "restored", "#77d5eb"],
       ["Account switches", usage, "session_switches", "#b6a2ff"],
     ]) {
       let total = 0;
@@ -351,6 +405,33 @@ const usageReport = (() => {
     byId("statsRouteNote").textContent = note + "Host reports can be missing or delayed. Switches record the serving account. A temporary fallback can count twice. Prior limits are context, not proof of cause.";
   }
 
+  function availability({ quota_summary }) {
+    byId("statsAvailability").hidden = !quota_summary?.length;
+    if (!quota_summary?.length) return;
+    const table = el("table");
+    const header = table.createTHead().insertRow();
+    for (const label of ["Account", "Available", "5-hour limit", "Weekly limit", "Reserve", "Unavailable", "Disabled", "Unknown", "Unused at reset"])
+      header.append(el("th", label));
+    const body = table.createTBody();
+    for (const item of quota_summary) {
+      const tr = body.insertRow();
+      tr.append(el("th", item.account));
+      for (const state of ["available", "five_hour", "weekly", "reserve", "unavailable", "disabled", "unknown"]) {
+        const t = item.seconds[state];
+        const tone = { available: "metric-good", weekly: "metric-bad", five_hour: "metric-warn" }[state];
+        tr.append(el("td", t ? (t < 60 ? "<1m" : timeUntil(t * 1000, 0)) : "—", t && tone));
+      }
+      const cell = el("td", item.resets.length ? "" : "—");
+      for (const point of item.resets) {
+        const text = el("div", stamp(point.at) + " · " + pct(point.unused_pct));
+        text.title = "Measured " + Math.ceil(point.age_seconds / 60) + " min before reset";
+        cell.append(text);
+      }
+      tr.append(cell);
+    }
+    byId("statsAvailabilityRows").replaceChildren(table);
+  }
+
   function forecasts({ pool_history, forecast_scores }) {
     byId("statsForecast").hidden = !pool_history?.length;
     if (!pool_history?.length) return;
@@ -369,9 +450,11 @@ const usageReport = (() => {
     }
   }
 
-  function quota({ quota, edges }) {
-    byId("statsQuota").hidden = !quota.length;
-    const container = byId("statsQuotaRows");
+  function quota(id, quota = []) {
+    const { edges } = report;
+    const tone = used => id === "statsFiveHour" && used >= 75 ? "metric-warn" : remainingTone(100 - used);
+    byId(id).hidden = !quota.length;
+    const container = byId(id + "Rows");
     container.replaceChildren();
     for (const [name, points] of groupRows(quota, r => r.account)) {
       const row = el("div", undefined, "quotaTrend");
@@ -379,7 +462,7 @@ const usageReport = (() => {
       bars.style.gridTemplateColumns = "repeat(" + (edges.length - 1) + ", 1fr)";
       let previous;
       for (const point of points) {
-        const bar = el("i", undefined, remainingTone(100 - point.used));
+        const bar = el("i", undefined, tone(point.used));
         bar.style.gridColumn = point.slot + 1;
         bar.style.height = Math.max(5, 100 - point.used) + "%";
         bar.title = stamp(point.at) + " · " + pct(100 - point.used) + " left · Resets " + stamp(point.reset);
@@ -387,10 +470,70 @@ const usageReport = (() => {
         bars.append(bar);
         previous = point;
       }
-      const latest = el("b", pct(100 - previous.used), remainingTone(100 - previous.used));
+      const latest = el("b", pct(100 - previous.used), tone(previous.used));
       latest.title = "Last reading " + stamp(previous.at);
       row.append(el("span", name), bars, latest);
       container.append(row);
+    }
+  }
+
+  function heatmap() {
+    byId("statsHeat").hidden = !report.attempts_5m?.length;
+    if (!report.attempts_5m?.length) return;
+    const grid = byId("statsHeatGrid");
+    const cells = statisticsHeatmap(report, Math.floor(Date.now() / 1000));
+    const peak = Math.max(1, ...cells.map(c => c.attempts));
+    grid.replaceChildren(el("span"));
+    for (let h = 0; h < 24; h++) grid.append(el("span", h % 3 ? "" : twoDigits(h)));
+    cells.forEach(({ attempts, covered, elapsed }, i) => {
+      const day = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"][Math.floor(i / 24)];
+      const hour = i % 24;
+      if (!hour) grid.append(el("span", day));
+      const partial = covered < elapsed;
+      const cell = el("i", undefined, partial ? "incomplete" : "");
+      if (attempts) cell.style.backgroundColor = "rgb(115 218 178 / " + Math.sqrt(attempts / peak) + ")";
+      const state = !elapsed ? "Outside period" : !covered && !attempts ? "No recording"
+        : fmt(attempts) + " attempts" + (partial ? " · partial recording" : "");
+      cell.title = day + " " + twoDigits(hour) + ":00 · " + state;
+      cell.setAttribute("role", "img");
+      cell.setAttribute("aria-label", cell.title);
+      grid.append(cell);
+    });
+  }
+
+  function quality({ sum, run_dropped, run_duplicates, run_missing_ids }) {
+    const grid = byId("statsQualityRows");
+    grid.replaceChildren();
+    if (sum.attempts) {
+      grid.append(el("p", "Filtered attempts"),
+        el("span", "Session tracking " + fmt(sum.tracked) + " / " + fmt(sum.attempts - sum.failed) + " successes"),
+        el("span", "Missing token details " + fmt(sum.missing)),
+        el("span", "5m / 1h cache reports " + fmt(sum.shortReported) + " / " + fmt(sum.longReported)));
+    }
+    if (run_missing_ids != null && report.coverage?.length) grid.append(el("p", "All recording runs overlapping this period"),
+      el("span", "Dropped " + fmt(run_dropped)), el("span", "Duplicates skipped " + fmt(run_duplicates)),
+      el("span", "Missing execution IDs " + fmt(run_missing_ids)));
+    byId("statsQuality").hidden = !grid.children.length;
+  }
+
+  function options({ accounts = {}, models = [] }) {
+    const choices = [
+      ["provider", "All providers", Object.values(accounts)],
+      ["account", "All accounts", Object.keys(accounts).filter(a => !filters.provider || accounts[a] === filters.provider)],
+      ["model", "All models", models],
+    ];
+    for (const [field, label, values] of choices) {
+      const node = filterNode(field);
+      node.title = filters[field] || label;
+      const all = el("option", label);
+      all.value = "";
+      node.replaceChildren(all);
+      for (const name of [...new Set([...values, filters[field]])].filter(Boolean).sort()) {
+        const option = el("option", name);
+        option.value = name;
+        node.append(option);
+      }
+      node.value = filters[field];
     }
   }
 
@@ -405,30 +548,38 @@ const usageReport = (() => {
     const info = [];
     if (!enabled) info.push("SQLite history is paused.");
     if (!available) info.push("No SQLite history available.");
-    else if (!usage.length) info.push("No requests recorded for this period.");
+    else if (!usage.length) info.push("No attempts recorded for these filters and dates.");
     else if (from > edges[0] + 300) info.push("Usage history starts " + stamp(from) + ".");
     if (run_dropped) info.push("Some usage reports were dropped during recording. Totals may be incomplete.");
     notice(info.join(" "));
     byId("statsContent").hidden = !available;
     byId("statsUsage").hidden = !usage.length;
+    byId("statsExport").disabled = !usage.length;
     if (!available) return;
+    options(report);
     if (usage.length) {
       totals(report.sum);
       chart();
       breakdown();
       details(report);
+      heatmap();
     }
     bindings(report);
     bindingEvents(report);
     routing(report);
+    availability(report);
     forecasts(report);
-    quota(report);
+    quota("statsQuota", report.quota);
+    quota("statsFiveHour", report.five_hour);
+    quality(report);
     const notes = [];
     if (through) notes.push("Recorded through " + stamp(through) + " local time.");
     if (usage.length && coverageBySlot.some(v => v === "missing" || v === "partial"))
       notes.push("Hatching marks intervals with missing usage history.");
-    if (usage.length) notes.push("P95 needs 20 samples. Each proxy attempt counts separately.");
-    if (report.quota.length) notes.push("Bars show the last weekly reading per " + (report.hourly ? "hour" : "day") + ". Gaps have no reading.");
+    if (usage.length) notes.push("P95 needs 20 samples. Attempts include retries.");
+    if (filters.model) notes.push("Quotas, saved bindings and restores apply across all models.");
+    if (filters.model || filters.account) notes.push("Forecast accuracy covers the provider pool. Routing shows only matching destinations and known dimensions.");
+    if (report.quota.length || report.five_hour?.length) notes.push("Bars show the last quota reading per " + (report.hourly ? "hour" : "day") + ". Gaps have no reading.");
     byId("statsFootnote").textContent = notes.join(" ");
   }
 
@@ -436,6 +587,7 @@ const usageReport = (() => {
     pending?.abort();
     pending = null;
     report = null;
+    byId("statsExport").disabled = true;
     byId("statsContent").hidden = true;
     byId("statisticsPanel").removeAttribute("aria-busy");
   }
@@ -443,11 +595,24 @@ const usageReport = (() => {
   async function refresh() {
     if (provider !== "statistics" || !key) return;
     pending?.abort();
+    const now = new Date();
+    const earliest = new Date(now);
+    earliest.setDate(now.getDate() - 89);
+    const from = byId("statsFrom"), through = byId("statsThrough");
+    from.min = through.min = localDay(earliest);
+    from.max = through.max = localDay(now);
+    const edges = statisticsEdges(range, now, from.value, through.value);
+    if (!edges.length) {
+      close();
+      byId("statsDates").textContent = "";
+      notice("Choose a start and end date within the last 90 days.");
+      return;
+    }
     const read = pending = new AbortController();
-    const edges = statisticsEdges(range);
-    const hourly = range === "today" || range === "yesterday";
-    if (report && report.edges[0] !== edges[0]) {
+    const hourly = edges[1] - edges[0] === 3600;
+    if (report && (report.edges[0] !== edges[0] || report.edges.at(-1) !== edges.at(-1))) {
       report = null;
+      byId("statsExport").disabled = true;
       byId("statsContent").hidden = true;
     }
     byId("statsDates").textContent = title(edges[0]) + (hourly ? "" : " – " + title(edges.at(-2)));
@@ -458,17 +623,18 @@ const usageReport = (() => {
       const res = await request(api + "/statistics", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ edges }),
+        body: JSON.stringify({ edges, ...filters }),
         signal: read.signal,
       });
       const data = await res.json();
       if (pending !== read) return;
       const coverageBySlot = statisticsCoverage(edges, data.coverage ?? [], Math.floor(Date.now() / 1000));
-      report = { ...data, edges, hourly, coverageBySlot, sum: usageTotals(data.usage) };
+      report = { ...data, edges, hourly, filters: { ...filters }, coverageBySlot, sum: usageTotals(data.usage) };
       render();
     } catch (e) {
       if (pending !== read) return;
       byId("statsContent").hidden = true;
+      byId("statsExport").disabled = true;
       if (!key) {
         provider = "all";
         close();
@@ -492,10 +658,39 @@ const usageReport = (() => {
       change(btn.value);
     };
   }
-  select("statsRange", value => {
-    range = value;
+  function reload() {
     close();
     void refresh();
+  }
+  function filterNode(field) {
+    return byId("stats" + field[0].toUpperCase() + field.slice(1));
+  }
+  for (const field of Object.keys(filters)) {
+    filterNode(field).onchange = e => {
+      filters[field] = e.target.value;
+      if (field === "provider") filters.account = filters.model = "";
+      if (report) options(report);
+      reload();
+    };
+  }
+  byId("statsExport").onclick = () => {
+    if (!report?.usage.length) return;
+    const link = el("a");
+    link.download = "usage-" + title(report.edges[0]) + "-to-" + title(report.edges.at(-2)) + ".csv";
+    link.href = URL.createObjectURL(new Blob([statisticsCSV(report)], { type: "text/csv;charset=utf-8" }));
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  byId("statsFrom").onchange = byId("statsThrough").onchange = reload;
+  select("statsRange", value => {
+    range = value;
+    byId("statsCustom").hidden = range !== "custom";
+    if (range === "custom") {
+      const edges = report?.edges ?? statisticsEdges("7");
+      byId("statsFrom").value = title(edges[0]);
+      byId("statsThrough").value = title(edges.at(-2));
+    }
+    reload();
   });
   select("statsMetric", value => {
     metric = value;

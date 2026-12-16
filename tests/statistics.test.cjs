@@ -62,6 +62,83 @@ const base = {
   total_tokens: 115, session_switches: 1, continuations: 1, switch_cache_creation_tokens: 10,
 };
 
+test("calendar week starts on Monday, month and inclusive custom dates follow local boundaries", () => {
+  const { ui } = setup();
+  const now = new Date(2026, 11, 16, 11, 55);
+  const start = value => new Date(value * 1000).getDate();
+  assert.equal(start(ui.statisticsEdges("week", now)[0]), 14);
+  assert.equal(start(ui.statisticsEdges("month", now)[0]), 1);
+  assert.equal(ui.statisticsEdges("week", new Date(2026, 11, 20)).length, 8);
+  const edges = ui.statisticsEdges("custom", now, "2026-12-10", "2026-12-15");
+  assert.equal(edges.length, 7);
+  assert.equal(start(edges.at(-1)), 16);
+  assert.deepEqual(ui.statisticsEdges("custom", now, "2026-12-16", "2026-12-16"), ui.statisticsEdges("today", now));
+  for (const [from, to] of [["", ""], ["2026-12-01", "2026-12-17"], ["2026-12-16", "2026-12-15"],
+    ["2026-09-01", "2026-09-05"], ["2026-11-31", "2026-12-15"]])
+    assert.equal(ui.statisticsEdges("custom", now, from, to).length, 0);
+});
+
+test("heatmap merges repeated local hours and preserves missing coverage", () => {
+  const tz = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Berlin";
+    const { ui } = setup();
+    const edges = ui.statisticsEdges("today", new Date(2026, 9, 25));
+    const attempts_5m = Array(25 * 12).fill(0);
+    attempts_5m[24] = 4;
+    attempts_5m[36] = 7;
+    const map = ui.statisticsHeatmap({ edges, attempts_5m, coverage: [[edges[2], edges[3]]] }, edges.at(-1));
+    const repeated = map[6 * 24 + 2];
+    assert.equal(repeated.attempts, 11);
+    assert.equal(repeated.elapsed, 7200);
+    assert.equal(repeated.covered, 3600);
+    assert.equal(map[0].elapsed, 0);
+  } finally {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  }
+});
+
+test("CSV uses UTC slot bounds and quotes multiline text and spreadsheet formulas", () => {
+  const { ui } = setup();
+  const usage = [{ ...base, account: ' =1+1,"x"\n@next', model: "@formula" }];
+  const csv = ui.statisticsCSV({ edges: [0, 3600], usage });
+  assert.ok(csv.includes('"1970-01-01T00:00:00.000Z","1970-01-01T01:00:00.000Z"'));
+  assert.ok(csv.includes(`"' =1+1,""x""\n@next","'@formula"`));
+  assert.ok(csv.endsWith('"115","0","","1","1"\r\n'));
+});
+
+test("filters are submitted together, provider resets narrower choices and quota stays account-wide", async () => {
+  const calls = [];
+  const { ui, elements } = setup(async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: () => ({
+      enabled: true, available: true, usage: [base], quota: [], timing: [],
+      accounts: { A: "claude", B: "codex" }, models: [base.model],
+      five_hour: [{ account: "A", used: 100, slot: 0, at: 1, reset: 100 }],
+    }) };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  const pick = async (id, value) => {
+    elements[id].onchange({ target: { value } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await pick("statsProvider", "claude");
+  assert.equal(elements.statsAccount.children.length, 2);
+  await pick("statsAccount", "A");
+  await pick("statsModel", base.model);
+  assert.deepEqual(calls.at(-1), { edges: calls[0].edges, provider: "claude", account: "A", model: base.model });
+  assert.match(elements.statsFootnote.textContent, /all models/);
+  assert.equal(elements.statsFiveHourRows.children[0].children[2].className, "metric-warn");
+  assert.equal(elements.statsExport.disabled, false);
+  await pick("statsProvider", "codex");
+  assert.equal(calls.at(-1).account, "");
+  assert.equal(calls.at(-1).model, "");
+  report.close();
+  assert.equal(elements.statsExport.disabled, true);
+});
+
 test("model and account totals preserve raw totals, cache categories and pricing coverage", () => {
   const { ui } = setup();
   const sum = ui.usageTotals([
@@ -234,6 +311,25 @@ test("routing summaries keep reports, successful returns and failures separate",
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, true);
+});
+
+test("availability separates brief limits, missing coverage and measured reset balances", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    quota_summary: [{account: "A", seconds: {available: 7200, weekly: 40},
+      resets: [{at: 1797412800, unused_pct: 12, age_seconds: 900}]}],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsAvailability.hidden, false);
+  const cells = elements.statsAvailabilityRows.children[0].children[1].children[0].children;
+  assert.deepEqual(cells.slice(0, 4).map(n => n.textContent), ["A", "2h", "—", "<1m"]);
+  assert.match(cells.at(-1).children[0].textContent, /12%/);
+  assert.match(cells.at(-1).children[0].title, /15 min/);
+  data.quota_summary = [];
+  await report.refresh();
+  assert.equal(elements.statsAvailability.hidden, true);
 });
 
 test("pool accuracy shows only measured horizons and hides unavailable history", async () => {

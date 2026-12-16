@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -8,33 +9,44 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
 
 var errStatisticsRange = errors.New("invalid statistics range")
 
+type statisticsQuery struct {
+	Edges    []int64 `json:"edges"`
+	Provider string  `json:"provider"`
+	Account  string  `json:"account"`
+	Model    string  `json:"model"`
+}
+
 // The browser supplies local calendar boundaries, including any clock changes.
 // Each slot is half-open and must contain whole five-minute buckets.
-func statisticsEdges(body []byte, now time.Time) ([]int64, error) {
-	var request map[string][]int64
-	if len(body) > 4096 || json.Unmarshal(body, &request) != nil || len(request) != 1 {
-		return nil, errStatisticsRange
+func (request *statisticsQuery) parse(body []byte, now time.Time) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.DisallowUnknownFields()
+	if len(body) > 4096 || d.Decode(request) != nil || d.Decode(new(any)) != io.EOF ||
+		len(request.Provider) > 64 || len(request.Account) > 1024 || len(request.Model) > 128 {
+		return errStatisticsRange
 	}
 	const span = storeRetention + 3*time.Hour
-	e := request["edges"]
+	e := request.Edges
 	if len(e) < 2 || len(e) > 91 || e[0] < now.Add(-span).Unix() ||
 		e[len(e)-1] > now.Add(27*time.Hour).Unix() ||
 		e[len(e)-1]-e[0] > int64(span/time.Second) {
-		return nil, errStatisticsRange
+		return errStatisticsRange
 	}
 	for i, edge := range e {
 		if edge%300 != 0 || (i > 0 && edge <= e[i-1]) {
-			return nil, errStatisticsRange
+			return errStatisticsRange
 		}
 	}
-	return e, nil
+	return nil
 }
 
 // Disambiguate duplicate labels and give archived accounts a stable name
@@ -53,7 +65,7 @@ func accountLabel(labels map[string]string, key string) string {
 
 // Each statement scans an indexed bucket range. Grouping one slot at a time
 // keeps temporary SQLite sorting space independent of the number of days.
-func statisticsRows(ctx context.Context, tx *sql.Tx, labels map[string]string, query string, edges []int64, perSlot bool) ([]map[string]any, error) {
+func statisticsRows(ctx context.Context, tx *sql.Tx, labels map[string]string, query string, edges []int64, perSlot bool, args ...any) ([]map[string]any, error) {
 	stmt, err := tx.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err
@@ -64,7 +76,7 @@ func statisticsRows(ctx context.Context, tx *sql.Tx, labels map[string]string, q
 	}
 	out := []map[string]any{}
 	for slot, start := range edges[:len(edges)-1] {
-		rows, err := stmt.QueryContext(ctx, start/300, edges[slot+1]/300)
+		rows, err := stmt.QueryContext(ctx, append([]any{start / 300, edges[slot+1] / 300}, args...)...)
 		if err != nil {
 			return nil, err
 		}
@@ -104,7 +116,7 @@ func statisticsRows(ctx context.Context, tx *sql.Tx, labels map[string]string, q
 	return out, nil
 }
 
-func statisticsUsageSQL(legacy bool) string {
+func statisticsUsageSQL(legacy bool, filter string) string {
 	var sums []string
 	for _, column := range usageColumns {
 		expression := column
@@ -114,39 +126,46 @@ func statisticsUsageSQL(legacy bool) string {
 		sums = append(sums, "sum("+expression+") AS "+column)
 	}
 	return "SELECT provider, account, model, " + strings.Join(sums, ", ") +
-		" FROM usage_5m WHERE bucket >= ? AND bucket < ? GROUP BY provider, account, model ORDER BY provider, account, model"
+		" FROM usage_5m WHERE bucket >= ? AND bucket < ?" + filter + " GROUP BY provider, account, model ORDER BY provider, account, model"
 }
 
 const statisticsQuotaSQL = `
 	SELECT account, used, observed_ns/1000000000 AS at, reset_ns/1000000000 AS reset
 	FROM (SELECT account, used, observed_ns, reset_ns,
 		row_number() OVER (PARTITION BY account ORDER BY observed_ns DESC, reset_ns DESC) AS position
-		FROM quota_history WHERE bucket >= ? AND bucket < ? AND window='weekly')
+		FROM quota_history WHERE bucket >= ? AND bucket < ? AND window=?)
 	WHERE position=1 ORDER BY account`
 
 const statisticsTimingSQL = `
 	SELECT bin, sum(ttft) AS ttft, sum(latency) AS latency
-	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ? GROUP BY bin ORDER BY bin`
+	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ?`
 
 type statisticsReport struct {
-	PoolHistory      []forecastSample `json:"pool_history"`
-	ForecastScores   []forecastScore  `json:"forecast_scores"`
-	Routing          []map[string]any `json:"routing"`
-	RoutingSince     int64            `json:"routing_since"`
-	Enabled          bool             `json:"enabled"`
-	Available        bool             `json:"available"`
-	From             int64            `json:"from"`
-	Through          int64            `json:"through"`
-	Coverage         [][2]int64       `json:"coverage"`
-	RunDropped       int64            `json:"run_dropped"`
-	Usage            []map[string]any `json:"usage"`
-	Timing           []map[string]any `json:"timing"`
-	Quota            []map[string]any `json:"quota"`
-	Bindings         []bindingSummary `json:"bindings"`
-	Restores         []map[string]any `json:"restores"`
-	RestoreSince     int64            `json:"restore_since"`
-	RestorePartial   bool             `json:"restore_partial"`
-	RestoreSupported bool             `json:"restore_supported"`
+	QuotaSummary     []quotaSummary    `json:"quota_summary"`
+	PoolHistory      []forecastSample  `json:"pool_history"`
+	ForecastScores   []forecastScore   `json:"forecast_scores"`
+	Routing          []map[string]any  `json:"routing"`
+	RoutingSince     int64             `json:"routing_since"`
+	Enabled          bool              `json:"enabled"`
+	Available        bool              `json:"available"`
+	From             int64             `json:"from"`
+	Through          int64             `json:"through"`
+	Coverage         [][2]int64        `json:"coverage"`
+	RunDropped       int64             `json:"run_dropped"`
+	RunDuplicates    int64             `json:"run_duplicates"`
+	RunMissingIDs    int64             `json:"run_missing_ids"`
+	Accounts         map[string]string `json:"accounts"`
+	Models           []string          `json:"models"`
+	Attempts5m       []int64           `json:"attempts_5m"`
+	Usage            []map[string]any  `json:"usage"`
+	Timing           []map[string]any  `json:"timing"`
+	Quota            []map[string]any  `json:"quota"`
+	FiveHour         []map[string]any  `json:"five_hour"`
+	Bindings         []bindingSummary  `json:"bindings"`
+	Restores         []map[string]any  `json:"restores"`
+	RestoreSince     int64             `json:"restore_since"`
+	RestorePartial   bool              `json:"restore_partial"`
+	RestoreSupported bool              `json:"restore_supported"`
 }
 
 type bindingSummary struct {
@@ -218,7 +237,7 @@ func (s *statisticsReport) readBindings(ctx context.Context, tx *sql.Tx, labels 
 func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges []int64) error {
 	const second = int64(time.Second)
 	rows, err := tx.QueryContext(ctx, `
-		SELECT max(?1,started_ns), min(?2,through_ns), dropped
+		SELECT max(?1,started_ns), min(?2,through_ns), dropped, duplicates, missing_ids
 		FROM usage_runs WHERE through_ns >= ?1 AND started_ns < ?2 AND through_ns >= started_ns
 		ORDER BY started_ns`, edges[0]*second, edges[len(edges)-1]*second)
 	if err != nil {
@@ -227,11 +246,13 @@ func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges [
 	defer rows.Close()
 	var through int64
 	for rows.Next() {
-		var start, end, dropped int64
-		if err := rows.Scan(&start, &end, &dropped); err != nil {
+		var start, end, dropped, duplicates, missing int64
+		if err := rows.Scan(&start, &end, &dropped, &duplicates, &missing); err != nil {
 			return err
 		}
 		s.RunDropped += min(max(dropped, 0), math.MaxInt64-s.RunDropped)
+		s.RunDuplicates += min(max(duplicates, 0), math.MaxInt64-s.RunDuplicates)
+		s.RunMissingIDs += min(max(missing, 0), math.MaxInt64-s.RunMissingIDs)
 		if len(s.Coverage) == 0 || start-through >= second {
 			if len(s.Coverage) >= 10000 {
 				return errors.New("too many recording intervals")
@@ -248,17 +269,120 @@ func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges [
 	return rows.Err()
 }
 
-func (r *router) statistics(body []byte, now time.Time) (any, error) {
-	edges, err := statisticsEdges(body, now)
+// Collect choices independently of the selected filters. This also resolves
+// providers for archived accounts that appear in the requested period.
+func (s *statisticsReport) choices(ctx context.Context, tx *sql.Tx, labels, providers map[string]string, edges []int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT provider, account, model FROM usage_5m
+		WHERE bucket >= ? AND bucket < ? LIMIT 10001`, edges[0]/300, edges[len(edges)-1]/300)
 	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	models := map[string]bool{}
+	for n := 0; rows.Next(); n++ {
+		if n >= 10000 {
+			return errors.New("too many statistics choices")
+		}
+		var provider, account, model string
+		if err := rows.Scan(&provider, &account, &model); err != nil {
+			return err
+		}
+		accountLabel(labels, account)
+		providers[account] = provider
+		if !models[model] {
+			s.Models = append(s.Models, model)
+			models[model] = true
+		}
+	}
+	slices.Sort(s.Models)
+	return rows.Err()
+}
+
+// Use the same filter for counters, histogram bins and heatmap buckets.
+// Only account-wide series ignore the model. Never broaden an unknown name.
+func (s *statisticsReport) filter(q statisticsQuery, labels, providers map[string]string) (string, []any, error) {
+	var where string
+	var args []any
+	account := ""
+	// A retired account may have state history without any usage in this range.
+	for _, row := range s.QuotaSummary {
+		s.Accounts[row.Account] = row.Provider
+	}
+	seen := map[string]bool{}
+	for key, label := range labels {
+		if seen[label] {
+			return "", nil, errors.New("ambiguous statistics account")
+		}
+		seen[label] = true
+		s.Accounts[label] = cmp.Or(providers[key], s.Accounts[label])
+		if label == q.Account {
+			account = key
+		}
+	}
+	if q.Provider != "" {
+		where += " AND provider=?"
+		args = append(args, q.Provider)
+	}
+	if q.Account != "" {
+		where += " AND account=?"
+		args = append(args, account)
+	}
+	if q.Model != "" {
+		where += " AND model=?"
+		args = append(args, q.Model)
+	}
+	exclude := func(name string) bool {
+		return q.Account != "" && name != q.Account || q.Provider != "" && s.Accounts[name] != q.Provider
+	}
+	s.Bindings = slices.DeleteFunc(s.Bindings, func(b bindingSummary) bool { return exclude(b.Account) })
+	omit := func(row map[string]any) bool { return exclude(row["account"].(string)) }
+	s.Restores = slices.DeleteFunc(s.Restores, omit)
+	s.Quota = slices.DeleteFunc(s.Quota, omit)
+	s.FiveHour = slices.DeleteFunc(s.FiveHour, omit)
+	s.QuotaSummary = slices.DeleteFunc(s.QuotaSummary, func(r quotaSummary) bool {
+		return q.Account != "" && q.Account != r.Account || q.Provider != "" && q.Provider != r.Provider
+	})
+	s.Routing = slices.DeleteFunc(s.Routing, func(r map[string]any) bool {
+		return q.Provider != "" && q.Provider != r["provider"] || q.Account != "" && q.Account != r["account"] || q.Model != "" && q.Model != r["model"]
+	})
+	return where, args, nil
+}
+
+// At most 90 days of counts. The browser maps UTC buckets to local hours
+// including clock changes and time zones offset by fractions of an hour.
+func (s *statisticsReport) heatmap(ctx context.Context, tx *sql.Tx, edges []int64, filter string, args []any) error {
+	from, to := edges[0]/300, edges[len(edges)-1]/300
+	rows, err := tx.QueryContext(ctx, `SELECT bucket, sum(success + failed) FROM usage_5m
+		WHERE bucket >= ? AND bucket < ?`+filter+" GROUP BY bucket", append([]any{from, to}, args...)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	s.Attempts5m = make([]int64, to-from)
+	for rows.Next() {
+		var at, count int64
+		if err := rows.Scan(&at, &count); err != nil {
+			return err
+		}
+		s.Attempts5m[at-from] = count
+	}
+	return rows.Err()
+}
+
+func (r *router) statistics(body []byte, now time.Time) (any, error) {
+	var q statisticsQuery
+	if err := q.parse(body, now); err != nil {
 		return nil, err
 	}
+	edges := q.Edges
 	r.mu.RLock()
 	cfg := r.config
 	labels := make(map[string]string, len(r.inventory))
+	providers := make(map[string]string, len(r.inventory))
 	counts := make(map[string]int)
 	for _, a := range r.inventory {
 		key := accountKey(a)
+		providers[key] = a.Provider
 		name := cmp.Or(a.Email, a.Name)
 		if name == "" || name == a.ID {
 			name = statisticsLabel("Account", key)
@@ -274,6 +398,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 
 	report := statisticsReport{Enabled: cfg.Enabled && cfg.HistoryEnabled, Coverage: [][2]int64{},
+		Accounts: map[string]string{}, Models: []string{}, FiveHour: []map[string]any{},
 		Bindings: []bindingSummary{}, Restores: []map[string]any{},
 		Usage: []map[string]any{}, Timing: []map[string]any{}, Quota: []map[string]any{}}
 	db, err := historyDatabase(cfg.HistoryPath, true)
@@ -289,12 +414,20 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	report.Quota, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true)
+	report.Quota, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "weekly")
+	if err != nil {
+		return nil, err
+	}
+	report.FiveHour, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "five_hour")
 	if err != nil {
 		return nil, err
 	}
 	report.Available = true
-	if err := report.readForecasts(ctx, tx, edges, ""); err != nil {
+	report.QuotaSummary, err = readQuotaSummary(ctx, tx, labels, edges)
+	if err != nil {
+		return nil, err
+	}
+	if err := report.readForecasts(ctx, tx, edges, q.Provider); err != nil {
 		return nil, err
 	}
 	if err := report.readRouting(ctx, tx, labels, edges); err != nil {
@@ -305,6 +438,15 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	var hasUsage bool
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_runs')").Scan(&hasUsage); err != nil {
+		return nil, err
+	}
+	if hasUsage {
+		if err := report.choices(ctx, tx, labels, providers, edges); err != nil {
+			return nil, err
+		}
+	}
+	filter, args, err := report.filter(q, labels, providers)
+	if err != nil {
 		return nil, err
 	}
 	if !hasUsage {
@@ -319,11 +461,16 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_5m') WHERE name='unitemized')").Scan(&legacy); err != nil {
 		return nil, err
 	}
-	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy), edges, true)
+	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
 	if err != nil {
 		return nil, err
 	}
-	report.Timing, err = statisticsRows(ctx, tx, labels, statisticsTimingSQL, edges, false)
+	if len(report.Usage) > 0 {
+		if err := report.heatmap(ctx, tx, edges, filter, args); err != nil {
+			return nil, err
+		}
+	}
+	report.Timing, err = statisticsRows(ctx, tx, labels, statisticsTimingSQL+filter+" GROUP BY bin ORDER BY bin", edges, false, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -27,6 +27,7 @@ func TestStatisticsValidatesBounds(t *testing.T) {
 	r := testUsageRouter(filepath.Join(t.TempDir(), "missing.db"), now)
 	for _, body := range [][]byte{
 		nil, []byte(`{"edges": []}`), []byte("not json"), statisticsRequest(n), statisticsRequest(edges...),
+		append(statisticsRequest(n-3600, n), []byte(`{}`)...),
 		statisticsRequest(n-301, n), statisticsRequest(n, n), statisticsRequest(n, n-3600),
 		statisticsRequest(n, n+2*86400), statisticsRequest(n-91*86400, n),
 		statisticsRequest(n-90*86400, n+4*3600), make([]byte, 4097),
@@ -37,6 +38,89 @@ func TestStatisticsValidatesBounds(t *testing.T) {
 	}
 	if _, err := r.statistics(statisticsRequest(n-90*86400-3600, n), now); err != nil {
 		t.Fatal("90 days with a clock change", err)
+	}
+}
+
+func TestStatisticsFilters(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	r := testUsageRouter(path, now)
+	a := r.inventory["example.json"]
+	b := account{ID: "second", Provider: "claude", Email: "other@example.invalid"}
+	c := account{ID: "third", Provider: "codex", Email: "third@example.invalid"}
+	r.inventory[b.ID], r.inventory[c.ID] = b, c
+	for i, acc := range []account{a, b, c} {
+		key := accountKey(acc)
+		if err := s.save([]quotaPoint{
+			{key, "weekly", now, now.Add(week), 10},
+			{key, "five_hour", now, now.Add(time.Hour), 20},
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		r.trends.usage.recordRestore(key, now)
+		for j, model := range []string{"test", "second-model"} {
+			bin := 2*i + j
+			at := now.Add(time.Duration(bin) * 5 * time.Minute)
+			e := usageEvent{Totals: usageTotals{Success: 1}, TTFTBin: bin, LatencyBin: bin}
+			r.enqueueUsage(acc, model, "", at, at, e)
+		}
+	}
+	batch := r.trends.usage.nextBatch(now.Add(30*time.Minute), true)
+	if err := s.saveUsage(batch, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	read := func(provider, account, model string) statisticsReport {
+		t.Helper()
+		body, err := json.Marshal(statisticsQuery{Edges: []int64{now.Unix(), now.Unix() + 3600}, Provider: provider, Account: account, Model: model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := r.statistics(body, now.Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(statisticsReport)
+	}
+	out := read("claude", b.Email, "second-model")
+	if len(out.Usage) != 1 || out.Usage[0]["account"] != b.Email || len(out.Timing) != 1 || out.Timing[0]["bin"] != int64(3) ||
+		!reflect.DeepEqual(out.Attempts5m, []int64{0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}) || out.RunMissingIDs != 6 {
+		t.Fatal(out)
+	}
+	if len(out.Models) != 2 || len(out.Accounts) != 3 || len(out.FiveHour) != 1 || len(out.Quota) != 1 || len(out.Restores) != 1 || out.FiveHour[0]["account"] != b.Email {
+		t.Fatal(out)
+	}
+	delete(r.inventory, c.ID)
+	archived := read("codex", "", "")
+	if len(archived.Usage) != 2 || len(archived.Quota) != 1 || !strings.HasPrefix(archived.Quota[0]["account"].(string), "Archived") {
+		t.Fatal(archived)
+	}
+	for _, out := range []statisticsReport{read("claude", a.Email, "' OR 1=1 --"), read("codex", a.Email, ""), read("", "missing", "")} {
+		if len(out.Usage)+len(out.Timing)+len(out.Attempts5m) != 0 {
+			t.Fatal(out)
+		}
+	}
+	if len(read("claude", "", "missing-model").Quota) != 2 {
+		t.Fatal("model filter applied to account-wide quota")
+	}
+}
+
+func TestStatisticsAccountStateAndRoutingFilters(t *testing.T) {
+	s := statisticsReport{
+		Accounts:     map[string]string{},
+		QuotaSummary: []quotaSummary{{Account: "A", Provider: "claude"}, {Account: "B", Provider: "codex"}},
+		Quota:        []map[string]any{{"account": "A"}, {"account": "B"}},
+		Routing: []map[string]any{
+			{"account": "A", "model": "m", "provider": "claude"},
+			{"account": "B", "previous": "A", "model": "m", "provider": "claude"},
+			{"account": "A", "provider": "claude"},
+			{"account": "A", "model": "m", "provider": "codex"},
+		},
+	}
+	q := statisticsQuery{Provider: "claude", Account: "A", Model: "m"}
+	_, _, err := s.filter(q, map[string]string{"a": "A", "b": "B"}, nil)
+	if err != nil || len(s.Quota) != 1 || len(s.QuotaSummary) != 1 || len(s.Routing) != 1 || s.Routing[0]["account"] != "A" || s.Accounts["A"] != "claude" {
+		t.Fatal(err, s)
 	}
 }
 

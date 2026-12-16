@@ -6,7 +6,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
-The [v0.4.0-pre4 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre4) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre4`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+The [v0.4.0-pre5 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre5) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre5`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -130,11 +130,15 @@ While enabled, a background worker saves observations every 15 seconds and keeps
 
 The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The live comparison runs in memory. Statistics compares committed visits across reloads. Missing identity, late completions and restarts before a flush can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity (v0.4.0-pre4).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity (v0.4.0-pre5).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
 
-## Usage history (v0.4.0-pre4)
+## Usage history (v0.4.0-pre5)
 
-Open **Statistics** at the right of the provider tabs. The report covers all providers. Choose today or yesterday for hourly bars, or 7, 30 or 90 local calendar days for daily bars. Switch the chart between tokens, requests and estimated API cost. Group the table by model, account or day. The page reads SQLite on opening, on a range change and once a minute while visible. You can also refresh it manually.
+Open **Statistics** at the right of the provider tabs. Choose a preset or a custom range within the last 90 local calendar days. A single day gives hourly bars. Longer periods give daily bars. Filter by provider, account and model, group the table by model, account or day, or export the filtered usage as CSV with UTC interval boundaries. The report reloads on filter changes and once a minute while visible.
+
+The weekday heatmap shows when requests arrive. Timing histograms and costs follow the same filters as the counters. Quota and binding records cover all models. Routing filters refer to the destination and exclude events missing a selected dimension. Forecast accuracy covers the selected provider’s entire pool. Recording diagnostics such as dropped reports apply across filters.
+
+**Availability** counts time in each observed quota state within recording intervals. It stops at gaps and expires a state after 75 minutes. Unused weekly quota is an estimate based on the last reading within 75 minutes before a reset, after the reserve in effect then. Hover over the estimate to see the age of that reading.
 
 **Saved bindings** always covers the last 60 minutes. Each session and model combination can have its own assignment. **Restored** counts the assignments still in this table that the proxy confirmed after its latest start. **Binding events** follows the date filter and counts completed restorations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
 
@@ -142,7 +146,7 @@ Weekly balances turn amber at 25 percentage points and red at 10. Account cards 
 
 The [offline price table](web/pricing.js) uses the [LiteLLM snapshot pinned by ccusage](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/flake.lock) on 2026-12-15. It estimates the equivalent cost at base USD API rates. Subscription charges, historical price changes, long-context tiers and speed modifiers are excluded. As in [ccusage's aggregate calculation](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/docs/guide/cost-modes.md), writes without a reported lifetime use the standard short rate. Missing prices or token counts leave the estimate incomplete. The dashboard shows how many requests were priced.
 
-**New input** excludes cache reads and writes. **Cache read share** is the fraction of all input tokens served from cache. P95 values use histogram upper bounds and require at least 20 measurements. Hatching marks intervals where usage recording was incomplete. Quota bars show the last weekly balance observed in each interval, with gaps for missing observations. Only traffic observed since usage recording began is included.
+**New input** excludes cache reads and writes. **Cache read share** is the fraction of all input tokens served from cache. P95 values use histogram upper bounds and require at least 20 measurements. Hatching marks intervals where usage recording was incomplete. Quota bars show the last weekly and five-hour balances observed in each interval, with gaps for missing observations. Only traffic observed since usage recording began is included.
 
 The same **SQLite history** switch also records five-minute usage totals for 90 days. From this checkout, run the [seven-day report](docs/usage.sql) with the SQLite CLI. Use the configured history path if you changed it.
 

@@ -65,6 +65,7 @@ header p {
   justify-content: flex-end;
 }
 button,
+select,
 input {
   font: inherit;
   color: inherit;
@@ -889,6 +890,19 @@ label input {
   justify-content: space-between;
   gap: 10px;
 }
+.statsFilters,
+#statsCustom:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.statsFilters { margin-top: 12px; }
+.statsFilters select { min-width: 0; max-width: min(100%, 300px); }
+.statsFilters button { margin-left: auto; }
+#statsCustom label { color: var(--muted); }
+#statsCustom input { display: inline-block; color: var(--ink); margin: 0; width: auto; }
 #statsDates,
 #statsBindingsTitle span {
   color: var(--muted);
@@ -1072,8 +1086,39 @@ label input {
 @container (max-width: 590px) {
   #statsEventPlot .minor { display: none; }
 }
-#statsQuota { margin-top: 24px; }
-#statsQuotaRows { margin: 10px 0; }
+#statsQuota, #statsFiveHour, #statsHeat, #statsQuality, #statsRouting, #statsForecast, #statsAvailability { margin-top: 24px; }
+#statsRouteSummary, #statsRouting summary, #statsForecastRows > div { margin-block: 8px; }
+#statsForecastRows small { display: block; }
+#statsQuotaRows, #statsFiveHourRows { margin: 10px 0; }
+#statsHeatGrid {
+  display: grid;
+  grid-template-columns: 2.4em repeat(24, minmax(0, 1fr));
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--muted);
+  margin: 10px 0 6px;
+}
+#statsHeatGrid i {
+  height: 17px;
+  background-color: var(--surface);
+  border-radius: 3px;
+}
+#statsHeatGrid .incomplete {
+  background-image: repeating-linear-gradient(135deg, transparent 0 4px, #ffffff35 4px 5px);
+}
+#statsHeatGrid i:hover { outline: 1px solid var(--ink); }
+#statsQuality { font-size: 13px; }
+#statsQualityRows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 6px 16px;
+}
+#statsQualityRows p {
+  grid-column: 1 / -1;
+  margin-top: 12px;
+  color: var(--muted);
+}
 .quotaTrend {
   display: grid;
   align-items: center;
@@ -1101,6 +1146,11 @@ label input {
   #statsTotals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 560px) {
+  .statsFilters select { flex: 1 1 140px; max-width: 100%; }
+  #statsCustom:not([hidden]) { display: grid; width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #statsCustom input { display: block; width: 100%; padding-inline: 5px; margin-top: 3px; }
+  #statsHeatGrid { gap: 2px; font-size: 10px; }
+  #statsHeatGrid i { border-radius: 2px; }
   #providers button { padding: 8px 6px; font-size: 13px; gap: 4px; }
   .tabCount { display: none; }
   .segments button { padding: 6px; font-size: 12px; }
