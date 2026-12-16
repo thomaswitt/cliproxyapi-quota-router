@@ -4,9 +4,9 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
+The [v0.5.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.5.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64. The seven-day forecast uses hourly usage patterns and simulates weekly resets. Open **7-day capacity** to compare demand with available quota.
 
-The [v0.4.0-pre5 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre5) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre5`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+[CLIProxyAPI v8.1.29](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.29) supports account recommendations for new bindings and reports which recommendations it applied. Restoring assignments across proxy restarts additionally requires a [local host patch](https://github.com/thomaswitt/cliproxyapi-quota-router/blob/v0.5.0/docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart). When upgrading from a preview, move previous libraries outside the plugin directory before restarting the host.
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -21,8 +21,8 @@ The [v0.4.0-pre5 preview](https://github.com/thomaswitt/cliproxyapi-quota-router
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.3.0"
-  archive="weekly-quota-router_0.3.0_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.5.0"
+  archive="weekly-quota-router_0.5.0_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -136,9 +136,9 @@ While enabled, a background worker saves observations every 15 seconds and keeps
 
 The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The live comparison runs in memory. Statistics compares committed visits across reloads. Missing identity, late completions and restarts before a flush can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity (v0.4.0-pre5).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity.** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
 
-## Usage history (v0.4.0-pre5)
+## Usage history
 
 Open **Statistics** at the right of the provider tabs. Choose a preset or a custom range within the last 90 local calendar days. A single day gives hourly bars. Longer periods give daily bars. Filter by provider, account and model, group the table by model, account or day, or export the filtered usage as CSV with UTC interval boundaries. The report reloads on filter changes and once a minute while visible.
 

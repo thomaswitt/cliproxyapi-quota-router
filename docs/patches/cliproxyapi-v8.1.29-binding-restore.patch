@@ -150,7 +150,7 @@ index 0000000..b569a76
 +	}
 +}
 diff --git a/internal/pluginhost/rpc_client.go b/internal/pluginhost/rpc_client.go
-index c40fc9c..fba2108 100644
+index 83424f1..484bb93 100644
 --- a/internal/pluginhost/rpc_client.go
 +++ b/internal/pluginhost/rpc_client.go
 @@ -26,6 +26,7 @@ type rpcPluginAdapter struct {
@@ -185,9 +185,9 @@ index c40fc9c..fba2108 100644
  	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
  		plugin.Capabilities.SessionBindingAdvisor = adapter
 +		adapter.bindingRestore = req.BindingRestoreSupported && resp.Capabilities.BindingRestore
- 		if schemaVersion >= pluginabi.SchemaVersionSessionBindingOutcomeObserver && resp.Capabilities.SessionBindingOutcomeObserver {
- 			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
- 		}
+ 		if resp.Capabilities.SchedulerPickCancel {
+ 			adapter.schedulerPickCancel = true
+ 			plugin.Capabilities.SchedulerPickCancel = true
 diff --git a/internal/pluginhost/rpc_schema.go b/internal/pluginhost/rpc_schema.go
 index d00ca7a..de008bf 100644
 --- a/internal/pluginhost/rpc_schema.go
@@ -216,7 +216,7 @@ index d00ca7a..de008bf 100644
  	ModelProvider                            bool                         `json:"model_provider"`
  	AuthProvider                             bool                         `json:"auth_provider"`
 diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
-index ad3900d..28aadc5 100644
+index 974db91..0f9deae 100644
 --- a/sdk/cliproxy/auth/conductor_selection.go
 +++ b/sdk/cliproxy/auth/conductor_selection.go
 @@ -1544,6 +1544,8 @@ func clearSchedulerSelectionID(meta map[string]any) {
@@ -293,10 +293,10 @@ index 0000000..e048942
 +}
 diff --git a/sdk/cliproxy/auth/local_binding_restore_test.go b/sdk/cliproxy/auth/local_binding_restore_test.go
 new file mode 100644
-index 0000000..732a36b
+index 0000000..519663d
 --- /dev/null
 +++ b/sdk/cliproxy/auth/local_binding_restore_test.go
-@@ -0,0 +1,141 @@
+@@ -0,0 +1,143 @@
 +package auth
 +
 +import (
@@ -311,7 +311,7 @@ index 0000000..732a36b
 +)
 +
 +type localRestoreAdvisor struct {
-+	testBindingOutcomeAdvisor
++	testOutcomeAdvisorScheduler
 +	calls   int
 +	restore func(context.Context, string, int64, []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error)
 +}
@@ -337,7 +337,7 @@ index 0000000..732a36b
 +				{ID: "b", Provider: "claude", Attributes: map[string]string{"priority": "5"}, Metadata: map[string]any{"secret": "private"}},
 +				{ID: "c", Provider: "claude", Attributes: map[string]string{"priority": "5"}},
 +			}
-+			a := &localRestoreAdvisor{testBindingOutcomeAdvisor: testBindingOutcomeAdvisor{&testBindingAdvisorScheduler{advisorActive: true}}}
++			a := &localRestoreAdvisor{testOutcomeAdvisorScheduler: testOutcomeAdvisorScheduler{testBindingAdvisorScheduler: &testBindingAdvisorScheduler{advisorActive: true}}}
 +			a.advise = func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
 +				return pluginapi.SchedulerPickResponse{AuthID: "a", Handled: true}, true, nil
 +			}
@@ -413,7 +413,9 @@ index 0000000..732a36b
 +				if a.advisorCalls != 0 {
 +					t.Fatal("restored or warm binding called ordinary advice")
 +				}
-+				a.checkOutcomes(t)
++				if len(a.outcomes) != 0 {
++					t.Fatalf("unexpected advice outcomes: %+v", a.outcomes)
++				}
 +			}
 +			if mode == "success" {
 +				auths[1].Unavailable = true
@@ -439,30 +441,31 @@ index 0000000..732a36b
 +	}
 +}
 diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
-index 95d6a76..32cbddf 100644
+index 0f77855..96aa7e7 100644
 --- a/sdk/cliproxy/auth/selector.go
 +++ b/sdk/cliproxy/auth/selector.go
-@@ -1867,6 +1867,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+@@ -1866,6 +1866,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		return nil, errContext
  	}
  	var reservation *weightedReservation
- 	var outcome bindingOutcome
 +	delete(opts.Metadata, localAffinityBoundMetadataKey)
 +	delete(opts.Metadata, localAffinityRestoredMetadataKey)
- 	// Finish speculative accounting before reporting the binding decision.
- 	defer func() {
- 		ok := selected != nil && errPick == nil
-@@ -2157,6 +2159,20 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	// Local bindings complete inside Pick; failed selections release speculative credit.
+ 	defer func() { reservation.finish(selected != nil && errPick == nil) }()
+ 	entry := selectorLogEntry(ctx)
+@@ -2151,6 +2153,21 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
  		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
  	}
  
 +	var restoredID string
++	var restoreApplied bool
 +	if explicitID != "" {
 +		defer func() {
 +			if selected != nil && errPick == nil {
 +				_, _, boundID, _, live := s.cache.PeekWithBinding(cacheKey)
 +				bound := live && boundID == selected.ID
 +				opts.Metadata[localAffinityBoundMetadataKey] = bound
-+				if bound && restoredID != "" && selected.ID == restoredID && outcome.result == pluginapi.SessionBindingApplied {
++				if bound && restoreApplied && selected.ID == restoredID {
 +					opts.Metadata[localAffinityRestoredMetadataKey] = true
 +				}
 +			}
@@ -472,14 +475,23 @@ index 95d6a76..32cbddf 100644
  	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
  	preferExactModel := s.hasPerModelRebindNever()
  	commitAdvisorBinding := func(
-@@ -2476,7 +2492,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+@@ -2180,6 +2197,7 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 				outcome := pluginapi.SessionBindingOutcomeUnbound
+ 				if bound {
+ 					outcome = pluginapi.SessionBindingOutcomeApplied
++					restoreApplied = restoredID != "" && auth.ID == restoredID
+ 				}
+ 				emitSessionBindingOutcome(reportOutcome, opts, outcome, canPropagateSelectionID)
+ 				return auth, nil
+@@ -2481,7 +2499,20 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
  	if err != nil {
  		return nil, err
  	}
--	auth, calledAdvisor, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation, &outcome)
+-	auth, calledAdvisor, reportOutcome, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
 +	// Restore only after exhausting the native cache and parent lookups. A hit
 +	// uses the same reservation and concurrent-binding checks as fresh advice.
 +	var auth *Auth
++	var reportOutcome func(result string, selectionID string)
 +	if explicitID != "" && failedOverFromAuthID == "" && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
 +		auth = s.restoreSessionBinding(ctx, provider, modelKey, callerScope, primaryID, available)
 +	}
@@ -488,16 +500,16 @@ index 95d6a76..32cbddf 100644
 +		restoredID = auth.ID
 +		auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
 +	} else {
-+		auth, calledAdvisor, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation, &outcome)
++		auth, calledAdvisor, reportOutcome, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation)
 +	}
  	if err != nil {
  		return nil, err
  	}
 diff --git a/sdk/pluginhost/host.go b/sdk/pluginhost/host.go
-index ffe10c5..4240ac4 100644
+index 5eab422..080dcd5 100644
 --- a/sdk/pluginhost/host.go
 +++ b/sdk/pluginhost/host.go
-@@ -255,6 +255,14 @@ func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginap
+@@ -259,6 +259,14 @@ func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginap
  	return h.inner.AdviseSessionBindingWithOutcome(ctx, req)
  }
  

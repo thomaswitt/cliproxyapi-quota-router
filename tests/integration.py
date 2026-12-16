@@ -935,7 +935,10 @@ def run(source, folder, serve):
                 assert any(row["kind"] == "execution" and row["detail"] == "applied_succeeded"
                            for row in report["routing"])
                 if migrate_from and not restore:
-                    assert not report["restore_supported"] and not report["restore_since"]
+                    # Current support and historical coverage are independent after a host change.
+                    assert not report["restore_supported"]
+                    assert (report["restore_since"] > 0) == initial["binding_restore_supported"]
+                    assert report["restore_partial"]
                     assert not report["restores"]
                     assert report["bindings"] and all(row["restored"] == 0 for row in report["bindings"])
                     print(f"PASS: {coverage} outcome coverage across upgrade, no restores.", flush=True)

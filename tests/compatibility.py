@@ -64,6 +64,8 @@ def main():
         exercise("advisor → observer", hosts["observer"], hosts["advisor"])
     if args.restore:
         exercise("stock → restore", hosts["restore"], hosts["stock"])
+        if args.observer:
+            exercise("restore → observer", hosts["observer"], hosts["restore"])
 
 
 if __name__ == "__main__":
