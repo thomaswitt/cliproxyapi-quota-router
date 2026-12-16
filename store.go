@@ -32,38 +32,67 @@ func createHistoryFile(path string) error {
 	if err == nil {
 		return file.Close()
 	}
-	if !errors.Is(err, os.ErrExist) {
-		return err
+	if errors.Is(err, os.ErrExist) {
+		return nil
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
-		return errors.New("history database must be a private regular file")
-	}
-	return nil
+	return err
 }
 
-func openHistory(path string) (*historyStore, error) {
+// Readers never create a database or apply migrations, even while the
+// background writer is paused. Both modes require a private, regular file.
+func historyDatabase(path string, readOnly bool) (*sql.DB, error) {
+	if readOnly && path == "" {
+		return nil, nil
+	}
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err
 	}
-	if err := createHistoryFile(path); err != nil {
+	options := "mode=ro&_query_only=1&_busy_timeout=500"
+	if !readOnly {
+		if err := createHistoryFile(path); err != nil {
+			return nil, err
+		}
+		options = "mode=rw&_busy_timeout=1000&_journal_mode=WAL"
+	}
+	info, err := os.Lstat(path)
+	if readOnly && errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
 		return nil, err
+	}
+	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+		return nil, errors.New("history database must be a private regular file")
 	}
 	path = filepath.ToSlash(path)
 	if runtime.GOOS == "windows" {
 		path = "/" + path
 	}
-	uri := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_busy_timeout=1000&_journal_mode=WAL"}
-	db, err := sql.Open("sqlite3", uri.String())
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: options}
+	return sql.Open("sqlite3", uri.String())
+}
+
+func openHistory(path string) (*historyStore, error) {
+	db, err := historyDatabase(path, false)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS quota_history (
+	if err := initHistorySchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &historyStore{db}, nil
+}
+
+func initHistorySchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`CREATE TABLE IF NOT EXISTS quota_history (
 		bucket INTEGER NOT NULL,
 		account TEXT NOT NULL CHECK(account <> ''),
 		window TEXT NOT NULL CHECK(window IN ('five_hour','weekly')),
@@ -71,12 +100,45 @@ func openHistory(path string) (*historyStore, error) {
 		observed_ns INTEGER NOT NULL CHECK(observed_ns < reset_ns),
 		used REAL NOT NULL CHECK(used BETWEEN 0 AND 100),
 		PRIMARY KEY(bucket, account, window, reset_ns)
-	) WITHOUT ROWID`)
+	) WITHOUT ROWID;` + usageSchema + bindingSchema)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return err
 	}
-	return &historyStore{db}, nil
+	if err := migrateUsage(tx); err != nil {
+		return err
+	}
+	var hasRestoreTime bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name='restored_ns')").Scan(&hasRestoreTime); err != nil {
+		return err
+	}
+	if !hasRestoreTime {
+		if _, err := tx.Exec("ALTER TABLE session_bindings ADD COLUMN restored_ns INTEGER"); err != nil {
+			return err
+		}
+	}
+	// Import the confirmations still present at the first upgrade, once.
+	// Subsequent completions are counted in usage batches, even after expiry.
+	var hasTracking bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='restore_tracking')").Scan(&hasTracking); err != nil {
+		return err
+	}
+	if !hasTracking {
+		if _, err := tx.Exec(`ALTER TABLE usage_runs ADD COLUMN restore_tracking INTEGER NOT NULL DEFAULT 0;
+			CREATE TABLE IF NOT EXISTS binding_restores_5m (
+				bucket INTEGER NOT NULL, account TEXT NOT NULL, restored INTEGER NOT NULL,
+				PRIMARY KEY(bucket, account)
+			) WITHOUT ROWID;`); err != nil {
+			return err
+		}
+		now := time.Now()
+		if _, err := tx.Exec(`INSERT INTO binding_restores_5m(bucket,account,restored)
+			SELECT restored_ns/300000000000,account,count(*) FROM session_bindings
+			WHERE account<>'' AND restored_ns BETWEEN ? AND observed_ns AND observed_ns <= ?
+			GROUP BY 1,2 ON CONFLICT(bucket, account) DO NOTHING`, now.Add(-storeRetention).UnixNano(), now.UnixNano()); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // The bucket bounds storage and indexes time ranges. Keep both sides of a

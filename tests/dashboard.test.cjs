@@ -8,7 +8,7 @@ function element() {
   return {
     children: [], style: {},
     append(...nodes) { this.children.push(...nodes); },
-    replaceChildren() { this.children.length = 0; },
+    replaceChildren(...nodes) { this.children.splice(0, this.children.length, ...nodes); },
     setAttribute(name, value) { this[name] = String(value); },
     get childElementCount() { return this.children.length; },
   };
@@ -17,7 +17,8 @@ const dashboard = readFileSync(path.join(__dirname, "../web/dashboard.js"), "utf
 function createDashboard(fetch) {
   const elements = {};
   const ui = vm.createContext({
-    document: { getElementById: (id) => elements[id] ??= element(), createElement: element, createElementNS: element },
+    document: { getElementById: (id) => elements[id] ??= element(), createElement: element,
+      createElementNS: element, createDocumentFragment: element },
     localStorage: { getItem: () => null },
     setInterval() {},
     Headers, fetch,
@@ -126,6 +127,52 @@ function connection(id, priority, fields = {}) {
   return { ...account, id, priority, active: {}, policy: {}, ...fields };
 }
 
+function timeline(weekly, fields = {}, when = now) {
+  const { ui, elements } = createDashboard();
+  ui.drawTimeline([connection("test", 1, { weekly, ...fields })], when);
+  const [name, lane] = elements.timeline.children[0].children[1].children;
+  const segments = lane.children.slice(0, -1);
+  return { balance: name.children[0], segments, marker: lane.children.at(-1),
+    projection: segments.find((s) => s.className === "projected") };
+}
+
+test("exhausted weeks have a gap until reset, even for an old reading or a rejection without usage", () => {
+  for (const w of [{ used: 100 }, { used: null, rejected: true }, { used: 96, rejected: true }]) {
+    const row = timeline({ at, reset, ...w }, { weekly_estimate: { unused: 4 } }, now + 600_000);
+    assert.equal(row.balance.className, "weeklyExhausted");
+    assert.equal(row.balance.textContent, "0%");
+    assert.equal(row.segments.length, 1);
+    assert.match(row.segments[0].title, /Next window/);
+    assert.ok(parseFloat(row.segments[0].style.left) > parseFloat(row.marker.style.left));
+  }
+  assert.equal(timeline({ at, reset, used: 100 }, {}, Date.parse(reset)).segments.length, 0);
+  assert.equal(timeline({ at, reset: "invalid", used: 20 }).segments.length, 0);
+});
+
+test("a weekly projection starts now and stops at the estimate or reset, respecting reserves", () => {
+  const weekly = { at, reset, used: 80 };
+  const fields = { policy: { limit: 80 }, weekly_estimate: { unused: 0 } };
+  const reserved = timeline(weekly, fields);
+  assert.equal(reserved.balance.textContent, "Reserve");
+  assert.equal(reserved.segments.length, 1);
+  const granted = timeline(weekly, { ...fields, override: true });
+  assert.equal(granted.balance.textContent, "20%");
+  assert.equal(granted.projection.style.left, granted.marker.style.left);
+  const early = timeline({ ...weekly, used: 77 }, { ...fields,
+    weekly_estimate: { limit_at: "2026-12-10T13:00:00Z" }, five_hour: { used: 100, reset, at } });
+  assert.equal(early.balance.textContent, "3%");
+  assert.ok(Math.abs(parseFloat(early.projection.style.width) * 3 - parseFloat(granted.projection.style.width)) < 1e-8);
+});
+
+test("unmatched or stale estimates never imply green coverage until reset", () => {
+  const weekly = { at, reset, used: 12 };
+  for (const row of [timeline(weekly, { forecast: { weekly: { unused: 50 } } }),
+    timeline(weekly, { weekly_estimate: { unused: 50 } }, now + 300_000)]) {
+    assert.equal(row.projection, undefined);
+    assert.ok(row.segments.some((s) => s.className === "unestimated"));
+  }
+});
+
 test("an empty weekly window rules out Up next until reset, even without a reserve", () => {
   const weeklyReset = "2026-12-11T06:00:00Z";
   const opusRetry = "2026-12-11T06:00:27Z";
@@ -162,6 +209,21 @@ test("the Up next badge can sit beside Preferred without repeating the routing l
     assert.equal(badge.tabIndex, 0);
     assert.equal(header.children.some((node) => node.className === "routing"), false);
   }
+});
+
+test("Serving now shortens Claude labels and keeps full model names on hover", () => {
+  const active = { "claude-opus-5-5": 2 };
+  const row = connection("team", 1, { active });
+  const status = () => ui.cardHeader(ui.routeOrder([row], now)[0], null, now).children.at(-1);
+  assert.equal(status().children[1].textContent, "opus-5-5");
+  active["claude-sonnet-5-5"] = 1;
+  const [state, models] = status().children;
+  assert.equal(state.textContent, "Serving now × 3");
+  assert.equal(models.textContent, "2 × opus-5-5, 1 × sonnet-5-5");
+  assert.equal(models.title, "2 × claude-opus-5-5, 1 × claude-sonnet-5-5");
+  row.provider = "codex";
+  row.active = { "gpt-5.5": 1 };
+  assert.equal(status().children[1].textContent, "gpt-5.5");
 });
 
 test("model cooldowns affect availability without adding model messages to the card", () => {
@@ -573,6 +635,48 @@ test("quota checks alone never put an unused provider in the forecast", async ()
   assert.deepEqual(providers(), ["Claude", "Codex"]);
 });
 
+test("usage gaps remain visible alongside storage errors and clear on a new run", () => {
+  const { ui, elements } = createDashboard();
+  ui.drawForecast({ storage: "unavailable" }, [], now, settings, 12);
+  assert.match(elements.forecastStorage.textContent, /unavailable.*skipped during this run: 12/);
+  assert.equal(elements.forecastStorage.className, "warn");
+  ui.drawForecast({ storage: "sqlite" }, [], now, settings, 0);
+  assert.equal(elements.forecastStorage.hidden, true);
+});
+
+test("routing counters only appear for supported and enabled providers", () => {
+  const { ui } = createDashboard();
+  const counters = {
+    claude: { evaluated: 12, suggested: 4, lower_priority: 2 },
+    codex: { evaluated: 5, suggested: 3, lower_priority: 1 },
+  };
+  const active = { ...settings, routing_supported: true };
+  assert.match(ui.routingHint(settings, counters), /Forecast only/);
+  assert.equal(ui.routingHint(active, counters),
+    "Claude · 12 evaluated · 4 recommendations · 2 for a lower priority since plugin start.");
+  assert.match(ui.routingHint({ ...active, claude_routing: false }, counters), /routing is off/);
+});
+
+test("routing outcomes show only host reports and keep partial totals separate per provider", () => {
+  const { ui, elements } = createDashboard();
+  const active = { ...settings, routing_supported: true, binding_outcomes_supported: true };
+  const counters = {
+    claude: { evaluated: 12, suggested: 6, lower_priority: 2, applied: 3, superseded: 1, unbound: 1 },
+    codex: { evaluated: 2, suggested: 1, lower_priority: 0, applied: 1 },
+  };
+  ui.drawForecast({}, [], now, active, 0, counters);
+  const hint = elements.routingHint;
+  assert.equal(hint.textContent,
+    "Claude · 12 evaluated · 6 recommendations (2 lower priority) · Host reported 3 applied, 1 superseded, 1 unbound since plugin start.");
+  assert.match(hint.title, /delayed or dropped/);
+  assert.match(ui.routingHint({ ...active, binding_restore_supported: true }, {}, { claude: 2 }), /2 restored since plugin start/);
+  const both = ui.routingHint({ ...active, codex_routing: true }, counters);
+  assert.match(both, /\nCodex .*1 applied, 0 superseded, 0 unbound/);
+  ui.drawForecast({}, [], now, { ...active, binding_outcomes_supported: false }, 0, counters);
+  assert.doesNotMatch(hint.textContent, /applied|superseded|unbound/);
+  assert.equal(hint.title, "");
+});
+
 test("the preferred badge explains the routing preview on the correct card without changing fill-first", () => {
   const rows = [
     connection("normal", 10, { forecast: { rank: 3 } }),
@@ -718,4 +822,51 @@ test("usage breakdown distinguishes measured zero counts from absent telemetry",
     "Cache read tokens", "300", "Cache creation tokens", "120",
     "Tracked requests", "9", "Session account switches", "0",
   ]);
+});
+
+test("weekly fallback uses a recent saved reading only for the pool", () => {
+  const members = Array.from({ length: 6 }, (_, index) =>
+    connection("member-" + index, index, {
+      plan: { weight: 20 },
+      sample: index < 3 ? { used: 50, at, reset } : null,
+      forecast: { pool_rate: 1, pool_sample: index < 3 ? null : { used: 50, at, reset } },
+    }));
+  const partial = { complete: false, estimated: 1, accounts: 6 };
+  const display = {};
+  const summary = ui.poolForecast(partial, members, now, display);
+  assert.match(summary, /^~50% .*3 saved readings$/);
+  assert.equal(display.tone, "metric-good");
+  const a = members[5];
+  assert.equal(a.sample, null);
+  assert.equal(ui.freshReading(a.sample, now), false);
+  a.weekly = { used: 100, at: new Date(now - 1000).toISOString(), reset, rejected: true };
+  assert.match(ui.weeklyPool(members, now), /^~41.7% .*2 saved readings$/);
+  a.weekly = { ...a.weekly, rejected: false };
+  assert.match(ui.weeklyPool(members, now), /^~50% .*3 saved readings$/);
+  a.weekly = null;
+  a.weekly_absent_at = at;
+  assert.equal(ui.weeklyPool(members, now), "");
+  delete a.weekly_absent_at;
+  a.forecast.pool_sample.at = new Date(now - 75 * 60000).toISOString();
+  assert.match(ui.weeklyPool(members, now), /3 saved readings$/);
+  assert.equal(ui.weeklyPool(members, now + 1), "");
+  assert.equal(ui.weeklyPool(members, Date.parse(reset)), "");
+});
+
+test("traffic lights distinguish spendable balance and the rate of adverse events", () => {
+  assert.equal(ui.remainingTone(26), "metric-good");
+  assert.equal(ui.remainingTone(25), "metric-warn");
+  assert.equal(ui.remainingTone(30, 20), "metric-bad");
+  assert.equal(ui.remainingTone(null), "");
+  assert.equal(ui.failureTone(0, 0), "");
+  assert.equal(ui.failureTone(0, 20), "metric-good");
+  assert.equal(ui.failureTone(1, 21), "metric-warn");
+  assert.equal(ui.failureTone(1, 20), "metric-bad");
+  const row = { policy: { limit: 80 }, weekly: { used: 72, at, reset }, weekly_fresh: true };
+  const tone = () => ui.quotaWindow(row, "weekly", now, 60).children[0].children[1].className;
+  assert.match(tone(), /metric-bad/);
+  row.override = true;
+  assert.match(tone(), /metric-good/);
+  row.weekly.used = 100;
+  assert.match(tone(), /weeklyExhausted/);
 });

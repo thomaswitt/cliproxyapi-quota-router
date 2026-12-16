@@ -1,7 +1,22 @@
-# Proposed account preferences for new CLIProxyAPI session bindings
+# Account preferences for new CLIProxyAPI session bindings
 
-This is a draft against CLIProxyAPI v8.1.25. The quota router currently
-previews a preference. The official host still selects and binds the account.
+CLIProxyAPI added the [session binding advisor](https://github.com/router-for-me/CLIProxyAPI/commit/21ecb7150e52d8977b4c0b490ce4539336c34fad)
+in response to [#9109](https://github.com/router-for-me/CLIProxyAPI/issues/9109).
+Standard hosts through v8.1.28 retain the preview.
+
+On registration and reconfiguration, the plugin negotiates schema 14 or 15
+with `session_binding_advisor` enabled when the host supports it. The native selector
+invokes `scheduler.pick` when it needs a new binding or a lasting replacement.
+It sends only the eligible candidates' IDs, providers and priorities.
+The host resolves concurrent bindings and retains control over the final choice.
+Existing session hits skip the callback. A full scheduler takes precedence.
+
+Schema 15 in [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122)
+adds the optional outcome observer proposed in [#9120](https://github.com/router-for-me/CLIProxyAPI/issues/9120).
+The dashboard reports how often the host applied a recommendation, a concurrent
+binding won, or no binding was made. These counters restart with the plugin.
+Reports can arrive late or be lost. An applied recommendation describes the
+host's choice, even if the request later fails.
 
 ## Reproduce the problem
 
@@ -16,30 +31,71 @@ A forecast should guide the first binding without failing an attempt.
 Implementing a full scheduler would also make the plugin responsible for
 decisions the host already makes about session affinity.
 
-## Minimal host change
+## Compatibility with the local v8.1.27 prototype
 
-1. Add an optional `SchedulerPreference Scheduler` in `sdk/pluginapi/types.go`.
-   In `internal/pluginhost`, advertise `scheduler_preference` in `rpc_schema.go`,
-   attach the existing `scheduler.pick` adapter in `rpc_client.go` and recognize
-   the capability in `host.go`. A preference-only plugin leaves `Scheduler` nil.
-   Keep `HasScheduler()` unchanged and give a full scheduler precedence.
-2. In `scheduler.go`, add `PickAffinityPreference` using the active records
-   and the same reload, cancellation and panic checks as `callScheduler`.
-   Send only candidate ID, provider and priority. Omit session IDs, headers,
-   request bodies, credential attributes and account metadata.
-3. In both single-provider and mixed-provider paths in
-   `sdk/cliproxy/auth/conductor_selection.go`, pass the optional callback
-   through the selector context. Defer invocation until the native selector
-   needs a new binding or an actual fallback.
-4. In `sdk/cliproxy/auth/selector.go`, keep the full eligible set for
-   binding, alias, parent and prefix lookups. Move the priority reduction
-   into a lazy helper at the fallback sites in `SessionAffinitySelector.Pick`
-   and its prefix matcher. Offer candidates across priority tiers after
-   all native eligibility checks, before `highestPriorityAuths(available)`.
-5. Accept a preferred `AuthID` only if it is still eligible. An empty,
-   invalid or failed preference retains the original candidate set.
-   Ignore rejection, exclusion and delegation directives. Respect request
-   cancellation. Keep native reservation, selection and binding writes.
+For hosts offering schema 12 or 13, the plugin replies with schema 12.
+Only the local prototype sends `affinity_preference_supported`, which opts
+into the earlier `affinity_preference` capability. The plugin never advertises
+both capabilities at once.
+
+## Restoring bindings after a proxy restart
+
+The [local host patch](patches/cliproxyapi-3454be74-binding-restore.patch)
+adds a separate lookup before a new account is selected. PR #9122 alone
+provides no lookup. Reapply and test the patch when upgrading the host.
+Switching back to an unpatched binary leaves the SQLite data intact.
+
+1. Enable native session affinity, SQLite history and routing for the provider.
+   The plugin learns assignments from successful requests. During a first
+   upgrade, hot-load the plugin on the old host and let active chats send
+   traffic before restarting. A silent chat may still have no recorded account.
+2. The writer batches updates every two seconds and flushes on normal shutdown.
+   A crash can lose pending updates. The key hashes caller scope, provider,
+   routing model and explicit session ID. Token counts, pinned requests and
+   inferred prefix matches are excluded. Older hosts cannot confirm every
+   native binding, so the plugin skips ambiguous failovers.
+3. On startup the plugin loads at most 4,096 recent assignments that predate
+   the host process. The lookup expires at the shorter of the native timeout
+   and one hour from selection. A plugin reload does not advance this cutoff.
+4. Native cache hits and parent lookups take precedence. Only a currently
+   eligible candidate can be restored. The plugin checks the current quota
+   windows and reserve. The host resolves concurrent choices. A miss falls
+   through to ordinary selection. A manual release is enforced in that host
+   process but may leave a saved assignment until it expires or is replaced.
+
+The dashboard's **restored** count requires both a confirmed native binding
+and a successful completion. A later successful request on the same account
+keeps the original `restored_ns` in SQLite. An out-of-order completion can
+leave that timestamp missing. The assignment preserves account affinity.
+Open streams end at shutdown and the provider controls its own prompt cache.
+
+## Local verification
+
+Run `make integration CPA_SOURCE=/path/to/CLIProxyAPI` against upstream source.
+Set `QR_TEST_AFFINITY=1` only for the local prototype.
+The test uses temporary files and loopback providers.
+
+For the local restart test, use a clean, separate CLIProxyAPI checkout at
+`3454be743f2c6593d85e213c6a05950f00c14407`. From the plugin repository run
+
+```sh
+host=/path/to/CLIProxyAPI
+patch="$PWD/docs/patches/cliproxyapi-3454be74-binding-restore.patch"
+git -C "$host" apply --check "$patch" && git -C "$host" apply "$patch"
+go -C "$host" test -race -run 'LocalBindingRestore|SessionBinding|SessionAffinityAdvisor' ./internal/pluginhost ./sdk/pluginhost ./sdk/cliproxy/auth
+make integration CPA_SOURCE="$host"
+```
+
+Set `QR_MIGRATE_FROM` to an older compatible checkout for the first process
+in the test. The test verifies that a fresh chat picks A while the returning
+chat stays on B for two requests with one confirmed restoration.
+
+The plugin abstains for mixed providers, unknown accounts, incomplete inventory,
+disabled routing and equivalent top choices. It uses only in-memory measurements.
+The management status field `affinity_preferences` tracks evaluations, suggestions
+and suggestions for a lower priority per provider since plugin startup.
+On schema 15 the same field includes the host's best-effort outcome counts.
+`binding_restores` tracks successful restores independently by provider.
 
 ## Acceptance cases
 

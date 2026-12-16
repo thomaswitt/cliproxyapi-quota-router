@@ -6,7 +6,9 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
-**Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences. CLIProxyAPI still chooses the account.
+The [v0.4.0-pre1 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre1) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre1`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+
+**Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
 **1. Install the plugin.** Run this in Terminal. If you already use a different `plugins.dir`, set `plugin_dir` to that directory.
 
@@ -70,17 +72,21 @@ Expand a limit on the account card to see when it was measured and how long it m
 
 The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and quota windows.
 
+**Quota windows** shows the last measured weekly balance after reserves. Green runs from now until the estimated cutoff or reset, whichever comes first. A dotted line means there is no current estimate. Exhausted accounts and accounts at their reserve have a gap until reset. The dashed outline marks the next weekly window. Five-hour limits are shown separately on the cards.
+
 ![Weekly quota dashboard with synthetic Claude and Codex accounts](docs/dashboard.png)
 
 ## Quota forecast
 
-The dashboard estimates time to the five-hour limit and weekly reserve for each account. It highlights cutoffs less than an hour away. When the reset comes first, the estimate shows how many percentage points of usable quota may expire. **Forecasts are advisory on CLIProxyAPI 8.1.25.** The host binds a session before the plugin can veto a credential. The preview leaves host routing and session affinity intact. Existing weekly reserves still apply.
+The dashboard estimates time to the five-hour limit and weekly reserve for each account. It highlights cutoffs less than an hour away. When the reset comes first, the estimate shows how many percentage points of usable quota may expire. Existing weekly reserves always apply.
+
+**Forecast routing** uses the [session binding advisor](docs/affinity-preference.md) in CLIProxyAPI RPC schema 14 and requires native session affinity. Earlier standard builds show **Forecast only**. The host can ask for a recommendation when it needs a new binding. Existing usable bindings take precedence. Turning off a provider's routing switch restores native selection for new bindings and leaves existing sessions alone.
 
 The **Preferred** badge marks the forecast's recommendation for new sessions. **Up next** shows the host's priority order. Hover over either badge or focus it with the keyboard for details. **Serving now** shows actual traffic. The card summarizes account availability in a single status line, taking model cooldowns into account.
 
 The estimate needs at least three five-minute buckets covering ten minutes or more, an increase in usage, and a reading less than five minutes old. It uses changes in the provider's reported utilization over the last 24 hours, with a one-hour half-life. A reset, a decrease in utilization, or a gap of at least an hour starts a new trend. Forecasts use the same readings as the reserve.
 
-The weekly pool estimate combines usage across accounts of one provider. It includes idle balances up to 75 minutes old, subtracts reserves and excludes disabled or paused accounts. The dashboard uses the relative Claude rate limit tiers from CLIProxyAPI as approximate weights for both consumption and capacity. These multipliers are estimates of weekly size. If comparable tiers are missing, the dashboard falls back to individual forecasts.
+The weekly pool estimate combines usage across accounts of one provider. It includes idle balances up to 75 minutes old, subtracts reserves and excludes disabled or paused accounts. After a restart, the forecast labels saved readings it uses while waiting for current balances. A saved reading expires at reset or after 75 minutes, whichever comes first. It cannot unlock a reserve. The dashboard uses the relative Claude rate limit tiers from CLIProxyAPI as approximate weights for both consumption and capacity. These multipliers are estimates of weekly size. If comparable tiers are missing, the dashboard falls back to individual forecasts.
 
 The pool averages consumption over a rolling seven days. The dashboard shows how much time was observed, starting with the history available. The estimate needs three five-minute buckets covering at least ten minutes. Unchanged readings overnight count as quiet time. Gaps over 90 minutes and intervals crossing a reset are excluded. Simultaneous use adds consumption while overlapping time counts once. A one-point correction within a week contributes its net change.
 
@@ -88,7 +94,7 @@ The projection uses this average until the first weekly reset. It does not predi
 
 ### Forecast settings
 
-The four switches in the dashboard update the plugin configuration. The defaults below apply to new installations and upgrades. Both providers retain their forecasts even if you disable their routing previews. Set the database path in the configuration file only.
+The four switches in the dashboard update the plugin configuration. The defaults below apply to new installations and upgrades. Both providers retain their forecasts even if you disable routing. Set the database path in the configuration file only.
 
 ```yaml
 plugins:
@@ -102,19 +108,49 @@ plugins:
       history_path: "~/.local/share/cliproxyapi/weekly-quota-router/history.db"
 ```
 
-**New sessions.** The preview considers available accounts for each provider in this order. The host still determines which models a request can use.
+**New sessions.** The preview and the advisor use the same order. The host determines which accounts support the requested model.
 
 1. All applicable windows have at least 60 minutes left or reset first. Higher priority wins.
 2. At least one window is unknown and none is short. Higher priority wins.
 3. Any window has less than 60 minutes left. Prefer the longest time until the first cutoff, then the higher priority.
 
-An explicitly absent window is ignored while the observation is fresh. A missing measurement for a configured reserve still blocks that account. The preview never excludes an account simply because it is running low. **Up next** continues to show the host order. For Claude the dashboard can suggest session affinity, a one-hour timeout and rebinding on quota failures. It reads only the routing section for these suggestions and leaves the host settings unchanged. The [upstream proposal](docs/affinity-preference.md) describes the host changes needed to apply preferences.
+An explicitly absent window is ignored while the observation is fresh. A missing measurement for a configured reserve still blocks that account. A low forecast alone never blocks a request. For Claude the dashboard can suggest session affinity, a one-hour timeout and rebinding on quota failures. It reads only the routing section for these suggestions and leaves the host settings unchanged.
 
 **SQLite history.** Use an absolute path or a path starting with `~/`. Turning history off stops database writes and keeps the current forecast running in memory. The database stays on disk. Re-enabling history resumes with new readings. It never writes readings collected during the pause.
 
 While enabled, a background worker saves observations every 15 seconds and keeps 90 days of data. Each row contains a hash of the provider and account ID, window, reset time, utilization and observation time. The newest reading per five-minute bucket and reset wins. A storage error falls back to memory and is retried after a minute. Restored data can inform a trend but cannot unlock a reserved account.
 
-The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. Requests missing session identity and late arrivals can leave gaps. Session identifiers are hashed in memory and never written to SQLite. A switch alone does not establish a cache miss.
+The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The comparison runs in memory. Restarts, requests missing session identity and late arrivals can leave gaps. A switch alone does not establish a cache miss.
+
+**Session continuity (v0.4.0-pre1).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+
+## Usage history (v0.4.0-pre1)
+
+Open **Statistics** at the right of the provider tabs. The report covers all providers. Choose today or yesterday for hourly bars, or 7, 30 or 90 local calendar days for daily bars. Switch the chart between tokens, requests and estimated API cost. Group the table by model, account or day. The page reads SQLite on opening, on a range change and once a minute while visible. You can also refresh it manually.
+
+**Saved bindings** always covers the last 60 minutes. Each session and model combination can have its own assignment. **Restored** counts the assignments still in this table that the proxy confirmed after its latest start. **Binding events** follows the date filter and counts completed restorations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
+
+Weekly balances turn amber at 25 percentage points and red at 10. Account cards subtract any active reserve when choosing a color. Low five-hour balances stay amber. For failures and account switches, green means zero, amber means below 5% and red means at least 5% of attempts or comparable requests. The colors only affect the display.
+
+The [offline price table](web/pricing.js) uses the [LiteLLM snapshot pinned by ccusage](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/flake.lock) on 2026-12-15. It estimates the equivalent cost at base USD API rates. Subscription charges, historical price changes, long-context tiers and speed modifiers are excluded. As in [ccusage's aggregate calculation](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/docs/guide/cost-modes.md), writes without a reported lifetime use the standard short rate. Missing prices or token counts leave the estimate incomplete. The dashboard shows how many requests were priced.
+
+**New input** excludes cache reads and writes. **Cache read share** is the fraction of all input tokens served from cache. P95 values use histogram upper bounds and require at least 20 measurements. Hatching marks intervals where usage recording was incomplete. Quota bars show the last weekly balance observed in each interval, with gaps for missing observations. Only traffic observed since usage recording began is included.
+
+The same **SQLite history** switch also records five-minute usage totals for 90 days. From this checkout, run the [seven-day report](docs/usage.sql) with the SQLite CLI. Use the configured history path if you changed it.
+
+```sh
+sqlite3 -readonly -header -column "$HOME/.local/share/cliproxyapi/weekly-quota-router/history.db" < docs/usage.sql
+```
+
+- `usage_5m` groups completed generation attempts by UTC interval, provider, account hash and response model (falling back to the requested model). Multiply `bucket` by 300 for Unix seconds. The report uses local calendar days. Each attempt counts separately, including retries. Only traffic observed by this plugin contributes. Other clients can still affect the provider's quota.
+- Use `total_tokens` for the host-reported total. Claude reports cache reads and writes separately from input. Codex includes cache in input. Reasoning can already be included in output. Never sum all token fields. `missing_tokens` counts attempts with no positive token counters. The optional five-minute and one-hour cache writes are subsets of total writes. Check `cache_5m_reported` and `cache_1h_reported` for coverage.
+- `extra_read_tokens` and `extra_write_tokens` capture cache tokens reported only through alternate fields. `unitemized` counts attempts with token telemetry but no priceable breakdown. For older development builds these three counters can only be inferred per five-minute aggregate.
+- `continuations` counts comparable successful requests within one hour. `session_switches` counts those that changed accounts. `switch_cache_creation_tokens` measures writes on those attempts. It cannot establish how many tokens the switch caused.
+- `usage_timing_5m` contains histograms for successful requests with measured latency and successful streams with measured time to first token. Sum counts by bin before calculating percentiles. The upper bound is `2^(bin/16)` milliseconds with a one-millisecond floor.
+- `usage_runs` records the collection period, skipped reports, duplicate deliveries detected by SQLite and missing execution IDs. Records more than 15 minutes late or beyond the bounded backlog are skipped. The writer flushes every 15 seconds and on normal shutdown. Pausing discards unsaved data. A crash or storage outage can leave gaps.
+- `usage_seen` stores only SHA-256 digests of execution IDs with one-hour expiry to recognize replays across reloads. Expired entries are removed on the next write. Attempts without IDs cannot be deduplicated across deliveries. No prompts, responses, raw account identifiers or session IDs are stored.
+- `session_bindings` stores the latest assignment per scoped digest. `observed_ns` records selection time. A successful restoration sets `restored_ns`, which is cleared on reassignment or invalidation. An empty account invalidates a previous assignment. Expired rows are ignored and pruned while the writer runs.
+- `binding_restores_5m` counts successful restores per five-minute interval and account hash for 90 days. The first upgrade imports any confirmations still present in the binding snapshot. Earlier history can be incomplete. Subsequent requests on a warm binding do not increment the counter.
 
 ## Testing with Claude Code
 

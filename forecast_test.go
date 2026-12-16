@@ -446,14 +446,70 @@ func TestPoolReloadKeepsPreviousWeekSeparateFromLiveBalance(t *testing.T) {
 		t.Fatal(err)
 	}
 	current := func() row { return r.overview(now).(map[string]any)["accounts"].([]row)[0] }
-	if got := current(); got.Current != nil || got.Gate != "unknown" || got.Forecast.PoolRate != 0 {
-		t.Fatal("SQLite readings admitted stale usage", got)
+	got := current()
+	if got.Current != nil || got.Gate != "unknown" || got.Forecast.Weekly != nil || got.canStart(now) {
+		t.Fatal("SQLite readings changed routing", got)
+	}
+	if w := got.Forecast.PoolSample; w == nil || w.Used != 1 || !w.Reset.Equal(nextReset) || !w.At.Equal(now.Add(-time.Hour)) {
+		t.Fatal("missing pool balance after restart", w)
+	}
+	// Nine points from 90 observed minutes in the previous week. The saved
+	// balance is a single point in the new week and adds no observed time.
+	if got.Forecast.PoolSeconds != 5400 || math.Abs(got.Forecast.PoolRate-6) > 1e-8 {
+		t.Fatalf("missing pool trend after restart %+v", got.Forecast)
 	}
 	r.record(t.Context(), a.ID, "automatic", &quotaWindows{Weekly: &sample{2, nextReset, now}}, nil, now)
 	f := current().Forecast
 	// 6 points inside the clipped first interval, then 3 before reset and 1 after.
-	if f.PoolSeconds != 9000 || math.Abs(f.PoolRate-4) > 1e-8 || f.Weekly != nil {
+	if f.PoolSample != nil || f.PoolSeconds != 9000 || math.Abs(f.PoolRate-4) > 1e-8 || f.Weekly != nil {
 		t.Fatalf("unexpected pool after reload %+v", f)
+	}
+}
+
+func TestPoolSavedBalanceBounds(t *testing.T) {
+	now := time.Now().UTC()
+	a := account{ID: "quiet", Provider: "claude"}
+	reset := now.Add(time.Hour)
+	for _, tc := range []struct {
+		name        string
+		at, reset   time.Time
+		missing     bool
+		wantBalance bool
+	}{
+		{"last scheduled check", now.Add(-75 * time.Minute), reset, false, true},
+		{"too old", now.Add(-75*time.Minute - time.Nanosecond), reset, false, false},
+		{"reset", now.Add(-time.Minute), now, false, false},
+		{"clock skew", now.Add(time.Second), reset, false, false},
+		{"reported absent", now.Add(-time.Minute), reset, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newQuotaHistory()
+			h.add(quotaPoint{accountKey(a), "weekly", tc.at, tc.reset, 42})
+			rows := []row{{account: a}}
+			if tc.missing {
+				rows[0].WeeklyAbsentAt = now
+			}
+			h.setPoolRates(rows, now)
+			if (rows[0].Forecast.PoolSample != nil) != tc.wantBalance || rows[0].Current != nil {
+				t.Fatal(rows[0])
+			}
+		})
+	}
+}
+
+func TestPoolKeepsMeasuredIntervalsWhileLiveReadingAdvances(t *testing.T) {
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	reset := now.Add(time.Hour)
+	a := account{ID: "live", Provider: "claude"}
+	h := newQuotaHistory()
+	for i := 0; i < 3; i++ {
+		h.add(quotaPoint{accountKey(a), "weekly", now.Add(time.Duration(i-3) * 5 * time.Minute), reset, float64(i)})
+	}
+	rows := []row{{account: a, observation: observation{Current: &sample{Used: 5, Reset: reset, At: now}}}}
+	h.setPoolRates(rows, now)
+	f := rows[0].Forecast
+	if f.PoolSample != nil || f.PoolSeconds != 600 || math.Abs(f.PoolRate-12) > 1e-8 {
+		t.Fatal("live balance must not erase or extend measured trend", f)
 	}
 }
 

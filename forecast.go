@@ -7,6 +7,7 @@ import (
 )
 
 const riskHorizon = time.Hour
+const poolSampleTTL = 75 * time.Minute
 
 type windowForecast struct {
 	At      time.Time `json:"at"`
@@ -20,6 +21,7 @@ type windowForecast struct {
 type accountForecast struct {
 	Weekly      *windowForecast `json:"weekly,omitempty"`
 	FiveHour    *windowForecast `json:"five_hour,omitempty"`
+	PoolSample  *sample         `json:"pool_sample,omitempty"`
 	PoolRate    float64         `json:"pool_rate,omitempty"`
 	PoolSeconds int64           `json:"pool_seconds,omitempty"`
 	AtRisk      bool            `json:"at_risk"`
@@ -45,10 +47,25 @@ func (h *quotaHistory) setPoolRates(rows []row, now time.Time) {
 	since := now.Add(-week)
 	for i := range rows {
 		a := &rows[i]
-		a.Forecast.PoolRate, a.Forecast.PoolSeconds = 0, 0
-		w := a.Current
-		if !a.inPool() || w == nil || !w.Reset.After(now) || w.At.After(now) || !w.At.After(since) {
+		a.Forecast.PoolSample, a.Forecast.PoolRate, a.Forecast.PoolSeconds = nil, 0, 0
+		if !a.inPool() {
 			continue
+		}
+		s := h.series[seriesKey{accountKey(a.account), "weekly"}]
+		w := a.Current
+		if w == nil && a.WeeklyAbsentAt.IsZero() && len(s) > 0 {
+			// A restart can leave quiet accounts waiting for a quota check.
+			// Keep the last balance separate from live readings and reserve gates.
+			last := s[len(s)-1]
+			if now.Sub(last.At) <= poolSampleTTL {
+				w = &sample{Used: last.Used, At: last.At, Reset: last.Reset}
+			}
+		}
+		if w == nil || !w.Reset.After(now) || w.At.After(now) || !w.At.After(since) {
+			continue
+		}
+		if a.Current == nil {
+			a.Forecast.PoolSample = w
 		}
 		p := pools[a.Provider]
 		if p == nil {
@@ -56,8 +73,9 @@ func (h *quotaHistory) setPoolRates(rows []row, now time.Time) {
 			pools[a.Provider] = p
 		}
 		p.spent[a] = 0
-		s := h.series[seriesKey{accountKey(a.account), "weekly"}]
-		if len(s) < 2 || !s[len(s)-1].At.Equal(w.At) {
+		// The seven-day trend uses only recorded intervals. It need not end
+		// at the live balance and never extrapolates through a missing interval.
+		if len(s) < 2 || s[len(s)-1].At.After(now) {
 			continue
 		}
 		// Keep one span per uninterrupted run. Corrections can cancel usage

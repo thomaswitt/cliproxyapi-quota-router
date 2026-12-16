@@ -1,11 +1,15 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
 Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.25 [--serve]
+Schema 14+ is detected automatically. Set QR_TEST_AFFINITY=1 for the local prototype.
+Set QR_MIGRATE_FROM to an older checkout to test a host upgrade at the first restart.
 The host and plugin use loopback upstreams. The plugin's manual double-click
 cooldown is shortened in the test build.
 """
 
 import argparse
+import base64
 import concurrent.futures
+import hashlib
 import json
 import os
 import secrets
@@ -204,6 +208,10 @@ class Provider(BaseHTTPRequestHandler):
                 quota_headers,
             )
         else:
+            msg["usage"]["cache_creation"] = {
+                "ephemeral_5m_input_tokens": 20,
+                "ephemeral_1h_input_tokens": 25,
+            }
             self.reply(json.dumps(msg), headers=quota_headers)
 
 
@@ -223,7 +231,7 @@ def build(cwd, files, out, package, shared=False):
     overlay = out.parent / (out.name + ".overlay.json")
     replace = {}
     # Fail closed if a new host or plugin HTTP path misses a fixture URL.
-    # This overlay applies to the two disposable builds only.
+    # This overlay applies to disposable test builds only.
     goroot = subprocess.check_output(["go", "env", "GOROOT"], cwd=cwd, text=True)
     dial = "func (d *Dialer) DialContext(ctx context.Context, network, address string) (Conn, error) {"
     files[Path(goroot.strip()) / "src/net/dial.go"] = [
@@ -253,6 +261,10 @@ def build(cwd, files, out, package, shared=False):
 
 
 def run(source, folder, serve):
+    abi = (source / "sdk/pluginabi/types.go").read_text()
+    affinity = "SchemaVersionSessionBindingAdvisor" in abi or os.environ.get("QR_TEST_AFFINITY") == "1"
+    outcomes = "SchemaVersionSessionBindingOutcomeObserver" in abi
+    migrate_from = os.environ.get("QR_MIGRATE_FROM")
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     upstream.daemon_threads = True
     thread = threading.Thread(target=upstream.serve_forever, daemon=True)
@@ -262,19 +274,27 @@ def run(source, folder, serve):
         subprocess.check_output(["go", "env", "-json", "GOOS", "GOARCH"])
     )
     system, arch = target["GOOS"], target["GOARCH"]
-    host = folder / ("fixture-host.exe" if system == "windows" else "fixture-host")
-    paths = [
-        source / "internal/runtime/executor" / ("claude_executor_" + s + ".go")
-        for s in ("execute", "stream", "tokens")
-    ]
-    build(
-        source,
-        {
-            p: [('baseURL = "https://api.anthropic.com"', 'baseURL = "' + base + '"')]
-            for p in paths
-        },
-        host,
-        "./cmd/server",
+
+    def build_host(checkout, name):
+        binary = folder / (name + ".exe" if system == "windows" else name)
+        paths = [
+            checkout / "internal/runtime/executor" / ("claude_executor_" + s + ".go")
+            for s in ("execute", "stream", "tokens")
+        ]
+        build(
+            checkout,
+            {
+                p: [('baseURL = "https://api.anthropic.com"', 'baseURL = "' + base + '"')]
+                for p in paths
+            },
+            binary,
+            "./cmd/server",
+        )
+        return binary
+
+    host = build_host(source, "fixture-host")
+    initial_host = (
+        build_host(Path(migrate_from).resolve(), "old-host") if migrate_from else host
     )
     suffix = {"darwin": "dylib", "linux": "so", "windows": "dll"}[system]
     directory = folder / "plugins" / system / arch
@@ -362,9 +382,9 @@ def run(source, folder, serve):
     config.write_text(json.dumps(cfg))
     log = (folder / "host.log").open("a")
 
-    def start():
+    def start(binary=host):
         return subprocess.Popen(
-            [host, "--local-model", "-config", config],
+            [binary, "--local-model", "-config", config],
             cwd=folder,
             env={**os.environ, "HOME": str(folder), "USERPROFILE": str(folder)},
             stdout=log,
@@ -399,7 +419,12 @@ def run(source, folder, serve):
     def status():
         return {r["id"]: r for r in overview()["accounts"]}
 
-    def message(stream=False, model=MODEL, session=None):
+    def message(stream=False, model=MODEL, session=None, *, claude_session=None):
+        headers = (
+            {"X-Claude-Code-Session-Id": claude_session}
+            if claude_session
+            else {"X-Session-ID": session or secrets.token_hex(16)}
+        )
         return api(
             "/v1/messages",
             "POST",
@@ -410,10 +435,7 @@ def run(source, folder, serve):
                 "messages": [{"role": "user", "content": "fixture"}],
             },
             client,
-            {
-                "anthropic-version": "2023-06-01",
-                "X-Session-ID": session or secrets.token_hex(16),
-            },
+            {"anthropic-version": "2023-06-01", **headers},
         )[0]
 
     def rule(policy):
@@ -441,6 +463,25 @@ def run(source, folder, serve):
                 "SELECT reset_ns, used FROM quota_history WHERE window = 'weekly'"
             ).fetchall()
 
+    def stored_team_usage():
+        account = hashlib.sha256(b"claude\0team.json").hexdigest()
+        with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+            db.execute("PRAGMA query_only = ON")
+            db.row_factory = sqlite3.Row
+            return db.execute(
+                "SELECT * FROM usage_5m WHERE provider = 'claude' AND account = ?",
+                (account,),
+            ).fetchall()
+
+    def stored_team_bindings():
+        account = hashlib.sha256(b"claude\0team.json").hexdigest()
+        with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+            rows = db.execute(
+                "SELECT session_hash FROM session_bindings WHERE account = ? AND observed_ns > 0",
+                (account,),
+            )
+            return {key for (key,) in rows}
+
     def refresh(**scope):
         return json.loads(api(MANAGEMENT + "/refresh", "POST", scope)[0])
 
@@ -461,7 +502,7 @@ def run(source, folder, serve):
             == Provider.five_hour_reset
         )
 
-    p = start()
+    p = start(initial_host)
     try:
         eventually(lambda: overview()["accounts"] == [])
         add_accounts()
@@ -474,7 +515,10 @@ def run(source, folder, serve):
         }
         assert defaults.items() <= overview()["settings"].items()
         assert overview()["settings"]["auto_refresh"] is False
-        assert overview()["settings"]["routing_supported"] is False
+        if not migrate_from:
+            assert overview()["settings"]["routing_supported"] is affinity
+            assert overview()["settings"]["binding_outcomes_supported"] is outcomes
+        restore = bool(migrate_from) or overview()["settings"].get("binding_restore_supported")
         routing = json.loads(api("/v8/management/config/routing")[0])
         assert routing["session-affinity"] is True
         assert routing["session-affinity-rebind-on"] == "quota"
@@ -487,8 +531,16 @@ def run(source, folder, serve):
         )
         # Cover the dashboard assets, its two read APIs and at least one five-second inventory tick.
         assets = "/v0/resource/plugins/" + PLUGIN + "/"
-        for asset in ("overview", "dashboard.js", "dashboard.css"):
+        for asset in (
+            "overview", "dashboard.js", "dashboard.css", "pricing.js", "statistics.js"
+        ):
             api(assets + asset)
+        try:
+            api(MANAGEMENT + "/statistics", "POST", {"edges": []})
+        except HTTPError as error:
+            assert error.code == 400
+        else:
+            raise AssertionError("Invalid statistics range accepted")
         until = time.monotonic() + 5.2
         while time.monotonic() < until:
             api("/v8/management/credentials")
@@ -592,6 +644,43 @@ def run(source, folder, serve):
         ):
             assert (2, 1) in zip(layers[MODEL], layers[SONNET])
         assert not any(map(any, data["history_by_provider_model"]["codex"].values()))
+        # Compare completed generations before the deliberately cancelled stream.
+        # A run can straddle a UTC bucket boundary, so compare totals.
+        live = eventually(
+            lambda: (u := status()["team.json"]["usage"]) and u["success"] == 4 and u
+        )
+        stored = eventually(
+            lambda: (
+                (rows := stored_team_usage())
+                and sum(r["success"] for r in rows) >= 4
+                and rows
+            )
+        )
+        for field in (
+            "success",
+            "failed",
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "cache_read_tokens",
+            "cache_creation_tokens",
+            "tracked_requests",
+            "session_switches",
+        ):
+            assert sum(r[field] for r in stored) == live[field], field
+        assert sum(r["streams"] for r in stored) == 3
+        assert sum(r["success"] for r in stored if r["model"] == SONNET) == 1
+        assert sum(r["success"] for r in stored if r["model"] == MODEL) == 3
+        assert sum(r["cache_creation_5m_tokens"] or 0 for r in stored) == 20
+        assert sum(r["cache_creation_1h_tokens"] or 0 for r in stored) == 25
+        hour = int(time.time()) // 3600 * 3600
+        report_range = {"edges": [hour - 3600, hour, hour + 3600]}
+        report = json.loads(api(MANAGEMENT + "/statistics", "POST", report_range)[0])
+        assert report["available"] and report["enabled"] and report["through"]
+        assert report["quota"] and report["timing"]
+        for field in ("success", "failed", "total_tokens", "cache_read_tokens"):
+            assert sum(r[field] for r in report["usage"]) == sum(r[field] for r in stored)
+        assert all(r["slot"] in (0, 1) for r in report["usage"])
         # Closing the downstream socket releases the live count even while a provider is blocked.
         Provider.entered.clear()
         Provider.release.clear()
@@ -631,6 +720,13 @@ def run(source, folder, serve):
         )
         assert refresh(account_id="engineering.json")["scheduled"] == 1
         eventually(lambda: used("engineering.json") == 37)
+        resume_session = "fixture-resume-after-restart"
+        if restore:
+            # Personal is gated. Only the successful team request should seed this chat.
+            previous_bindings = stored_team_bindings()
+            assert b"team" in message(claude_session=resume_session)
+            saved_bindings = eventually(lambda: stored_team_bindings() - previous_bindings)
+            assert all(isinstance(key, bytes) and len(key) == 32 for key in saved_bindings)
         reset = status()["personal.json"]["sample"]["reset"]
         old, headers = api(CONFIG)
         rule({"limit": 20, "override_until": reset})
@@ -664,22 +760,25 @@ def run(source, folder, serve):
             assert all(len(key) == 64 and int(key, 16) for key, _ in samples)
             dump = "\n".join(db.iterdump())
             assert not any(
-                name in dump for name in (*Provider.samples, SESSION, "fixture-")
+                name in dump for name in (*Provider.samples, SESSION, resume_session, "fixture-")
             )
-            # Give the team account a measurable pace without waiting ten minutes.
-            for step in (1, 2):
-                db.execute(
-                    """INSERT INTO quota_history
-                       SELECT bucket - ? * 3, account, window, reset_ns,
-                              observed_ns - ? * 900000000000, used - ?
-                       FROM quota_history WHERE window = 'weekly' AND used = 10
-                       ORDER BY observed_ns DESC LIMIT 1""",
-                    (step, step, step),
-                )
+            # Give the fixture accounts a weekly pace of four points per hour.
+            for level in (10, 20) if affinity else (10,):
+                for step in (1, 2):
+                    db.execute(
+                        """INSERT INTO quota_history
+                           SELECT bucket - ? * 3, account, window, reset_ns,
+                                  observed_ns - ? * 900000000000, used - ?
+                           FROM quota_history WHERE window = 'weekly' AND used = ?
+                           ORDER BY observed_ns DESC LIMIT 1""",
+                        (step, step, step, level),
+                    )
             db.commit()
         p = start()
         eventually(lambda: len(status()) == 3)
         eventually(lambda: overview()["forecast"]["storage"] == "sqlite")
+        assert overview()["settings"]["routing_supported"] is affinity
+        assert overview()["settings"]["binding_outcomes_supported"] is outcomes
         assert status()["personal.json"]["gate"] == "unknown"
         assert overview()["settings"]["auto_refresh"] is False
         assert all(
@@ -701,6 +800,87 @@ def run(source, folder, serve):
         assert sorted(after_click[len(before_restart) :]) == sorted(
             [("engineering", True), ("personal", False), ("team", False)]
         )
+        if restore:
+            assert overview()["settings"]["binding_restore_supported"] is True
+            assert b"personal" in message(claude_session="fresh-after-restart")
+            before = overview()["affinity_preferences"]["claude"]
+            assert overview()["binding_restores"].get("claude", 0) == 0
+            resumed_at = int(time.time())
+            for _ in range(2):
+                assert b"team" in message(claude_session=resume_session)
+                eventually(lambda: overview()["binding_restores"].get("claude", 0) == 1)
+                data = overview()
+                assert data["binding_restores"]["claude"] == 1
+                assert data["affinity_preferences"]["claude"] == before
+
+            def restored():
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    # The snapshot and five-minute totals have different flush intervals.
+                    if not db.execute(
+                        "SELECT 1 FROM binding_restores_5m LIMIT 1"
+                    ).fetchone():
+                        return False
+                    keys = db.execute(
+                        "SELECT session_hash FROM session_bindings WHERE restored_ns IS NOT NULL"
+                    )
+                    return any(key in saved_bindings for (key,) in keys)
+
+            eventually(restored)
+            hour = resumed_at // 3600 * 3600
+            # Keep both requests in range even if a clock hour rolls over.
+            raw, _ = api(
+                MANAGEMENT + "/statistics", "POST", {"edges": [hour, hour + 3600, hour + 7200]}
+            )
+            stats = json.loads(raw)
+            assert stats["restore_supported"] and 0 < stats["restore_since"] <= resumed_at
+            team = "team@example.invalid"
+            binding = next(row for row in stats["bindings"] if row["account"] == team)
+            assert binding["saved"] >= 1 and binding["restored"] == 1
+            assert resumed_at <= binding["last_used"] <= int(time.time())
+            assert sum(row["restored"] for row in stats["bindings"]) == 1
+            assert sum(row["restored"] for row in stats["restores"]) == 1
+            assert all(
+                row["account"] == team and row["slot"] in (0, 1)
+                for row in stats["restores"]
+            )
+            for name in (SESSION, resume_session, "fresh-after-restart", "session_hash"):
+                assert name.encode() not in raw
+            for digest in (*saved_bindings, hashlib.sha256(b"claude\0team.json").digest()):
+                assert digest.hex().encode() not in raw
+                assert base64.b64encode(digest) not in raw
+            print("PASS: explicit Claude session restored once across host restart.", flush=True)
+        if affinity:
+            assert overview()["settings"]["routing_supported"] is True
+            assert b"personal" in message(session="warm-personal")
+            # Both accounts can still serve. Only the forecast favors team.
+            rule({"limit": 21})
+            eventually(lambda: status()["personal.json"]["forecast"]["class"] == "short")
+            rows = status()
+            assert rows["personal.json"]["gate"] == ""
+            assert rows["team.json"]["forecast"]["rank"] == 1
+            before = overview()["affinity_preferences"]["claude"]
+            assert b"personal" in message(session="warm-personal")
+            assert overview()["affinity_preferences"]["claude"] == before
+            assert b"team" in message(session="warm-team")
+            if outcomes:
+                eventually(
+                    lambda: overview()["affinity_preferences"]["claude"]["applied"]
+                    == before["applied"] + 1
+                )
+            after = overview()["affinity_preferences"]["claude"]
+            for key in ("evaluated", "suggested", "lower_priority"):
+                assert after[key] == before[key] + 1, (key, before, after)
+            assert after["applied"] == before["applied"] + int(outcomes)
+            assert after["superseded"] == after["unbound"] == 0
+            switches(claude_routing=False, history_enabled=True)
+            assert b"personal" in message(session="native-order")
+            assert b"team" in message(session="warm-team")
+            assert overview()["affinity_preferences"]["claude"] == after
+            switches(**defaults)
+            assert b"team" in message(session="new-team")
+            assert b"personal" in message(session="native-order")
+            assert Provider.quota_reads == after_click
+            print("PASS: cold forecast picks, warm bindings and routing opt-out.", flush=True)
         rule({"limit": 20})
         eventually(lambda: status()["personal.json"]["gate"] == "limit")
         # Switch the running plugin to memory without losing the restored trend.
@@ -714,7 +894,7 @@ def run(source, folder, serve):
         Provider.samples["team"] = 11
         after_manual = int(time.time())
         eventually(lambda: int(time.time()) > after_manual)
-        assert b"team" in message()
+        assert b"team" in message(model=SONNET)
         eventually(lambda: used("team.json") == 11)
         assert status()["team.json"]["forecast"]["weekly"]["rate"] > pace
         assert stored_weekly() == saved
@@ -743,7 +923,7 @@ def run(source, folder, serve):
         assert refresh(provider="claude")["scheduled"] == 2
         eventually(lambda: status()["personal.json"]["gate"] == "")
         tracked = status()["personal.json"]["usage"]["tracked_requests"]
-        assert b"personal" in message(session=SESSION)
+        assert b"personal" in message(session="quota-failover")
         eventually(
             lambda: status()["personal.json"]["usage"]["tracked_requests"] > tracked
         )
@@ -757,7 +937,7 @@ def run(source, folder, serve):
         eventually(lambda: int(time.time()) > after_manual)
         before_rejection = Provider.quota_reads.copy()
         Provider.five_hour_used["personal"] = 100
-        assert b"team" in message(session=SESSION)
+        assert b"team" in message(session="quota-failover")
         eventually(lambda: status()["team.json"]["usage"]["session_switches"] == 1)
         assert_five_hour("personal.json", 100, "passive")
         assert used("personal.json") == 10 and status()["personal.json"]["gate"] == ""
@@ -766,6 +946,11 @@ def run(source, folder, serve):
         eventually(lambda: (Provider.reset * 10**9, 10) in stored_weekly())
         assert all(used != 11 for _, used in stored_weekly()), (
             "paused data was backfilled"
+        )
+        eventually(lambda: any(r["session_switches"] > 0 for r in stored_team_usage()))
+        # The only Sonnet response since restart happened during the pause.
+        assert (
+            sum(r["success"] for r in stored_team_usage() if r["model"] == SONNET) == 1
         )
 
         # An existing installation without the switch picks up the new default.
@@ -819,7 +1004,7 @@ def run(source, folder, serve):
             for agent in Provider.quota_agents
         ), Provider.quota_agents
         print(
-            "PASS: loopback only, default automatic refresh and opt-out, scoped manual refresh, independent five-hour and weekly windows, passive traffic updates, proxy precedence, double-click and Retry-After protection, reserve fallback, stacked concurrency, SSE cleanup, restart, override, window replacement, SQLite pause and resume, routing preferences, session switches and cache usage.",
+            "PASS: loopback only, default automatic refresh and opt-out, scoped manual refresh, independent five-hour and weekly windows, passive traffic updates, proxy precedence, double-click and Retry-After protection, reserve fallback, stacked concurrency, SSE cleanup, restart, override, window replacement, SQLite pause and resume, persisted per-model usage, routing preferences, session switches and cache usage.",
             flush=True,
         )
         if serve:

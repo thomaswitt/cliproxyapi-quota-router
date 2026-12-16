@@ -4,10 +4,11 @@ plugins:
   configs:
     weekly-quota-router:
       enabled: true
-      # New-session preferences are previews on CLIProxyAPI 8.1.25.
+      # New-session preferences require RPC schema 14 and native session affinity.
+      # Earlier standard hosts show the forecast only.
       claude_routing: true
       codex_routing: false
-      # Set to false to continue forecasting in memory without saving readings.
+      # Set to false to stop saving quota readings, usage and session bindings.
       history_enabled: true
       # history_path: "~/.local/share/cliproxyapi/weekly-quota-router/history.db"
       # Check missing readings on startup and idle accounts every 45–75 minutes.

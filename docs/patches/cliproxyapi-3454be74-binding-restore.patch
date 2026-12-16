@@ -1,0 +1,514 @@
+diff --git a/internal/pluginhost/local_binding_restore.go b/internal/pluginhost/local_binding_restore.go
+new file mode 100644
+index 0000000..5cd166c
+--- /dev/null
++++ b/internal/pluginhost/local_binding_restore.go
+@@ -0,0 +1,59 @@
++package pluginhost
++
++import (
++	"context"
++	"encoding/hex"
++	"strings"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++const bindingRestorePlugin = "weekly-quota-router"
++
++// Reconfiguring or hot-reloading the plugin must not advance the restart cutoff.
++var bindingRestoreStartedNS = time.Now().UnixNano()
++
++type bindingRestoreRequest struct {
++	Key        string                             `json:"key"`
++	TTLSeconds int64                              `json:"ttl_seconds"`
++	Candidates []pluginapi.SchedulerAuthCandidate `json:"candidates"`
++}
++
++// RestoreSessionBinding is a local extension, separate from normal advisor picks.
++func (h *Host) RestoreSessionBinding(ctx context.Context, key string, ttlSeconds int64, candidates []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error) {
++	var miss pluginapi.SchedulerPickResponse
++	if len(key) != 64 || ttlSeconds <= 0 || key != strings.ToLower(key) {
++		return miss, nil
++	}
++	if _, err := hex.DecodeString(key); err != nil {
++		return miss, nil
++	}
++	record, ok := h.sessionBindingAdvisorRecordByID(bindingRestorePlugin)
++	if !ok {
++		return miss, nil
++	}
++	adapter, ok := record.plugin.Capabilities.SessionBindingAdvisor.(*rpcPluginAdapter)
++	if !ok || !adapter.bindingRestore || adapter.id != bindingRestorePlugin {
++		return miss, nil
++	}
++	reloading, generation, _ := h.schedulerReloadSnapshot(record.id)
++	if reloading {
++		return miss, nil
++	}
++	req := sanitizeSessionBindingAdvisorRequest(pluginapi.SchedulerPickRequest{Candidates: candidates})
++	if len(req.Candidates) == 0 {
++		return miss, nil
++	}
++	resp, err := callPlugin[pluginapi.SchedulerPickResponse](detachSessionBindingAdvisorContext(ctx), adapter.client, "session_binding.restore", bindingRestoreRequest{
++		Key: key, TTLSeconds: ttlSeconds, Candidates: req.Candidates,
++	})
++	if err != nil || !resp.Handled {
++		return miss, err
++	}
++	if active, after, _ := h.schedulerReloadSnapshot(record.id); active || generation != after || !h.recordCurrent(record) {
++		return miss, nil
++	}
++	normalized, _, _ := normalizeSessionBindingAdvisorResponse(resp, req)
++	return normalized, nil
++}
+diff --git a/internal/pluginhost/local_binding_restore_test.go b/internal/pluginhost/local_binding_restore_test.go
+new file mode 100644
+index 0000000..b569a76
+--- /dev/null
++++ b/internal/pluginhost/local_binding_restore_test.go
+@@ -0,0 +1,80 @@
++package pluginhost
++
++import (
++	"bytes"
++	"context"
++	"strings"
++	"testing"
++
++	"github.com/MoeForge/moego/json"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type localRestoreClient struct {
++	enabled   bool
++	advisor   bool
++	lifecycle rpcLifecycleRequest
++	restore   []byte
++}
++
++func (c *localRestoreClient) Call(_ context.Context, method string, data []byte) ([]byte, error) {
++	switch method {
++	case pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure:
++		c.lifecycle = rpcLifecycleRequest{}
++		if err := json.Unmarshal(data, &c.lifecycle); err != nil {
++			return nil, err
++		}
++		return marshalRPCResult(rpcRegistration{SchemaVersion: 15, Capabilities: rpcCapabilities{SessionBindingAdvisor: c.advisor, BindingRestore: c.enabled}})
++	case "session_binding.restore":
++		c.restore = bytes.Clone(data)
++		return marshalRPCResult(pluginapi.SchedulerPickResponse{Handled: true, AuthID: "b"})
++	default:
++		return marshalRPCResult(rpcEmptyResponse{})
++	}
++}
++
++func (*localRestoreClient) Shutdown() {}
++
++func TestLocalBindingRestoreNegotiation(t *testing.T) {
++	for _, tc := range []struct {
++		id                      string
++		optIn, advisor, restore bool
++	}{
++		{bindingRestorePlugin, true, true, true},
++		{bindingRestorePlugin, false, true, false},
++		{bindingRestorePlugin, true, false, false},
++		{"unrelated", true, true, false},
++	} {
++		client := &localRestoreClient{enabled: tc.optIn, advisor: tc.advisor}
++		for _, method := range []string{pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure} {
++			host := New()
++			plugin, err := registerRPCPlugin(t.Context(), host, tc.id, client, method, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			supported := tc.id == bindingRestorePlugin
++			if client.lifecycle.BindingRestoreSupported != supported || (client.lifecycle.BindingRestoreStartedNS == bindingRestoreStartedNS) != supported {
++				t.Fatalf("unexpected negotiation for %s / %s: %#v", tc.id, method, client.lifecycle)
++			}
++			client.restore = nil
++			host.RegisterPluginForTest(tc.id, plugin)
++			key := strings.Repeat("a", 64)
++			candidates := []pluginapi.SchedulerAuthCandidate{{ID: "b", Provider: "CLAUDE", Attributes: map[string]string{"secret": "private"}, Metadata: map[string]any{"secret": "private"}}}
++			resp, err := host.RestoreSessionBinding(t.Context(), key, 3600, candidates)
++			if err != nil || resp.Handled != tc.restore || (client.restore != nil) != tc.restore {
++				t.Fatalf("restore for %#v: %#v, %v", tc, resp, err)
++			}
++			if !tc.restore {
++				continue
++			}
++			var wire bindingRestoreRequest
++			if err := json.Unmarshal(client.restore, &wire); err != nil {
++				t.Fatal(err)
++			}
++			if resp.AuthID != "b" || wire.Key != key || wire.TTLSeconds != 3600 || len(wire.Candidates) != 1 || wire.Candidates[0].Provider != "claude" || bytes.Contains(client.restore, []byte("private")) {
++				t.Fatalf("unexpected restore request %s or response %#v", client.restore, resp)
++			}
++		}
++	}
++}
+diff --git a/internal/pluginhost/rpc_client.go b/internal/pluginhost/rpc_client.go
+index c40fc9c..fba2108 100644
+--- a/internal/pluginhost/rpc_client.go
++++ b/internal/pluginhost/rpc_client.go
+@@ -26,6 +26,7 @@ type rpcPluginAdapter struct {
+ 	client              pluginClient
+ 	instance            *hostCallbackInstance
+ 	schedulerPickCancel bool
++	bindingRestore      bool
+ }
+ 
+ type rpcAuthProvider struct {
+@@ -134,11 +135,16 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
+ 	if client == nil {
+ 		return pluginapi.Plugin{}, false, fmt.Errorf("plugin client is nil")
+ 	}
+-	resp, accepted, errCall := callPluginLifecycleRegistration(ctx, client, method, rpcLifecycleRequest{
++	req := rpcLifecycleRequest{
+ 		ConfigYAML:         bytes.Clone(configYAML),
+ 		SchemaVersion:      pluginabi.SchemaVersion,
+ 		MultiAuthProviders: pluginabi.SchemaVersion >= pluginabi.SchemaVersionMultiAuthProviders,
+-	})
++	}
++	if id == bindingRestorePlugin && (method == pluginabi.MethodPluginRegister || method == pluginabi.MethodPluginReconfigure) {
++		req.BindingRestoreSupported = true
++		req.BindingRestoreStartedNS = bindingRestoreStartedNS
++	}
++	resp, accepted, errCall := callPluginLifecycleRegistration(ctx, client, method, req)
+ 	if errCall != nil {
+ 		return pluginapi.Plugin{}, accepted, errCall
+ 	}
+@@ -203,6 +209,7 @@ func registerRPCPluginWithOutcome(ctx context.Context, host *Host, id string, cl
+ 	}
+ 	if schemaVersion >= pluginabi.SchemaVersionSessionBindingAdvisor && resp.Capabilities.SessionBindingAdvisor {
+ 		plugin.Capabilities.SessionBindingAdvisor = adapter
++		adapter.bindingRestore = req.BindingRestoreSupported && resp.Capabilities.BindingRestore
+ 		if schemaVersion >= pluginabi.SchemaVersionSessionBindingOutcomeObserver && resp.Capabilities.SessionBindingOutcomeObserver {
+ 			plugin.Capabilities.SessionBindingOutcomeObserver = adapter
+ 		}
+diff --git a/internal/pluginhost/rpc_schema.go b/internal/pluginhost/rpc_schema.go
+index d00ca7a..de008bf 100644
+--- a/internal/pluginhost/rpc_schema.go
++++ b/internal/pluginhost/rpc_schema.go
+@@ -8,9 +8,11 @@ import (
+ )
+ 
+ type rpcLifecycleRequest struct {
+-	ConfigYAML         []byte `json:"config_yaml"`
+-	SchemaVersion      uint32 `json:"schema_version"`
+-	MultiAuthProviders bool   `json:"multi_auth_providers,omitempty"`
++	BindingRestoreSupported bool   `json:"binding_restore_supported,omitempty"`
++	BindingRestoreStartedNS int64  `json:"binding_restore_started_ns,omitempty"`
++	ConfigYAML              []byte `json:"config_yaml"`
++	SchemaVersion           uint32 `json:"schema_version"`
++	MultiAuthProviders      bool   `json:"multi_auth_providers,omitempty"`
+ }
+ 
+ type rpcRegistration struct {
+@@ -20,6 +22,7 @@ type rpcRegistration struct {
+ }
+ 
+ type rpcCapabilities struct {
++	BindingRestore                           bool                         `json:"binding_restore,omitempty"`
+ 	ModelRegistrar                           bool                         `json:"model_registrar"`
+ 	ModelProvider                            bool                         `json:"model_provider"`
+ 	AuthProvider                             bool                         `json:"auth_provider"`
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index ad3900d..28aadc5 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -1544,6 +1544,8 @@ func clearSchedulerSelectionID(meta map[string]any) {
+ 		return
+ 	}
+ 	delete(meta, cliproxyexecutor.SelectionIDMetadataKey)
++	delete(meta, localAffinityBoundMetadataKey)
++	delete(meta, localAffinityRestoredMetadataKey)
+ }
+ 
+ func excludedCandidateIDSet(excluded []string) map[string]struct{} {
+diff --git a/sdk/cliproxy/auth/local_binding_restore.go b/sdk/cliproxy/auth/local_binding_restore.go
+new file mode 100644
+index 0000000..e048942
+--- /dev/null
++++ b/sdk/cliproxy/auth/local_binding_restore.go
+@@ -0,0 +1,57 @@
++package auth
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"strings"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++	log "github.com/sirupsen/logrus"
++)
++
++const (
++	localAffinityBoundMetadataKey    = "local_affinity_bound"
++	localAffinityRestoredMetadataKey = "local_affinity_restored"
++)
++
++type sessionBindingRestorer interface {
++	RestoreSessionBinding(context.Context, string, int64, []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error)
++}
++
++func (s *SessionAffinitySelector) restoreSessionBinding(ctx context.Context, provider, modelKey, callerScope, primaryID string, available []*Auth) *Auth {
++	advisor := sessionBindingAdvisorFromContext(ctx)
++	restorer, ok := advisor.(sessionBindingRestorer)
++	if !ok || len(available) == 0 || ctx.Err() != nil || s.cache.ttl < time.Second {
++		return nil
++	}
++	defer func() {
++		if recover() != nil {
++			log.Warn("session-affinity: local binding restore failed")
++		}
++	}()
++	if scheduler, ok := advisor.(pluginSchedulerState); ok && scheduler.HasScheduler() {
++		return nil
++	}
++	provider = canonicalSchedulingProvider(provider)
++	// A persisted binding predates every invalidation in this process.
++	released := func(authID string) bool {
++		s.cache.mu.RLock()
++		defer s.cache.mu.RUnlock()
++		return s.cache.isReleasedAfterLocked(authID, []string{primaryID}, 0, provider, callerScope)
++	}
++	if released("") {
++		return nil
++	}
++	key := sha256.Sum256([]byte("weekly-quota-router:v1\x00" + callerScope + "\x00" + provider + "\x00" + modelKey + "\x00" + primaryID))
++	resp, err := restorer.RestoreSessionBinding(detachAdvisorCallbackContext(ctx), hex.EncodeToString(key[:]), int64(s.cache.ttl/time.Second), sessionBindingAdvisorCandidates(available))
++	if err != nil || ctx.Err() != nil || !resp.Handled || resp.Reject || resp.DelegateBuiltin != "" {
++		return nil
++	}
++	authID := strings.TrimSpace(resp.AuthID)
++	if authID == "" || released(authID) {
++		return nil
++	}
++	return pickSchedulerAuthByID(available, authID)
++}
+diff --git a/sdk/cliproxy/auth/local_binding_restore_test.go b/sdk/cliproxy/auth/local_binding_restore_test.go
+new file mode 100644
+index 0000000..732a36b
+--- /dev/null
++++ b/sdk/cliproxy/auth/local_binding_restore_test.go
+@@ -0,0 +1,141 @@
++package auth
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type localRestoreAdvisor struct {
++	testBindingOutcomeAdvisor
++	calls   int
++	restore func(context.Context, string, int64, []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error)
++}
++
++func (a *localRestoreAdvisor) RestoreSessionBinding(ctx context.Context, key string, ttl int64, candidates []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error) {
++	a.calls++
++	return a.restore(ctx, key, ttl, candidates)
++}
++
++func TestLocalBindingRestore(t *testing.T) {
++	type privateKey struct{}
++	for _, mode := range []string{"success", "miss", "error", "panic", "unavailable", "pin", "full", "released", "released-auth", "release-during", "concurrent", "count", "implicit", "weighted"} {
++		t.Run(mode, func(t *testing.T) {
++			var fallback Selector = &FillFirstSelector{}
++			if mode == "weighted" {
++				fallback = &WeightedRoundRobinSelector{}
++			}
++			s := NewSessionAffinitySelectorWithConfig(SessionAffinityConfig{Fallback: fallback, TTL: 45 * time.Minute, RebindOn: SessionAffinityRebindOnQuota})
++			t.Cleanup(s.Stop)
++			opts := cliproxyexecutor.Options{Headers: http.Header{"X-Claude-Code-Session-Id": {"private"}}, Metadata: map[string]any{cliproxyexecutor.CallerScopeMetadataKey: " scope "}}
++			auths := []*Auth{
++				{ID: "a", Provider: "claude", Attributes: map[string]string{"priority": "10"}},
++				{ID: "b", Provider: "claude", Attributes: map[string]string{"priority": "5"}, Metadata: map[string]any{"secret": "private"}},
++				{ID: "c", Provider: "claude", Attributes: map[string]string{"priority": "5"}},
++			}
++			a := &localRestoreAdvisor{testBindingOutcomeAdvisor: testBindingOutcomeAdvisor{&testBindingAdvisorScheduler{advisorActive: true}}}
++			a.advise = func(context.Context, pluginapi.SchedulerPickRequest) (pluginapi.SchedulerPickResponse, bool, error) {
++				return pluginapi.SchedulerPickResponse{AuthID: "a", Handled: true}, true, nil
++			}
++			ctx := withSessionBindingAdvisor(context.WithValue(t.Context(), privateKey{}, true), a)
++			pick := func(ctx context.Context, want string) {
++				t.Helper()
++				auth, err := s.Pick(ctx, "claude", "Sonnet(high)", opts, auths)
++				if err != nil || auth == nil || auth.ID != want {
++					t.Fatalf("pick = %#v %v, want %s", auth, err, want)
++				}
++			}
++			a.restore = func(ctx context.Context, key string, ttl int64, candidates []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error) {
++				if key != "c3da65b56aa5df6c9e4603b52f9d45687b80cb151ffcc7bee77262b31cf7dd5b" || ttl != 2700 || ctx.Value(privateKey{}) != nil {
++					t.Fatalf("unexpected restore key or TTL: %s %d", key, ttl)
++				}
++				for _, c := range candidates {
++					if c.Attributes != nil || c.Metadata != nil || mode == "unavailable" && c.ID == "b" {
++						t.Fatalf("unexpected candidate %#v", c)
++					}
++				}
++				switch mode {
++				case "miss":
++					return pluginapi.SchedulerPickResponse{}, nil
++				case "error":
++					return pluginapi.SchedulerPickResponse{}, errors.New("offline")
++				case "panic":
++					panic("plugin failed")
++				case "release-during":
++					s.InvalidateSession("private")
++				case "concurrent":
++					pick(t.Context(), "a")
++				}
++				return pluginapi.SchedulerPickResponse{Handled: true, AuthID: "b"}, nil
++			}
++			want, calls := "a", 1
++			switch mode {
++			case "success", "weighted":
++				want = "b"
++			case "unavailable":
++				auths = append(auths[:1], auths[2:]...)
++			case "pin":
++				calls = 0
++				opts.Metadata[cliproxyexecutor.PinnedAuthMetadataKey] = "a"
++			case "full":
++				calls = 0
++				a.fullActive = true
++			case "count":
++				calls = 0
++				setCountTokensOperationMetadata(&opts, true)
++			case "implicit":
++				calls = 0
++				opts.Headers = nil
++			case "released":
++				calls = 0
++				s.InvalidateSession("private")
++			case "released-auth":
++				s.InvalidateAuth("b")
++			}
++			opts.Metadata[localAffinityRestoredMetadataKey] = true // stale marker from an earlier pick
++			pick(ctx, want)
++			wantRestore := mode == "success" || mode == "weighted"
++			if got, present := opts.Metadata[localAffinityRestoredMetadataKey]; present != wantRestore || (present && got != true) {
++				t.Fatalf("unexpected restoration marker %#v", opts.Metadata)
++			}
++			if mode != "count" && mode != "implicit" && opts.Metadata[localAffinityBoundMetadataKey] != (mode != "release-during") {
++				t.Fatalf("unexpected binding marker %#v", opts.Metadata)
++			}
++			if mode == "success" || mode == "weighted" || mode == "concurrent" {
++				pick(ctx, want)
++				if _, present := opts.Metadata[localAffinityRestoredMetadataKey]; present {
++					t.Fatal("warm call inherited restoration marker")
++				}
++				if a.advisorCalls != 0 {
++					t.Fatal("restored or warm binding called ordinary advice")
++				}
++				a.checkOutcomes(t)
++			}
++			if mode == "success" {
++				auths[1].Unavailable = true
++				auths[1].NextRetryAfter = time.Now().Add(time.Hour)
++				auths[1].LastError = &Error{Code: "upstream_503", HTTPStatus: 503}
++				pick(ctx, "a")
++				if opts.Metadata[localAffinityBoundMetadataKey] != false {
++					t.Fatal("transient failover recorded as a binding")
++				}
++				auths[1].Unavailable = false
++				auths[1].NextRetryAfter = time.Time{}
++				pick(ctx, "b")
++			}
++			if mode == "weighted" {
++				opts.Headers.Set("X-Claude-Code-Session-Id", "other")
++				auths = auths[1:]
++				pick(t.Context(), "c")
++			}
++			if a.calls != calls {
++				t.Fatalf("restore calls=%d, want %d", a.calls, calls)
++			}
++		})
++	}
++}
+diff --git a/sdk/cliproxy/auth/selector.go b/sdk/cliproxy/auth/selector.go
+index 95d6a76..32cbddf 100644
+--- a/sdk/cliproxy/auth/selector.go
++++ b/sdk/cliproxy/auth/selector.go
+@@ -1867,6 +1867,8 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	}
+ 	var reservation *weightedReservation
+ 	var outcome bindingOutcome
++	delete(opts.Metadata, localAffinityBoundMetadataKey)
++	delete(opts.Metadata, localAffinityRestoredMetadataKey)
+ 	// Finish speculative accounting before reporting the binding decision.
+ 	defer func() {
+ 		ok := selected != nil && errPick == nil
+@@ -2157,6 +2159,20 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 		return s.pickAntigravityKeepaliveReadOnly(ctx, provider, model, opts, availabilityCandidates, available, err, primaryID, fallbackID, aliasIDs, cacheKey, fallbackKey, aliasKeys, isSubagent, now, entry)
+ 	}
+ 
++	var restoredID string
++	if explicitID != "" {
++		defer func() {
++			if selected != nil && errPick == nil {
++				_, _, boundID, _, live := s.cache.PeekWithBinding(cacheKey)
++				bound := live && boundID == selected.ID
++				opts.Metadata[localAffinityBoundMetadataKey] = bound
++				if bound && restoredID != "" && selected.ID == restoredID && outcome.result == pluginapi.SessionBindingApplied {
++					opts.Metadata[localAffinityRestoredMetadataKey] = true
++				}
++			}
++		}()
++	}
++
+ 	agProviders, isAG := antigravityAffinityProviders(provider, availabilityCandidates)
+ 	preferExactModel := s.hasPerModelRebindNever()
+ 	commitAdvisorBinding := func(
+@@ -2476,7 +2492,19 @@ func (s *SessionAffinitySelector) Pick(ctx context.Context, provider, model stri
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	auth, calledAdvisor, err := s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation, &outcome)
++	// Restore only after exhausting the native cache and parent lookups. A hit
++	// uses the same reservation and concurrent-binding checks as fresh advice.
++	var auth *Auth
++	if explicitID != "" && failedOverFromAuthID == "" && pinnedAuthIDFromMetadata(opts.Metadata) == "" {
++		auth = s.restoreSessionBinding(ctx, provider, modelKey, callerScope, primaryID, available)
++	}
++	calledAdvisor := auth != nil
++	if calledAdvisor {
++		restoredID = auth.ID
++		auth, err = s.pickWithAffinityReservation(ctx, provider, model, opts, available, auth, &reservation)
++	} else {
++		auth, calledAdvisor, err = s.pickNewOrReplacedBinding(ctx, provider, model, opts, available, fallbackAuths, &reservation, &outcome)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/sdk/pluginhost/host.go b/sdk/pluginhost/host.go
+index ffe10c5..4240ac4 100644
+--- a/sdk/pluginhost/host.go
++++ b/sdk/pluginhost/host.go
+@@ -255,6 +255,14 @@ func (h *Host) AdviseSessionBindingWithOutcome(ctx context.Context, req pluginap
+ 	return h.inner.AdviseSessionBindingWithOutcome(ctx, req)
+ }
+ 
++// RestoreSessionBinding asks the local quota advisor for a pre-restart binding.
++func (h *Host) RestoreSessionBinding(ctx context.Context, key string, ttlSeconds int64, candidates []pluginapi.SchedulerAuthCandidate) (pluginapi.SchedulerPickResponse, error) {
++	if h == nil || h.inner == nil {
++		return pluginapi.SchedulerPickResponse{}, nil
++	}
++	return h.inner.RestoreSessionBinding(ctx, key, ttlSeconds, candidates)
++}
++
+ // SchedulerWantsAcrossPriorities reports whether any active scheduler opted into receiving
+ // candidates across all priority tiers.
+ func (h *Host) SchedulerWantsAcrossPriorities() bool {

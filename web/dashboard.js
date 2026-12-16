@@ -19,6 +19,17 @@ const pct = (n) => number.format(n) + "%";
 const minute = 60_000;
 // The persisted rule is a usage cap. Keep the edit form in remaining-quota units.
 const complement = (n) => Number((100 - n).toFixed(12));
+// Display thresholds only. Reservations reduce the spendable percentage points.
+function remainingTone(left, reserved = 0) {
+  if (!Number.isFinite(left) || !Number.isFinite(reserved)) return "";
+  const usable = left - reserved;
+  return usable <= 10 ? "metric-bad" : usable <= 25 ? "metric-warn" : "metric-good";
+}
+
+function failureTone(failed, attempts) {
+  if (!(attempts > 0) || !Number.isFinite(failed)) return "";
+  return !failed ? "metric-good" : failed / attempts < 0.05 ? "metric-warn" : "metric-bad";
+}
 let key = "",
   rows = [],
   provider = "all",
@@ -315,11 +326,11 @@ function usageDetails(usage, expanded, account) {
   const summary = el("summary");
   summary.append(
     el("span", "Usage · 15m"),
-    el("span", number.format(usage.success) + " succeeded"),
+    el("span", number.format(usage.success) + " succeeded", usage.success ? "metric-good" : ""),
     el(
       "span",
       number.format(usage.failed) + " failed",
-      usage.failed ? "warn" : "",
+      failureTone(usage.failed, usage.success + usage.failed),
     ),
   );
   const ttft = usage.p95_ttft_ms;
@@ -355,8 +366,10 @@ function usageDetails(usage, expanded, account) {
     ["Tracked requests", "tracked_requests"],
     ["Session account switches", "session_switches"],
   ]) {
-    if (usage[key] != null)
-      tokens.append(el("dt", label), el("dd", number.format(usage[key])));
+    if (usage[key] != null) {
+      const tone = key === "session_switches" ? failureTone(usage[key], usage.continuations) : "";
+      tokens.append(el("dt", label), el("dd", number.format(usage[key]), tone));
+    }
   }
   breakdown.append(tokens);
   if (usage.models.length) {
@@ -367,12 +380,9 @@ function usageDetails(usage, expanded, account) {
     const body = table.createTBody();
     for (const model of usage.models) {
       const tr = body.insertRow();
-      for (const val of [
-        model.model,
-        number.format(model.success),
-        number.format(model.failed),
-      ])
-        tr.append(el("td", val));
+      tr.append(el("td", model.model),
+        el("td", number.format(model.success), model.success ? "metric-good" : ""),
+        el("td", number.format(model.failed), failureTone(model.failed, model.success + model.failed)));
     }
     breakdown.append(table);
   }
@@ -384,7 +394,8 @@ function drawTabs() {
   const counts = new Map([["all", rows.length]]);
   for (const a of rows)
     counts.set(a.provider, (counts.get(a.provider) || 0) + 1);
-  if (!counts.has(provider)) provider = "all";
+  const statistics = provider === "statistics";
+  if (!statistics && !counts.has(provider)) provider = "all";
   const providers = [
     "all",
     ...[...counts.keys()].filter((p) => p !== "all").sort(),
@@ -414,16 +425,25 @@ function drawTabs() {
     tab.tabIndex = provider === p ? 0 : -1;
     tab.setAttribute("aria-selected", String(provider === p));
   }
+  const statsTab = byId("tab-statistics");
   for (const tab of [...bar.children])
-    if (!counts.has(tab.dataset.provider)) tab.remove();
-  byId("providerPanel").setAttribute("aria-labelledby", "tab-" + provider);
+    if (tab !== statsTab && !counts.has(tab.dataset.provider)) tab.remove();
+  statsTab.tabIndex = statistics ? 0 : -1;
+  statsTab.setAttribute("aria-selected", String(statistics));
+  byId("statisticsPanel").hidden = !statistics;
+  byId("providerPanel").hidden = statistics;
+  if (!statistics) byId("providerPanel").setAttribute("aria-labelledby", "tab-" + provider);
 }
 
 function chooseTab(tab) {
-  if (!tab) return;
+  if (!tab || tab.dataset.provider === provider) return;
+  const leavingStats = provider === "statistics";
+  if (leavingStats) usageReport.close();
   provider = tab.dataset.provider;
   draw();
   tab.focus();
+  if (provider === "statistics") void usageReport.refresh();
+  if (leavingStats) void load();
 }
 
 function canRefreshQuota(account, now = Date.now()) {
@@ -464,12 +484,22 @@ function claudePlan(file) {
   return { name, weight };
 }
 
-function weeklyPool(accounts, now) {
+function weeklyLimit(a) {
+  return a.override ? 100 : a.policy?.limit ?? 100;
+}
+
+function weeklyPool(accounts, now, display = {}) {
   const members = accounts.filter((a) => !a.disabled && (a.policy?.limit !== 0 || a.override));
   if (!members.length) return "";
-  let capacity = 0, remaining = 0, rate = 0, covered = 0, nextReset = Infinity;
+  let capacity = 0, remaining = 0, rate = 0, covered = 0, nextReset = Infinity, saved = 0;
   for (const a of members) {
-    const w = a.weekly ?? a.sample;
+    let w = a.weekly ?? a.sample;
+    const stored = a.forecast?.pool_sample;
+    if (!a.sample && !a.weekly_absent_at && stored && !w?.rejected &&
+        (!w || Date.parse(stored.at) > Date.parse(w.at))) {
+      w = stored;
+      saved++;
+    }
     const at = Date.parse(w?.at), reset = Date.parse(w?.reset);
     const used = w?.rejected ? 100 : w?.used;
     if (a.requiresSignIn || !(at <= now && now - at <= 75 * minute && reset > now) || !Number.isFinite(used))
@@ -479,36 +509,44 @@ function weeklyPool(accounts, now) {
       return "";
     const weight = members.length === 1 ? 1 : a.plan?.weight;
     if (!weight) return "";
-    const limit = a.override ? 100 : a.policy?.limit ?? 100;
+    const limit = weeklyLimit(a);
     capacity += weight * 100;
     remaining += weight * Math.max(0, limit - used);
     rate += weight * (a.forecast?.pool_rate ?? 0);
     covered = Math.max(covered, a.forecast?.pool_seconds ?? 0);
     nextReset = Math.min(nextReset, reset);
   }
-  if (remaining === 0) return "No usable weekly quota until " + date(nextReset);
-  const balance = "~" + pct(Math.round(1000 * remaining / capacity) / 10) + " of weekly quota usable";
+  const usable = Math.round(1000 * remaining / capacity) / 10;
+  display.tone = remainingTone(usable);
+  const source = saved ? " · " + saved + " saved " + (saved === 1 ? "reading" : "readings") : "";
+  if (remaining === 0) return "No usable weekly quota until " + date(nextReset) + source;
+  const balance = "~" + pct(usable) + " of weekly quota usable";
   const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
-  if (!rate) return balance + " · no recent usage trend" + history;
+  if (!rate) return balance + " · no recent usage trend" + history + source;
   const until = now + remaining / rate * 60 * minute;
+  if (until < nextReset) display.tone = until < now + 60 * minute ? "metric-bad" : "metric-warn";
   return balance + (until >= nextReset
     ? " · enough until the next reset"
-    : " · estimated to run out " + date(until)) + history;
+    : " · estimated to run out " + date(until)) + history + source;
 }
 
-function poolForecast(pool, accounts, now) {
+function poolForecast(pool, accounts, now, display = {}) {
   if (pool.complete && accounts.some(staleEstimate))
     return "Awaiting an updated forecast";
   if (!pool.complete || (!pool.empty_at && pool.accounts > 1)) {
-    const weekly = weeklyPool(accounts, now);
+    const weekly = weeklyPool(accounts, now, display);
     if (weekly) return weekly;
   }
   if (!pool.complete)
     return `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
-  if (!pool.empty_at) return "No quota gap projected";
+  if (!pool.empty_at) {
+    display.tone = "metric-good";
+    return "No quota gap projected";
+  }
   const start = Date.parse(pool.empty_at);
   const end = Date.parse(pool.until);
   if (end <= now) return "Awaiting an updated forecast";
+  display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
   return "Projected quota gap " + (start <= now ? "now" : "from " + date(start)) +
     (end > start ? " until " + date(end) : "");
 }
@@ -570,7 +608,32 @@ function routeBadge(label, kind, hint) {
   return badge;
 }
 
-function drawForecast(forecast, visible, now, settings) {
+function routingHint(settings, preferences, restores) {
+  if (!settings.routing_supported)
+    return "Forecast only. This version of CLIProxyAPI cannot apply the saved routing preferences.";
+  if (!settings.claude_routing && !settings.codex_routing)
+    return "Forecast routing is off. CLIProxyAPI chooses accounts as usual.";
+  const counts = [];
+  for (const [name, label] of [["claude", "Claude"], ["codex", "Codex"]]) {
+    const restored = settings.binding_restore_supported ? restores?.[name] : 0;
+    const stats = preferences?.[name] ?? {evaluated: 0, suggested: 0, lower_priority: 0};
+    if (!settings[name + "_routing"] || (!stats.evaluated && !restored)) continue;
+    const unit = stats.suggested === 1 ? "recommendation" : "recommendations";
+    let line = `${label} · ${number.format(stats.evaluated)} evaluated · ${number.format(stats.suggested)} ${unit}`;
+    if (settings.binding_outcomes_supported) {
+      line += ` (${number.format(stats.lower_priority)} lower priority)`;
+      line += ` · Host reported ${number.format(stats.applied ?? 0)} applied, ${number.format(stats.superseded ?? 0)} superseded, ${number.format(stats.unbound ?? 0)} unbound`;
+    } else {
+      line += ` · ${number.format(stats.lower_priority)} for a lower priority`;
+    }
+    if (restored) line += ` · ${number.format(restored)} restored`;
+    counts.push(line + " since plugin start.");
+  }
+  return counts.length ? counts.join("\n")
+    : "Forecast routing prefers accounts with at least an hour of quota for new sessions.";
+}
+
+function drawForecast(forecast, visible, now, settings, dropped = 0, preferences, restores) {
   byId("forecastSettings").hidden = !settings;
   const hint = byId("routingHint");
   const refresh = byId("refreshHint");
@@ -580,9 +643,10 @@ function drawForecast(forecast, visible, now, settings) {
     for (const name of Object.keys(settingDefaults))
       byId(name).setAttribute("aria-checked", String(settings[name] ?? settingDefaults[name]));
     hint.className = settings.routing_supported ? "" : "warn";
-    hint.textContent = settings.routing_supported
-      ? "Forecast routing prefers accounts with at least an hour of quota for new sessions."
-      : "Forecast only. This version of CLIProxyAPI cannot apply the saved routing preferences.";
+    hint.textContent = routingHint(settings, preferences, restores);
+    hint.title = settings.binding_outcomes_supported
+      ? "Applied means the host created or replaced a binding. Superseded means a concurrent binding won. Unbound means neither happened. Reports may be delayed or dropped."
+      : "";
     refresh.textContent = settings.auto_refresh === false
       ? "Hourly checks are off. Refresh manually or use readings from traffic."
       : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts. Missing readings trigger a check at startup.";
@@ -596,10 +660,11 @@ function drawForecast(forecast, visible, now, settings) {
     if (!pool?.accounts || !accounts.some(hasModelTraffic)) continue;
     const line = el("p");
     const providerName = name === "claude" ? "Claude" : "Codex";
-    const text = poolForecast(pool, accounts, now);
+    const display = {};
+    const text = poolForecast(pool, accounts, now, display);
     line.append(
       el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
-      el("span", text, pool.empty_at && pool.complete ? "warn" : ""),
+      el("span", text, display.tone),
     );
     if (settings?.[name + "_routing"]) {
       const first = preferredAccount(accounts, now);
@@ -613,12 +678,14 @@ function drawForecast(forecast, visible, now, settings) {
   }
   const storage = byId("forecastStorage");
   const degraded = forecast?.storage === "unavailable";
-  storage.className = degraded ? "warn" : "";
+  storage.className = degraded || dropped ? "warn" : "";
   storage.textContent = degraded
     ? "History storage unavailable. Estimates use in-memory readings only."
     : settings?.history_enabled === false
       ? "Forecasts continue in memory. Previously saved history stays on disk."
       : forecast?.storage === "memory" ? "History is kept in memory only." : "";
+  if (dropped)
+    storage.textContent = [storage.textContent, "Usage records skipped during this run: " + number.format(dropped)].filter(Boolean).join(" ");
   storage.hidden = !storage.textContent;
   byId("forecast").hidden = !pools.childElementCount;
   byId("forecastDetails").hidden = !settings && !storage.textContent;
@@ -669,8 +736,13 @@ function quotaWindow(account, kind, now, horizon, expanded = false) {
   } else {
     const left = complement(sample.used);
     const balance = left > 0 && left < 0.01 ? "<0.01%" : pct(left);
-    head.append(el("b", prefix + balance + " left", left === 0 || sample.rejected ? "num " + limitClass : "num"));
-    const meter = el("span", undefined, fresh ? "meter" : "meter historical"), bar = el("i");
+    const exhausted = left === 0 || sample.rejected;
+    let tone = remainingTone(left, account.override ? 0 : reserve ?? 0);
+    if (!weekly && tone === "metric-bad") tone = "metric-warn";
+    if (!fresh && now - Date.parse(sample.at) > 75 * minute) tone = "";
+    head.append(el("b", prefix + balance + " left", "num " + (exhausted ? limitClass : tone)));
+    const meter = el("span", undefined, fresh ? "meter" : "meter historical");
+    const bar = el("i", undefined, exhausted ? (weekly ? "metric-bad" : "metric-warn") : tone);
     bar.style.width = left + "%";
     meter.append(bar);
     if (reserve != null) {
@@ -786,10 +858,16 @@ function cardHeader({ account: a, state, light, upNext, blocked, count, quotaCla
 
   const routing = el("div", undefined, "routing");
   routing.append(el("b", state, light));
-  const activity = Object.entries(a.active)
-    .map(([m, n], _, models) => models.length === 1 ? m : n + " × " + m)
-    .join(", ");
-  if (activity) routing.append(el("span", activity, "models"));
+  const active = Object.entries(a.active);
+  if (active.length) {
+    const names = (compact) => active.map(([model, n]) => {
+      const name = compact ? model.replace(/^claude-/, "") : model;
+      return active.length === 1 ? name : n + " × " + name;
+    }).join(", ");
+    const models = el("span", names(true), "models");
+    models.title = names(false);
+    routing.append(models);
+  }
   if (blocked && count)
     routing.append(el("small", blocked + " for new requests", quotaClass || "warn"));
   identity.append(routing);
@@ -798,17 +876,23 @@ function cardHeader({ account: a, state, light, upNext, blocked, count, quotaCla
 
 function draw() {
   drawTabs();
+  const refresh = byId("refresh");
+  if (provider === "statistics") {
+    refresh.textContent = "Refresh statistics";
+    refresh.disabled = false;
+    return;
+  }
   const now = Date.now();
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
-  const refresh = byId("refresh");
   refresh.textContent = provider === "all"
     ? "Refresh all quotas"
     : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
   refresh.disabled = !visible.some((a) => canRefreshQuota(a, now));
   const routes = displayRoutes(rows, now, snapshot.settings, provider);
   drawConnectionLights(routes);
-  const badges = drawForecast(snapshot.forecast, visible, now, snapshot.settings);
+  const badges = drawForecast(snapshot.forecast, visible, now, snapshot.settings,
+    snapshot.usage_history_dropped, snapshot.affinity_preferences, snapshot.binding_restores);
   const activeByModel =
     provider === "all"
       ? snapshot.active_by_model
@@ -905,11 +989,11 @@ function draw() {
       : row?.querySelectorAll("button, summary")[focusIndex];
     target?.focus({ preventScroll: true });
   }
-  drawTimeline(routes.map((r) => r.account));
+  drawTimeline(routes.map((r) => r.account), now);
 }
-function drawTimeline(orderedAccounts) {
+function drawTimeline(orderedAccounts, now) {
   const day = 86400000,
-    today = new Date(),
+    today = new Date(now),
     start = new Date(today);
   start.setHours(0, 0, 0, 0);
   const todayIndex = (start.getDay() + 6) % 7;
@@ -938,11 +1022,12 @@ function drawTimeline(orderedAccounts) {
   for (const a of orderedAccounts) {
     const line = el("div", undefined, "timelineRow"),
       lane = el("div", undefined, "lane");
-    line.append(el("small", label(a)), lane);
+    const name = el("small", label(a), "timelineName");
+    line.append(name, lane);
     function segment(begin, finish, tag, description, cls) {
       const l = x(begin),
         r = x(finish);
-      if (l >= r) return;
+      if (!(l < r)) return;
       const seg = el(tag, undefined, cls);
       seg.style.left = l + "%";
       seg.style.width = r - l + "%";
@@ -950,8 +1035,8 @@ function drawTimeline(orderedAccounts) {
       seg.setAttribute("aria-label", description);
       lane.append(seg);
     }
-    if (a.weekly) {
-      const reset = +new Date(a.weekly.reset);
+    const w = a.weekly, reset = Date.parse(w?.reset);
+    if (reset > now && Date.parse(w.at) <= now) {
       if (a.previous) {
         const old = +new Date(a.previous.reset);
         segment(
@@ -962,14 +1047,30 @@ function drawTimeline(orderedAccounts) {
           "past",
         );
       }
-      segment(
-        reset - 7 * day,
-        reset,
-        "i",
-        (a.weekly.used == null ? "Limit reached" : "Measured: " + pct(100 - a.weekly.used) + " left") +
-          " · Reset " + date(reset),
-      );
-      segment(reset, reset + 7 * day, "b", "Predicted next window");
+      function balance(text, reason, cls) {
+        const status = el("b", text, cls);
+        status.title = reason + " · Reset " + date(reset);
+        name.append(status);
+      }
+      const left = weeklyLimit(a) - w.used;
+      if (w.rejected || w.used >= 100) {
+        balance("0%", "Weekly quota exhausted", "weeklyExhausted");
+      } else if (left <= 0 || a.gate === "limit") {
+        balance("Reserve", "Weekly reserve reached", "warn");
+      } else if (a.disabled || a.requiresSignIn || a.gate === "unknown" || w.used == null) {
+        balance("—", "No usable reading");
+      } else {
+        balance(left < 0.01 ? "<0.01%" : pct(left), "Last measured " + date(w.at));
+        segment(reset - 7 * day, now, "i", "Elapsed in this window", "past");
+        const estimate = a.weekly_estimate;
+        const until = estimate?.unused != null ? reset : Math.min(reset, Date.parse(estimate?.limit_at));
+        if (freshReading(w, now) && Number.isFinite(until)) {
+          segment(now, until, "i", "Estimated weekly quota until " + date(until), "projected");
+        } else {
+          segment(now, reset, "i", "No usage trend · Reset " + date(reset), "unestimated");
+        }
+      }
+      segment(reset, reset + 7 * day, "b", "Next window from " + date(reset));
     }
     const marker = el("em");
     marker.style.left = x(today) + "%";
@@ -979,7 +1080,7 @@ function drawTimeline(orderedAccounts) {
   fragment.append(
     el(
       "small",
-      "Solid: current window · Dashed: forecast · Vertical line: now",
+      "Usable after reserves · Green from now to estimated limit · Dotted if unknown · Dashed after reset",
     ),
   );
   byId("timeline").replaceChildren(fragment);
@@ -1227,6 +1328,7 @@ byId("editForm").onsubmit = (e) => {
   );
 };
 byId("refresh").onclick = async () => {
+  if (provider === "statistics") return usageReport.refresh();
   try {
     await refreshQuotas(provider === "all" ? {} : { provider });
   } catch (e) {
@@ -1269,5 +1371,5 @@ key = rememberedLogin();
 if (key) load();
 else byId("login").hidden = false;
 setInterval(() => {
-  if (!document.hidden) load();
+  if (!document.hidden && provider !== "statistics") load();
 }, 2000);

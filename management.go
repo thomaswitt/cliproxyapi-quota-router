@@ -20,9 +20,11 @@ func managementRegistration() any {
 		"Resources": []map[string]string{
 			{"Path": "/overview", "Menu": "Weekly quotas", "Description": "Connections, activity and weekly limits"},
 			{"Path": "/dashboard.js"}, {"Path": "/dashboard.css"},
+			{"Path": "/statistics.js"}, {"Path": "/pricing.js"},
 		},
 		"Routes": []map[string]string{
 			{"Method": "GET", "Path": management + "/status"},
+			{"Method": "POST", "Path": management + "/statistics"},
 			{"Method": "POST", "Path": management + "/refresh"},
 		},
 	}
@@ -50,6 +52,8 @@ func (r *router) management(raw []byte) (any, error) {
 			resource + "/overview":      {"web/index.html", "text/html; charset=utf-8"},
 			resource + "/dashboard.css": {"web/dashboard.css", "text/css"},
 			resource + "/dashboard.js":  {"web/dashboard.js", "text/javascript"},
+			resource + "/statistics.js": {"web/statistics.js", "text/javascript"},
+			resource + "/pricing.js":    {"web/pricing.js", "text/javascript"},
 		}
 		if asset, ok := files[q.Path]; ok {
 			b, err := assets.ReadFile(asset[0])
@@ -59,6 +63,17 @@ func (r *router) management(raw []byte) (any, error) {
 			b, err := json.Marshal(r.overview(time.Now()))
 			return webResponse(200, "application/json", b), err
 		}
+	}
+	if q.Method == "POST" && q.Path == "/v0/management"+management+"/statistics" {
+		report, err := r.statistics(q.Body, time.Now())
+		if errors.Is(err, errStatisticsRange) {
+			return webResponse(http.StatusBadRequest, "text/plain", []byte("Invalid statistics range")), nil
+		}
+		if err != nil {
+			return webResponse(http.StatusServiceUnavailable, "text/plain", []byte("Could not read usage history")), nil
+		}
+		b, err := json.Marshal(report)
+		return webResponse(200, "application/json", b), err
 	}
 	if q.Method == "POST" && q.Path == "/v0/management"+management+"/refresh" {
 		scope, err := parseRefreshScope(q.Body)

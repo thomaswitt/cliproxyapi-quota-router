@@ -7,6 +7,8 @@
     <title>Weekly quotas · CLIProxyAPI</title>
     <link rel="stylesheet" href="dashboard.css" />
     <script defer src="dashboard.js"></script>
+    <script defer src="pricing.js"></script>
+    <script defer src="statistics.js"></script>
   </head>
   <body>
     <main>
@@ -32,7 +34,14 @@
         <button class="primary">Connect</button>
       </form>
       <section id="dashboard" hidden>
-        <div id="providers" role="tablist" aria-label="Providers"></div>
+        <div id="providers" role="tablist" aria-label="Quota dashboard">
+          <button type="button" id="tab-statistics" role="tab" data-provider="statistics" aria-controls="statisticsPanel" aria-selected="false" tabindex="-1">
+            <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <path d="M3 13V9 M8 13V3 M13 13V6" />
+            </svg>
+            Statistics
+          </button>
+        </div>
         <div id="providerPanel" role="tabpanel" tabindex="0">
           <section class="activity" aria-label="Current activity">
             <div class="activitySummary">
@@ -82,12 +91,76 @@
             <small id="routingHint" hidden></small>
             <small id="routingAdvice" hidden></small>
             <small id="refreshHint" hidden></small>
+            <small>SQLite history keeps quota readings and five-minute usage totals by account and model for 90 days.</small>
             <small>
               Pool estimates average observed usage over the last seven days, including quiet periods, and subtract reserves.
               Claude plan tiers approximate relative capacity. Five-hour limits can interrupt service sooner.
             </small>
             <small id="forecastStorage"></small>
           </section>
+        </div>
+        <div id="statisticsPanel" role="tabpanel" aria-labelledby="tab-statistics" tabindex="0" hidden>
+          <div class="statsHeading">
+            <h2>Usage <span id="statsDates"></span></h2>
+            <div class="segments" role="group" aria-label="Date range" id="statsRange">
+              <button value="today" aria-pressed="true">Today</button>
+              <button value="yesterday">Yesterday</button>
+              <button value="7">7 days</button>
+              <button value="30">30 days</button>
+              <button value="90">90 days</button>
+            </div>
+          </div>
+          <p id="statsNotice" role="status" hidden></p>
+          <div id="statsContent" hidden>
+            <div id="statsUsage">
+              <div id="statsTotals"></div>
+              <section class="statsChart">
+                <div class="statsHeading">
+                  <h3 id="statsChartTitle">Hourly usage</h3>
+                  <div class="segments" role="group" aria-label="Chart metric" id="statsMetric">
+                    <button value="total" aria-pressed="true">Tokens</button>
+                    <button value="attempts">Requests</button>
+                    <button value="cost">API cost</button>
+                  </div>
+                </div>
+                <div id="statsPlot" class="statsPlot"></div>
+                <div id="statsLegend" class="statsLegend"></div>
+              </section>
+              <section>
+                <div class="statsHeading">
+                  <h3>Breakdown</h3>
+                  <div class="segments" role="group" aria-label="Group usage by" id="statsGroup">
+                    <button value="model" aria-pressed="true">Model</button>
+                    <button value="account">Account</button>
+                    <button value="day">Day</button>
+                  </div>
+                </div>
+                <div id="statsTable" class="statsScroll"></div>
+                <small id="statsPricing"></small>
+              </section>
+              <div id="statsDetails"></div>
+            </div>
+            <div id="statsContinuity">
+              <section id="statsBindings" hidden>
+                <h3 id="statsBindingsTitle">Saved bindings <span>Last 60 minutes</span></h3>
+                <div id="statsBindingRows" class="statsScroll"></div>
+                <small id="statsBindingNote"></small>
+              </section>
+              <section id="statsEvents" hidden>
+                <div class="statsHeading">
+                  <h3 id="statsEventTitle"></h3>
+                  <div id="statsEventLegend" class="statsLegend"></div>
+                </div>
+                <div id="statsEventPlot" class="statsPlot"></div>
+                <small id="statsEventNote"></small>
+              </section>
+            </div>
+            <section id="statsQuota">
+              <h3>Weekly quota remaining</h3>
+              <div id="statsQuotaRows"></div>
+            </section>
+            <small id="statsFootnote"></small>
+          </div>
         </div>
       </section>
       <dialog id="editor">

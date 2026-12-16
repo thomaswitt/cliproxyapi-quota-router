@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -17,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.3.0"
+const pluginVersion = "0.4.0-pre1"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -26,13 +27,16 @@ type rule struct {
 	Until *time.Time `json:"override_until,omitempty" yaml:"override_until"`
 }
 type settings struct {
-	Enabled        bool            `yaml:"enabled"`
-	Accounts       map[string]rule `yaml:"accounts"`
-	HistoryPath    string          `yaml:"history_path"`
-	HistoryEnabled bool            `yaml:"history_enabled"`
-	ClaudeRouting  bool            `yaml:"claude_routing"`
-	CodexRouting   bool            `yaml:"codex_routing"`
-	AutoRefresh    bool            `yaml:"auto_refresh"`
+	Enabled                  bool            `yaml:"enabled"`
+	Accounts                 map[string]rule `yaml:"accounts"`
+	HistoryPath              string          `yaml:"history_path"`
+	HistoryEnabled           bool            `yaml:"history_enabled"`
+	ClaudeRouting            bool            `yaml:"claude_routing"`
+	CodexRouting             bool            `yaml:"codex_routing"`
+	RoutingSupported         bool            `yaml:"-"`
+	BindingOutcomesSupported bool            `yaml:"-"`
+	BindingRestoreStart      int64           `yaml:"-"`
+	AutoRefresh              bool            `yaml:"auto_refresh"`
 }
 
 func parseSettings(raw []byte) (settings, error) {
@@ -85,7 +89,10 @@ type hit struct {
 	Model string    `json:"model"`
 	At    time.Time `json:"at"`
 }
-type attempt struct{ ID, Model, chartModel string }
+type attempt struct {
+	ID, Model, chartModel string
+	binding               bindingPoint
+}
 type row struct {
 	account
 	observation
@@ -113,6 +120,8 @@ type router struct {
 	startedAt       time.Time
 	usage           map[string]*accountUsage
 	sessions        map[[32]byte]sessionVisit
+	preferences     map[string]preferenceStats
+	restore         bindingRestore
 	trends          quotaHistory
 	last            map[string]hit
 	lastActive      map[string]time.Time
@@ -135,7 +144,8 @@ func newRouter() *router {
 		seenModels: map[string]int64{},
 		startedAt:  now, usage: map[string]*accountUsage{},
 		sessions: make(map[[32]byte]sessionVisit), trends: newQuotaHistory(),
-		history: newActivityHistory(now), wake: make(chan struct{}, 1),
+		preferences: make(map[string]preferenceStats),
+		history:     newActivityHistory(now), wake: make(chan struct{}, 1),
 		providerHistory: map[string]*activityHistory{
 			"claude": newActivityHistory(now), "codex": newActivityHistory(now),
 		},
@@ -144,6 +154,7 @@ func newRouter() *router {
 func (r *router) configure(s settings) {
 	r.lifecycle.Lock()
 	defer r.lifecycle.Unlock()
+	r.prepareRestore(s)
 	r.applySettings(s)
 	if !s.Enabled {
 		r.stopWorker()
@@ -525,6 +536,7 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 		all.add(running.chartModel, 1)
 	}
 	r.inventory = inventory
+	r.trends.usage.resolve(inventory)
 	for provider, history := range r.providerHistory {
 		history.record(now, levels[provider])
 	}
@@ -578,14 +590,25 @@ func (r *router) setAttempt(requestID string, next attempt, now time.Time) {
 }
 
 func (r *router) intercept(requestID, id, model string, now time.Time) any {
+	return r.interceptWithBinding(requestID, id, model, bindingMetadata{}, now)
+}
+
+func (r *router) interceptWithBinding(requestID, id, model string, meta bindingMetadata, now time.Time) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	policy := r.config.Accounts[id]
 	gate, override := decision(policy, r.readings[id].Current, now)
+	point := r.bindingForAttempt(meta, id, now)
+	if previous := r.active[requestID]; previous.ID != id && !point.At.IsZero() && previous.binding.Key == point.Key {
+		// The host has moved to another bound candidate. A later successful
+		// completion will replace this invalidation with the new mapping.
+		r.saveBinding(previous.binding, false)
+	}
 	if gate == "" {
-		r.setAttempt(requestID, attempt{ID: id, Model: model}, now)
+		r.setAttempt(requestID, attempt{ID: id, Model: model, binding: point}, now)
 		return struct{}{}
 	}
+	r.saveBinding(point, false)
 	r.setAttempt(requestID, attempt{}, now)
 	status := http.StatusTooManyRequests
 	msg := "This connection has reached its weekly reserve."
@@ -603,7 +626,8 @@ func (r *router) overview(now time.Time) any {
 	defer r.mu.RUnlock()
 	rows := make([]row, 0, len(r.inventory))
 	for id, a := range r.inventory {
-		rr := row{account: a, observation: r.readings[id], Policy: r.config.Accounts[id], Active: map[string]int{}}
+		rr := r.forecastRowLocked(a, now)
+		rr.Active = map[string]int{}
 		if !r.config.AutoRefresh || a.Disabled {
 			rr.NextAutoRefresh = time.Time{}
 		}
@@ -611,8 +635,6 @@ func (r *router) overview(now time.Time) any {
 		rr.LastActiveAt = r.lastActive[id]
 		rr.Fresh = rr.Current.fresh(now)
 		rr.FiveHourFresh = rr.FiveHour != nil && now.Before(rr.FiveHour.At.Add(sampleTTL)) && now.Before(rr.FiveHour.Reset)
-		rr.Gate, rr.Override = decision(rr.Policy, rr.Current, now)
-		rr.Forecast = r.trends.forecast(rr, now)
 		for _, running := range r.active {
 			if running.ID == id {
 				rr.Active[running.Model]++
@@ -646,19 +668,25 @@ func (r *router) overview(now time.Time) any {
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
 		"settings": map[string]bool{
-			"history_enabled":   r.config.HistoryEnabled,
-			"auto_refresh":      r.config.AutoRefresh,
-			"claude_routing":    r.config.ClaudeRouting,
-			"codex_routing":     r.config.CodexRouting,
-			"routing_supported": false,
+			"history_enabled":            r.config.HistoryEnabled,
+			"auto_refresh":               r.config.AutoRefresh,
+			"claude_routing":             r.config.ClaudeRouting,
+			"codex_routing":              r.config.CodexRouting,
+			"routing_supported":          r.config.RoutingSupported,
+			"binding_outcomes_supported": r.config.BindingOutcomesSupported,
+			"binding_restore_supported":  r.config.BindingRestoreStart > 0,
 		},
-		"forecast":                  summarizeForecast(rows, r.trends.storage, now),
-		"history_by_provider":       providerHistory,
-		"history_by_model":          models,
-		"history_by_provider_model": providerModels,
-		"active_by_model":           r.history.current.models,
-		"active_by_provider_model":  activeModels,
-		"usage_seconds":             min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
+		"binding_restores":            maps.Clone(r.restore.matches),
+		"binding_restore_load_failed": r.restore.failed,
+		"affinity_preferences":        maps.Clone(r.preferences),
+		"forecast":                    summarizeForecast(rows, r.trends.storage, now),
+		"usage_history_dropped":       r.trends.usage.dropped,
+		"history_by_provider":         providerHistory,
+		"history_by_model":            models,
+		"history_by_provider_model":   providerModels,
+		"active_by_model":             r.history.current.models,
+		"active_by_provider_model":    activeModels,
+		"usage_seconds":               min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
 	}
 }
 func decode(raw []byte, v any) error {
@@ -671,8 +699,11 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 	switch method {
 	case "plugin.register", "plugin.reconfigure":
 		var req struct {
-			Config []byte `json:"config_yaml"`
-			Schema int    `json:"schema_version"`
+			Config             []byte `json:"config_yaml"`
+			Schema             int    `json:"schema_version"`
+			AffinityPreference bool   `json:"affinity_preference_supported"`
+			Restore            bool   `json:"binding_restore_supported"`
+			Started            int64  `json:"binding_restore_started_ns"`
 		}
 		if err := decode(raw, &req); err != nil {
 			return nil, err
@@ -684,14 +715,30 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The local prototype used a separate opt-in before upstream schema 14.
+		advisor := req.Schema >= 14
+		legacy := !advisor && req.AffinityPreference
+		schema := 12
+		if advisor {
+			schema = min(req.Schema, 15)
+		}
+		cfg.RoutingSupported = advisor || legacy
+		cfg.BindingOutcomesSupported = schema >= 15
+		if req.Restore && req.Started > 0 && advisor {
+			cfg.BindingRestoreStart = req.Started
+		}
 		r.configure(cfg)
 		return map[string]any{
-			"schema_version": 12,
+			"schema_version": schema,
 			"metadata": map[string]string{
 				"Name": pluginID, "Version": pluginVersion, "Author": "Thomas Witt",
 				"GitHubRepository": "https://github.com/thomaswitt/cliproxyapi-quota-router",
 			},
 			"capabilities": map[string]bool{
+				"session_binding_advisor":              advisor,
+				"session_binding_outcome_observer":     cfg.BindingOutcomesSupported,
+				"binding_restore":                      cfg.BindingRestoreStart > 0,
+				"affinity_preference":                  legacy,
 				"request_interceptor":                  true,
 				"request_interceptor_omit_body_before": true,
 				"request_interceptor_omit_body_after":  true,
@@ -701,6 +748,24 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 				"model_provider":                       true,
 			},
 		}, nil
+	case "session_binding.restore":
+		var req bindingRestoreRequest
+		if err := decode(raw, &req); err != nil {
+			return affinityReply{}, nil
+		}
+		return r.restoreBinding(req, time.Now()), nil
+	case "scheduler.pick":
+		var req struct{ Candidates []affinityCandidate }
+		if err := decode(raw, &req); err != nil {
+			return affinityReply{}, nil
+		}
+		return r.preferBinding(req.Candidates, time.Now()), nil
+	case "session_binding.outcome":
+		var event struct{ Provider, Result string }
+		if err := decode(raw, &event); err != nil {
+			return nil, err
+		}
+		r.recordBindingOutcome(event.Provider, event.Result)
 	case "model.static":
 		// In schema 12, this callback supplies host settings at startup and on reload.
 		// An empty model response leaves the host's provider catalogs untouched.
@@ -729,9 +794,8 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 	case "request.intercept_after":
 		var req struct {
 			RequestID, Model, RequestedModel string
-			Metadata                         struct {
-				ID string `json:"selected_auth_id"`
-			}
+			Metadata                         bindingMetadata
+			CallerScope                      string
 		}
 		if err := decode(raw, &req); err != nil {
 			return nil, err
@@ -739,13 +803,31 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		if req.RequestedModel != "" {
 			req.Model = req.RequestedModel
 		}
-		return r.intercept(req.RequestID, req.Metadata.ID, req.Model, time.Now()), nil
+		if req.Metadata.Scope == "" {
+			req.Metadata.Scope = req.CallerScope
+		}
+		return r.interceptWithBinding(req.RequestID, req.Metadata.ID, req.Model, req.Metadata, time.Now()), nil
 	case "request.complete":
-		var req struct{ RequestID string }
+		var req struct {
+			RequestID, Outcome string
+			StatusCode         int
+		}
 		if err := decode(raw, &req); err != nil {
 			return nil, err
 		}
 		r.mu.Lock()
+		a := r.active[req.RequestID]
+		if req.Outcome == "succeeded" {
+			r.saveBinding(a.binding, true)
+			if a.binding.Restored && r.restore.matches != nil {
+				r.restore.matches[a.binding.restoreProvider]++
+				if r.config.saveBindings() && !a.binding.At.Before(r.trends.resumedAt) {
+					r.trends.usage.recordRestore(a.binding.Account, time.Now())
+				}
+			}
+		} else if req.Outcome == "rejected" || req.Outcome == "failed" && (req.StatusCode == 401 || req.StatusCode == 403 || req.StatusCode == 429) {
+			r.saveBinding(a.binding, false)
+		}
 		r.setAttempt(req.RequestID, attempt{}, time.Now())
 		r.mu.Unlock()
 	case "usage.handle":

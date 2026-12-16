@@ -1,0 +1,2 @@
+# A unified diff prefixes unchanged Go lines (including empty ones) with a space.
+*.patch whitespace=-blank-at-eol,-space-before-tab

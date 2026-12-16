@@ -17,15 +17,16 @@ const (
 
 // Field names match CLIProxyAPI's pluginapi.UsageRecord. Durations are nanoseconds.
 type usageRecord struct {
-	RequestID, AuthID, Model   string
-	SessionID, ParentSessionID string
-	ResponseHeaders            http.Header
-	Generate, Failed, Stream   bool
-	RequestedAt                time.Time
-	Latency, TTFT              time.Duration
-	Detail                     struct {
+	RequestID, AuthID, Model, ResponseModel string
+	SessionID, ParentSessionID              string
+	ResponseHeaders                         http.Header
+	Generate, Failed, Stream                bool
+	RequestedAt                             time.Time
+	Latency, TTFT                           time.Duration
+	Detail                                  struct {
 		InputTokens, OutputTokens, CachedTokens, ReasoningTokens int64
-		CacheReadTokens, CacheCreationTokens                     int64
+		CacheReadTokens, CacheCreationTokens, TotalTokens        int64
+		CacheCreation5mTokens, CacheCreation1hTokens             *int64
 	}
 }
 
@@ -102,7 +103,7 @@ func (a *accountUsage) modelKey(model string, second, oldest int64) string {
 	return model
 }
 
-func (a *accountUsage) add(u usageRecord, second, oldest int64) *usageBucket {
+func (a *accountUsage) add(u usageRecord, second, oldest int64) (*usageBucket, usageEvent) {
 	slot := &a.buckets[second%usageWindowSeconds]
 	if *slot == nil || (*slot).second != second {
 		*slot = &usageBucket{second: second, models: make(map[string]outcomes)}
@@ -112,7 +113,7 @@ func (a *accountUsage) add(u usageRecord, second, oldest int64) *usageBucket {
 	// Bound duplicate detection for a replay of an already delivered usage callback.
 	if u.RequestID != "" && len(u.RequestID) <= 64 {
 		if _, exists := b.seen[u.RequestID]; exists {
-			return nil
+			return nil, usageEvent{}
 		}
 		if b.seen == nil {
 			b.seen = make(map[string]struct{})
@@ -122,25 +123,21 @@ func (a *accountUsage) add(u usageRecord, second, oldest int64) *usageBucket {
 		}
 	}
 	model := a.modelKey(u.Model, second, oldest)
+	event := u.event()
+	t := &event.Totals
 	counts := b.models[model]
-	if u.Failed {
-		counts.Failed++
-	} else {
-		counts.Success++
-	}
+	counts.Failed += t.Failed
+	counts.Success += t.Success
 	b.models[model] = counts
-	b.tokens.add(tokenCounts{u.Detail.InputTokens, u.Detail.OutputTokens, u.Detail.CachedTokens, u.Detail.ReasoningTokens})
-	b.cacheActivity.add(cacheActivity{Read: u.Detail.CacheReadTokens, Created: u.Detail.CacheCreationTokens})
-	if u.Stream && !u.Failed && u.TTFT > 0 {
+	b.tokens.add(tokenCounts{t.Input, t.Output, t.Cached, t.Reasoning})
+	b.cacheActivity.add(cacheActivity{Read: t.CacheRead, Created: t.CacheCreation})
+	if event.TTFTBin >= 0 {
 		if b.ttft == nil {
 			b.ttft = make(map[int]int64)
 		}
-		// 16 bins per doubling, with a 1 ms floor. time.Duration bounds the indices.
-		ms := float64(u.TTFT) / float64(time.Millisecond)
-		bin := max(0, int(math.Ceil(16*math.Log2(ms))))
-		b.ttft[bin]++
+		b.ttft[event.TTFTBin]++
 	}
-	return b
+	return b, event
 }
 
 func (a *accountUsage) stats(now time.Time) usageStats {
@@ -199,8 +196,15 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	at := u.RequestedAt.Add(u.Latency)
+	if u.RequestedAt.IsZero() || u.Latency < 0 || at.After(now) {
+		at = now
+	}
 	a, monitored := r.inventory[u.AuthID]
 	if !monitored {
+		if u.Generate && !r.inventoryReady {
+			r.enqueueUsage(account{ID: u.AuthID}, u.historyModel(), u.RequestID, at, now, u.event())
+		}
 		return
 	}
 	if windows := responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now); windows.Weekly != nil || windows.FiveHour != nil {
@@ -215,15 +219,14 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if !u.Generate {
 		return
 	}
-	at := u.RequestedAt.Add(u.Latency)
-	if u.RequestedAt.IsZero() || u.Latency < 0 || at.After(now) {
-		at = now
-	}
 	if !u.Failed && at.After(r.last[u.AuthID].At) {
 		r.last[u.AuthID] = hit{u.Model, at}
 	}
 	oldest := now.Unix() - usageWindowSeconds + 1
-	if at.Before(r.startedAt) || at.Unix() < oldest {
+	if at.Unix() < oldest || at.Before(r.startedAt) {
+		// The host can deliver queued attempts after a reload. Only the
+		// persistent history can recognize an attempt from the previous run.
+		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, u.event())
 		return
 	}
 	perAccount := r.usage[u.AuthID]
@@ -231,22 +234,25 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		perAccount = &accountUsage{}
 		r.usage[u.AuthID] = perAccount
 	}
-	if b := perAccount.add(u, at.Unix(), oldest); b != nil {
-		r.trackSession(b, a.Provider, u, at)
+	if b, event := perAccount.add(u, at.Unix(), oldest); b != nil {
+		r.trackSession(b, &event.Totals, a.Provider, u, at)
+		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, event)
 	}
 }
 
 type cacheActivity struct {
-	Read     int64 `json:"cache_read_tokens"`
-	Created  int64 `json:"cache_creation_tokens"`
-	Tracked  int64 `json:"tracked_requests"`
-	Switches int64 `json:"session_switches"`
+	Read          int64 `json:"cache_read_tokens"`
+	Created       int64 `json:"cache_creation_tokens"`
+	Tracked       int64 `json:"tracked_requests"`
+	Continuations int64 `json:"continuations"`
+	Switches      int64 `json:"session_switches"`
 }
 
 func (c *cacheActivity) add(other cacheActivity) {
 	c.Read += min(max(other.Read, 0), math.MaxInt64-c.Read)
 	c.Created += min(max(other.Created, 0), math.MaxInt64-c.Created)
 	c.Tracked += other.Tracked
+	c.Continuations += other.Continuations
 	c.Switches += other.Switches
 }
 
@@ -257,7 +263,7 @@ type sessionVisit struct {
 
 // Compare successful starts, not completion order. A long stream may finish
 // after its successor. Separate child sessions must not look like switches.
-func (r *router) trackSession(b *usageBucket, provider string, u usageRecord, completed time.Time) {
+func (r *router) trackSession(b *usageBucket, totals *usageTotals, provider string, u usageRecord, completed time.Time) {
 	if u.Failed || u.Model == "" || strings.TrimSpace(u.SessionID) == "" || len(u.SessionID) > 1024 {
 		return
 	}
@@ -274,8 +280,22 @@ func (r *router) trackSession(b *usageBucket, provider string, u usageRecord, co
 		return
 	}
 	b.Tracked++
-	if known && at.Sub(last.at) < time.Hour && last.account != u.AuthID {
+	r.sessions[key] = sessionVisit{u.AuthID, at}
+	totals.Tracked = 1
+	if !known || at.Sub(last.at) >= time.Hour {
+		return
+	}
+	b.Continuations++
+	if last.account != u.AuthID {
 		b.Switches++
 	}
-	r.sessions[key] = sessionVisit{u.AuthID, at}
+	// Live statistics continue during a pause. Historical comparisons must
+	// start with two attempts from the same uninterrupted recording period.
+	if !last.at.Before(r.trends.resumedAt) {
+		totals.Continuations = 1
+		if last.account != u.AuthID {
+			totals.Switches = 1
+			totals.SwitchCacheCreation = totals.CacheCreation
+		}
+	}
 }

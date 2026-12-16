@@ -1,0 +1,217 @@
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+function setup(fetch) {
+  const elements = {};
+  function element() {
+    const node = {
+      children: [], style: { setProperty(k, v) { this[k] = v; } },
+      classList: { add(name) { node.className = [node.className, name].filter(Boolean).join(" "); } },
+      setAttribute(k, v) { this[k] = v; },
+      removeAttribute(k) { delete this[k]; },
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+    };
+    for (const create of ["createTHead", "createTBody", "createTFoot", "insertRow"]) {
+      node[create] = () => {
+        const child = element();
+        node.append(child);
+        return child;
+      };
+    }
+    return node;
+  }
+  const ui = vm.createContext({
+    AbortController, fetch, setTimeout, clearTimeout, setInterval() {}, localStorage: { getItem() {} },
+    document: { getElementById: id => elements[id] ??= element(), createElement: element },
+  });
+  for (const file of ["dashboard", "pricing", "statistics"])
+    vm.runInContext(readFileSync(path.join(__dirname, "../web/" + file + ".js"), "utf8"), ui);
+  return { ui, elements };
+}
+
+test("hourly and daily slots follow local days across both clock changes", () => {
+  const tz = process.env.TZ;
+  try {
+    process.env.TZ = "Europe/Berlin";
+    const { ui } = setup();
+    const march = new Date(2026, 2, 29, 15);
+    const october = new Date(2026, 9, 25, 16);
+    assert.equal(ui.statisticsEdges("today", march).length, 24);
+    assert.equal(ui.statisticsEdges("today", october).length, 26);
+    assert.deepEqual(ui.statisticsEdges("yesterday", new Date(2026, 2, 30)), ui.statisticsEdges("today", march));
+    for (const days of [7, 30, 90]) {
+      const edges = ui.statisticsEdges(String(days), october);
+      assert.equal(edges.length, days + 1);
+      assert.equal(edges.at(-1) - edges[0], days * 86400 + 3600);
+      assert.ok(edges.every(d => new Date(d * 1000).getHours() === 0));
+    }
+  } finally {
+    if (tz === undefined) delete process.env.TZ;
+    else process.env.TZ = tz;
+  }
+});
+
+const base = {
+  slot: 0, success: 1, failed: 0, missing_tokens: 0, provider: "claude", model: "claude-opus-5-5",
+  input_tokens: 20, output_tokens: 5, cache_read_tokens: 80, cache_creation_tokens: 10,
+  cache_creation_5m_tokens: 6, cache_creation_1h_tokens: 4, reasoning_tokens: 2,
+  total_tokens: 115, session_switches: 1, continuations: 1, switch_cache_creation_tokens: 10,
+};
+
+test("model and account totals preserve raw totals, cache categories and pricing coverage", () => {
+  const { ui } = setup();
+  const sum = ui.usageTotals([
+    base,
+    { ...base, provider: "codex", model: "gpt-6.2-astra", input_tokens: 110 },
+    { ...base, model: "unpriced", success: 1, failed: 1, missing_tokens: 1 },
+  ]);
+  assert.equal(sum.total, 345);
+  assert.equal(sum.input, 60);
+  assert.equal(sum.read, 240);
+  assert.equal(sum.write, 30);
+  assert.equal(sum.attempts, 4);
+  assert.equal(sum.priced, 2);
+  assert.equal(sum.unknown, 1);
+  assert.equal(sum.missing, 1);
+  assert.equal(sum.switchWrites, 30);
+  assert.equal(sum.cost, (80 + 100 + 16 + 30 + 32) / 1e6 + (160 + 200 + 32 + 60 + 80) / 1e6);
+  const mixed = ui.usageTotals([{ ...base, success: 2, total_tokens: 120, unitemized: 1 }]);
+  assert.equal(mixed.priced, 1);
+  assert.equal(mixed.missing, 1);
+  assert.equal(mixed.total, 120);
+});
+
+test("usage gaps differ from idle and future hours, allowing for the writer heartbeat", () => {
+  const { ui } = setup();
+  const coverage = ui.statisticsCoverage([0, 3600, 7200, 10800, 14400, 18000],
+    [[0, 3000], [3500, 3600], [7200, 12600]], 12625);
+  assert.deepEqual([...coverage], ["partial", "missing", "full", "full", "future"]);
+});
+
+test("a timeout releases the pending statistics read for the next refresh", async () => {
+  let expires;
+  const { ui, elements } = setup((_url, options) => new Promise((_resolve, reject) => {
+    options.signal.addEventListener("abort", () => reject(new Error("aborted")));
+  }));
+  ui.setTimeout = fn => { expires = fn; };
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const read = report.refresh();
+  expires();
+  await read;
+  assert.match(elements.statsNotice.textContent, /timed out/);
+  assert.equal(elements.statisticsPanel["aria-busy"], undefined);
+});
+
+test("P95 uses merged bin counts with a 20-sample minimum", () => {
+  const { ui } = setup();
+  const timing = [{ bin: 16, ttft: 19, latency: 18 }, { bin: 64, ttft: 0, latency: 2 }];
+  assert.equal(ui.usagePercentile(timing, "ttft").ms, null);
+  assert.equal(ui.usagePercentile(timing, "latency").ms, 16);
+  timing[1].ttft = 1;
+  assert.equal(ui.usagePercentile(timing, "ttft").ms, 2);
+});
+
+test("statistics only load on demand and a stale response cannot replace a newer range", async () => {
+  const calls = [];
+  const { ui, elements } = setup((url, options) => new Promise(resolve => {
+    calls.push({ url, options, finish: data => resolve({ ok: true, json: () => data }) });
+  }));
+  const report = vm.runInContext('key = "fixture"; usageReport', ui);
+  await report.refresh();
+  assert.equal(calls.length, 0);
+  vm.runInContext('provider = "statistics"', ui);
+  const old = report.refresh();
+  const current = report.refresh();
+  assert.equal(calls[0].options.signal.aborted, true);
+  assert.equal(calls[1].url, "/v0/management/plugins/weekly-quota-router/statistics");
+  assert.equal(calls[1].options.method, "POST");
+  assert.ok(JSON.parse(calls[1].options.body).edges.length >= 24);
+  const empty = { usage: [], quota: [], timing: [], enabled: false, available: true };
+  calls[1].finish(empty);
+  await current;
+  calls[0].finish({ ...empty, enabled: true });
+  await old;
+  assert.match(elements.statsNotice.textContent, /paused/);
+  assert.equal(elements.statsUsage.hidden, true);
+  assert.equal(elements.statsQuota.hidden, true);
+  assert.equal(elements.statsEvents.hidden, true);
+  assert.equal(elements.statsBindings.hidden, true);
+  assert.equal(elements.statisticsPanel["aria-busy"], undefined);
+  const last = report.refresh();
+  report.close();
+  assert.equal(calls[2].options.signal.aborted, true);
+  calls[2].finish(empty);
+  await last;
+  assert.equal(elements.statsContent.hidden, true);
+});
+
+test("saved bindings stay visible without usage and distinguish unsupported restores from zero", async () => {
+  const now = new Date(2026, 11, 16, 11, 24).getTime() / 1000;
+  const data = {
+    usage: [], quota: [], timing: [], enabled: false, available: true, restore_supported: true,
+    bindings: [
+      { account: "A", saved: 5, restored: 2, last_used: now },
+      { account: "B", saved: 7, restored: 0, last_used: now - 60 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(elements.statsNotice.textContent, /paused/);
+  assert.equal(elements.statsUsage.hidden, true);
+  assert.equal(elements.statsBindings.hidden, false);
+  const row = (section, index) => elements.statsBindingRows.children[0].children[section]
+    .children[index].children.map(cell => cell.textContent);
+  assert.deepEqual(row(1, 1), ["B", "7", "0", "2026-12-16 11:23"]);
+  assert.deepEqual(row(2, 0), ["Total", "12", "2", "2026-12-16 11:24"]);
+  data.restore_supported = false;
+  await report.refresh();
+  assert.equal(row(1, 0)[2], "—");
+  assert.equal(row(2, 0)[2], "—");
+  data.bindings = [];
+  await report.refresh();
+  assert.equal(elements.statsBindingRows.children.length, 0);
+  assert.match(elements.statsBindingNote.textContent, /No bindings/);
+});
+
+test("binding events combine accounts by slot and preserve earlier restores across an upgrade", async () => {
+  const data = {
+    usage: [], quota: [], timing: [], enabled: true, available: true,
+    restores: [{ slot: 0, restored: 2 }, { slot: 0, restored: 3 }, { slot: 1, restored: 1 }],
+    restore_since: Math.floor(new Date().setHours(13, 0, 0, 0) / 1000),
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsEvents.hidden, false);
+  assert.match(elements.statsEventNote.textContent, /may be incomplete/);
+  const totals = () => elements.statsEventLegend.children.map(item => item.children[0].textContent);
+  assert.deepEqual(totals(), ["6", "0"]);
+  const columns = () => elements.statsEventPlot.children[1].children;
+  assert.match(columns()[0]["aria-label"], /Restores · 5/);
+  assert.equal(columns()[0]["aria-label"], columns()[0]["data-hint"]);
+  assert.equal(columns()[0].tabIndex, 0);
+  const btn = { value: "7", getAttribute() {} };
+  elements.statsRange.onclick({ target: { closest: () => btn } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(columns().length, 7);
+  assert.equal(elements.statsEventTitle.textContent, "Daily binding events");
+  data.usage = [{ ...base, failed: 1 }, { ...base, success: 2, failed: 2, session_switches: 2, continuations: 2 }];
+  data.quota = [{ account: "A", slot: 0, used: 100, at: data.restore_since, reset: data.restore_since + 3600 }];
+  await report.refresh();
+  assert.doesNotMatch(elements.statsNotice.textContent, /Could not load/);
+  assert.match(columns()[0]["aria-label"], /Account switches · 3/);
+  assert.deepEqual(totals(), ["6", "3"]);
+  assert.equal(elements.statsTotals.children[1].children[2].className, "metric-bad");
+  assert.equal(elements.statsQuotaRows.children[0].children[2].className, "metric-bad");
+  data.usage = [{ ...base, session_switches: 0 }];
+  data.restores = [];
+  data.restore_since = 0;
+  await report.refresh();
+  assert.deepEqual(totals(), ["—", "0"]);
+  assert.match(elements.statsEventPlot.children[0].textContent, /No binding events/);
+});
