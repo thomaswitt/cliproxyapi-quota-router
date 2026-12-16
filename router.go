@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.4.0-pre3"
+const pluginVersion = "0.4.0-pre4"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -73,17 +73,23 @@ type account struct {
 	Models      []string  `json:"models"`
 }
 type observation struct {
-	Current          *sample        `json:"sample"`
-	WeeklyAbsentAt   time.Time      `json:"weekly_absent_at,omitzero"`
-	FiveHour         *sessionSample `json:"five_hour"`
-	FiveHourSource   string         `json:"five_hour_source,omitempty"`
-	FiveHourAbsentAt time.Time      `json:"five_hour_absent_at,omitzero"`
-	Previous         *sample        `json:"previous,omitempty"`
-	Error            string         `json:"error,omitempty"`
-	SampleSource     string         `json:"sample_source,omitempty"`
-	RefreshAfter     time.Time      `json:"refresh_after,omitzero"`
-	NextAutoRefresh  time.Time      `json:"next_auto_refresh,omitzero"`
-	Refreshing       bool           `json:"refreshing,omitempty"`
+	WeeklyBlockedUntil  time.Time `json:"weekly_blocked_until,omitzero"`
+	nextPlanRead        time.Time
+	Plan                quotaPlan      `json:"plan,omitzero"`
+	LastCheckSuccess    time.Time      `json:"last_check_success,omitzero"`
+	LastCheckError      time.Time      `json:"last_check_error,omitzero"`
+	LastCheckErrorClass string         `json:"last_check_error_class,omitempty"`
+	Current             *sample        `json:"sample"`
+	WeeklyAbsentAt      time.Time      `json:"weekly_absent_at,omitzero"`
+	FiveHour            *sessionSample `json:"five_hour"`
+	FiveHourSource      string         `json:"five_hour_source,omitempty"`
+	FiveHourAbsentAt    time.Time      `json:"five_hour_absent_at,omitzero"`
+	Previous            *sample        `json:"previous,omitempty"`
+	Error               string         `json:"error,omitempty"`
+	SampleSource        string         `json:"sample_source,omitempty"`
+	RefreshAfter        time.Time      `json:"refresh_after,omitzero"`
+	NextAutoRefresh     time.Time      `json:"next_auto_refresh,omitzero"`
+	Refreshing          bool           `json:"refreshing,omitempty"`
 }
 type hit struct {
 	Model string    `json:"model"`
@@ -291,6 +297,7 @@ func (r *router) scanInventory() {
 		models[it.ID] = it.Models
 	}
 	now := time.Now()
+	plans := r.readPlans(list.Files, now)
 	inventory := map[string]account{}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -307,6 +314,13 @@ func (r *router) scanInventory() {
 		inventory[a.ID] = a
 	}
 	r.replaceInventory(inventory, now)
+	for id, plan := range plans {
+		o := r.readings[id]
+		o.Plan = plan
+		o.nextPlanRead = now.Add(time.Hour)
+		r.readings[id] = o
+		r.noteQuotaState(inventory[id], o, now)
+	}
 	for id := range r.readings {
 		a, exists := inventory[id]
 		if !exists || a.Disabled {
@@ -405,6 +419,7 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		r.observeQuota(id, r.readings[id], o)
 	}
 	if err != nil {
+		o.LastCheckError, o.LastCheckErrorClass = now.UTC(), quotaCheckFailure(err)
 		o.Error = err.Error()
 		// Absence of the weekly window supersedes an older successful reading.
 		if errors.Is(err, noWindow) && !now.Before(o.WeeklyAbsentAt) && (o.Current == nil || !now.Before(o.Current.At)) {
@@ -414,13 +429,22 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		if errors.As(err, &backoff) && backoff.delay > manualRefreshInterval {
 			o.RefreshAfter = now.Add(backoff.delay)
 		}
+	} else {
+		o.LastCheckSuccess = now.UTC()
 	}
 	o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
 	r.readings[id] = o
+	if a, ok := r.inventory[id]; ok {
+		r.noteQuotaState(a, o, now)
+	}
 }
 
 func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
+	if windows.Plan != nil {
+		o.Plan = *windows.Plan
+	}
 	if windows.Weekly != nil && windows.Weekly.At.After(o.WeeklyAbsentAt) && newerSample(o.Current, windows.Weekly) {
+		o.WeeklyBlockedUntil = time.Time{}
 		if o.Current != nil && !sameWindow(o.Current.Reset, windows.Weekly.Reset, windows.Weekly.At) {
 			o.Previous = o.Current
 		}
@@ -508,6 +532,10 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	for id := range r.inventory {
 		if _, exists := inventory[id]; !exists {
 			key := accountKey(r.inventory[id])
+			if r.config.HistoryEnabled && r.config.HistoryPath != "" {
+				r.trends.states.put(quotaState{key: key, provider: r.inventory[id].Provider, at: now.UnixNano(), availability: "removed"})
+				delete(r.trends.states.latest, key)
+			}
 			delete(r.trends.series, seriesKey{key, "weekly"})
 			delete(r.trends.series, seriesKey{key, "five_hour"})
 			delete(r.usage, id)
@@ -537,6 +565,10 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 		all.add(running.chartModel, 1)
 	}
 	r.inventory = inventory
+	for _, a := range inventory {
+		r.recoverQuotaState(a, now)
+	}
+	r.noteInventoryStates(now)
 	r.trends.usage.resolve(inventory)
 	for provider, history := range r.providerHistory {
 		history.record(now, levels[provider])

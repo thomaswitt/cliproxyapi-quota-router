@@ -41,10 +41,12 @@ func sameWindow(a, b, at time.Time) bool {
 }
 
 type credential struct {
-	AccessToken string `json:"access_token"`
-	AccountID   string `json:"account_id"`
-	IDToken     string `json:"id_token"`
-	Proxy       string `json:"proxy_url"`
+	OrganizationType string `json:"organization_type"`
+	RateLimitTier    string `json:"rate_limit_tier"`
+	AccessToken      string `json:"access_token"`
+	AccountID        string `json:"account_id"`
+	IDToken          string `json:"id_token"`
+	Proxy            string `json:"proxy_url"`
 }
 
 // A rejected session can carry its reset deadline without reporting a percentage.
@@ -63,6 +65,7 @@ func measuredSession(s *sample) *sessionSample {
 }
 
 type quotaWindows struct {
+	Plan             *quotaPlan
 	Weekly           *sample
 	FiveHour         *sessionSample
 	FiveHourAbsentAt time.Time // Only a full quota response can establish absence.
@@ -192,7 +195,15 @@ func fetchQuota(ctx context.Context, a refreshJob, hostProxy string) (*quotaWind
 	if err := hostCall("host.auth.get", map[string]string{"auth_index": a.Index}, &stored); err != nil {
 		return nil, err
 	}
-	return readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider), hostProxy, a.source)
+	windows, err := readProvider(ctx, a.Provider, stored.JSON, quotaURL(a.Provider), hostProxy, a.source)
+	if a.Provider == "claude" {
+		if windows == nil {
+			windows = &quotaWindows{}
+		}
+		plan := claudeQuotaPlan(stored.JSON.OrganizationType, stored.JSON.RateLimitTier)
+		windows.Plan = &plan
+	}
+	return windows, err
 }
 
 func workspaceID(c credential) string {

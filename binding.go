@@ -168,6 +168,7 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 		} else if r.inventoryReady {
 			break
 		}
+		r.recoverQuotaState(a, now)
 		row := r.forecastRowLocked(a, now)
 		if !row.canStart(now) {
 			reason = "blocked"

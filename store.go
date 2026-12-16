@@ -100,7 +100,7 @@ func initHistorySchema(db *sql.DB) error {
 		observed_ns INTEGER NOT NULL CHECK(observed_ns < reset_ns),
 		used REAL NOT NULL CHECK(used BETWEEN 0 AND 100),
 		PRIMARY KEY(bucket, account, window, reset_ns)
-	) WITHOUT ROWID;` + usageSchema + bindingSchema + routingSchema + visitSchema)
+	) WITHOUT ROWID;` + usageSchema + bindingSchema + routingSchema + visitSchema + quotaStateSchema + forecastSchema)
 	if err != nil {
 		return err
 	}
@@ -148,11 +148,18 @@ func historyBucket(at time.Time) int64 {
 }
 
 func (s *historyStore) save(points []quotaPoint, now time.Time) error {
+	return s.saveSnapshot(points, nil, now)
+}
+
+func (s *historyStore) saveSnapshot(points []quotaPoint, states map[stateKey]quotaState, now time.Time) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := saveQuotaStates(tx, states, now); err != nil {
+		return err
+	}
 	before := now.Add(-storeRetention)
 	if _, err := tx.Exec("DELETE FROM quota_history WHERE bucket <= ? AND observed_ns < ?", historyBucket(before), before.UnixNano()); err != nil {
 		return err

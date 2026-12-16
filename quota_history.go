@@ -29,6 +29,7 @@ type pointKey struct {
 const maxPendingPoints = 4096
 
 type quotaHistory struct {
+	states    quotaStateLog
 	series    map[seriesKey][]quotaPoint
 	pending   map[pointKey]quotaPoint
 	usage     usageHistory
@@ -48,6 +49,10 @@ func accountKey(a account) string {
 // Configuration changes are serialized by lifecycle. Stop only the database
 // worker on a history toggle. A pause must never interrupt the inventory loop.
 func (r *router) applySettings(s settings) {
+	var startup map[string]quotaState
+	if s.Enabled && s.HistoryEnabled && s.HistoryPath != "" && r.config.HistoryPath == "" {
+		startup = loadQuotaStates(s.HistoryPath, time.Now())
+	}
 	pathChanged := r.config.HistoryPath != s.HistoryPath
 	resuming := r.config.HistoryPath != "" && s.Enabled && s.HistoryEnabled &&
 		(pathChanged || !r.config.Enabled || !r.config.HistoryEnabled)
@@ -76,10 +81,21 @@ func (r *router) applySettings(s settings) {
 		clear(r.trends.pending)
 		r.trends.usage = usageHistory{}
 		r.trends.bindings = bindingHistory{}
+		// Keep the last in-memory checkpoint to distinguish a pre-pause
+		// Retry-After from a new observation made while storage was off.
+		r.trends.states.pending = nil
 	} else if s.HistoryPath == "" {
 		r.trends.storage = "unavailable"
 	}
+	now := time.Now()
 	r.config = s
+	if startup != nil {
+		r.trends.states.startup = startup
+		for _, a := range r.inventory {
+			r.recoverQuotaState(a, now)
+		}
+	}
+	r.noteInventoryStates(now)
 	r.trends.usage.restoreTracking = s.BindingRestoreStart > 0
 	r.trends.usage.resumedAt = r.trends.resumedAt
 	r.trends.usage.outcomes = s.BindingOutcomesSupported
@@ -205,6 +221,7 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 	bindings := time.NewTicker(2 * time.Second)
 	defer bindings.Stop()
 	var nextPrune time.Time
+	var nextForecast time.Time
 	for {
 		stopping := ctx.Err() != nil
 		if err := r.flushBindings(store, true); err != nil {
@@ -215,18 +232,36 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 			r.mu.Unlock()
 			return nil
 		}
+		now = time.Now()
+		r.noteInventoryStates(now)
+		var forecasts []poolReading
+		due := !now.Before(nextForecast)
+		if due {
+			forecasts = r.poolReadings(now)
+		}
+		states := r.trends.states.pending
+		r.trends.states.pending = nil
 		batch := r.trends.pending
 		r.trends.pending = make(map[pointKey]quotaPoint)
 		usage := r.trends.usage.nextBatch(time.Now(), stopping)
 		r.mu.Unlock()
 		now = time.Now()
-		if len(batch) > 0 || !now.Before(nextPrune) {
+		if len(batch) > 0 || len(states) > 0 || !now.Before(nextPrune) {
 			points := make([]quotaPoint, 0, len(batch))
 			for _, p := range batch {
 				points = append(points, p)
 			}
-			if err := store.save(points, now); err != nil {
+			if err := store.saveSnapshot(points, states, now); err != nil {
 				r.mu.Lock()
+				if r.trends.states.pending == nil {
+					r.trends.states.pending = states
+				} else {
+					for k, s := range states {
+						if _, ok := r.trends.states.pending[k]; !ok && len(r.trends.states.pending) < maxPendingPoints {
+							r.trends.states.pending[k] = s
+						}
+					}
+				}
 				for k, p := range batch {
 					if _, updated := r.trends.pending[k]; !updated && len(r.trends.pending) < maxPendingPoints {
 						r.trends.pending[k] = p
@@ -236,6 +271,12 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 				return err
 			}
 			nextPrune = now.Add(time.Hour)
+		}
+		if due {
+			if err := store.savePools(forecasts, now); err != nil {
+				return err
+			}
+			nextForecast = now.Truncate(5 * time.Minute).Add(5 * time.Minute)
 		}
 		if usage != nil {
 			r.mu.RLock()

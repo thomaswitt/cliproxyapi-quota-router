@@ -286,7 +286,7 @@ func rankForecasts(rows []row, cfg settings, now time.Time) {
 }
 
 func (a *row) canStart(now time.Time) bool {
-	if a.Disabled || a.Gate != "" || (a.Current != nil && a.Current.Used >= 100 && a.Current.Reset.After(now)) {
+	if a.Disabled || a.Gate != "" || a.WeeklyBlockedUntil.After(now) || (a.Current != nil && a.Current.Used >= 100 && a.Current.Reset.After(now)) {
 		return false
 	}
 	h := a.FiveHour

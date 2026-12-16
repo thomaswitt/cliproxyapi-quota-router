@@ -332,6 +332,8 @@ def run(source, folder, serve):
                         "access_token": "fixture-" + name,
                         **({"proxy_url": "direct"} if name != "engineering" else {}),
                         "account_id": name,
+                        "organization_type": "claude_max",
+                        "rate_limit_tier": "default_claude_max_20x",
                     }
                 )
             )
@@ -552,6 +554,7 @@ def run(source, folder, serve):
         assert not Provider.quota_reads, Provider.quota_reads
         assert json.loads(message(session=SESSION))["content"][0]["text"] == "team"
         eventually(lambda: used("team.json") == 10)
+        assert status()["team.json"]["plan"]["weight"] == 20
         assert status()["team.json"]["sample_source"] == "passive"
         assert_five_hour("team.json", 55, "passive")
         assert not Provider.quota_reads, (
@@ -782,11 +785,18 @@ def run(source, folder, serve):
         assert status()["personal.json"]["gate"] == "unknown"
         assert overview()["settings"]["auto_refresh"] is False
         assert all(
-            not row["sample"] and not row["five_hour"] and not row.get("error")
+            not row["sample"] and not row.get("error") and
+            (not row["five_hour"] or (row["five_hour"]["rejected"] and row["five_hour_source"] == "saved"))
             for row in status().values()
         )
         assert Provider.quota_reads == before_restart
         Provider.rate_limited.add("engineering")
+        # A manual check's cooldown also survives startup.
+        eventually(lambda: all(
+            not (after := row.get("refresh_after"))
+            or datetime.fromisoformat(after).timestamp() <= time.time()
+            for row in status().values()
+        ))
         assert refresh()["scheduled"] == 3
         eventually(lambda: status()["personal.json"]["override"])
         eventually(
@@ -962,10 +972,28 @@ def run(source, folder, serve):
             sum(r["success"] for r in stored_team_usage() if r["model"] == SONNET) == 1
         )
 
-        # An existing installation without the switch picks up the new default.
+        # The previous 429 still blocks engineering. Team keeps its schedule
+        # while the reserved account needs a new, authoritative weekly reading.
+        retry = status()["engineering.json"]["refresh_after"]
         stop(p)
         del cfg["plugins"]["configs"][PLUGIN]["auto_refresh"]
         cfg["requests"]["proxy-url"] = base
+        config.write_text(json.dumps(cfg))
+        Provider.quota_reads.clear()
+        p = start()
+        eventually(lambda: len(status()) == 3)
+        assert datetime.fromisoformat(
+            status()["engineering.json"]["refresh_after"]
+        ) == datetime.fromisoformat(retry)
+        assert refresh(account_id="engineering.json")["scheduled"] == 0
+        eventually(lambda: used("personal.json") == Provider.samples["personal"])
+        assert "next_auto_refresh" in status()["team.json"]
+        assert Provider.quota_reads == [("personal", False)]
+
+        # An installation with no saved readings picks up the new default.
+        stop(p)
+        history = folder / "first-start.sqlite"
+        cfg["plugins"]["configs"][PLUGIN]["history_path"] = str(history)
         config.write_text(json.dumps(cfg))
         Provider.rate_limited = {"personal"}
         Provider.quota_reads.clear()

@@ -6,7 +6,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
-The [v0.4.0-pre3 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre3) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre3`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+The [v0.4.0-pre4 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre4) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre4`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -92,6 +92,14 @@ The pool averages consumption over a rolling seven days. The dashboard shows how
 
 The projection uses this average until the first weekly reset. It does not predict specific hours of sleep or work. Five-hour limits and model restrictions can interrupt service sooner. A projected gap across all current account windows takes precedence when known.
 
+### Forecast history and restarts
+
+Every five minutes the background writer checks whether a complete pool reading is available. It keeps the first qualifying observation per provider and UTC hour for 90 days in `pool_forecasts`, even with the dashboard closed. Each record includes the weekly balance after reserves, recent pace, time observed, oldest balance age, next reset, estimated exhaustion before that reset, plugin version and a digest of pool membership and policy. Missing tiers in a multi-account pool prevent an estimate. The plugin reads the two Claude plan fields locally from the host, including on accounts that see only normal traffic.
+
+**Forecast accuracy** compares expected and observed usable balances after 6, 12 and 24 hours within the selected period. It reports mean absolute error in percentage points and sample count. Hover for signed error. A positive signed error means more quota remained than expected. Both readings must cover the same pool, have a matching plan and reserve mix and be within five minutes of the target horizon. Scoring stops at the first reset.
+
+`quota_states` records policy and availability changes, plans, explicit window absences, known blocks, last check results and retry deadlines. The writer coalesces schedule changes and keeps hourly checkpoints. Startup honors an outstanding backoff and restores known blocks until reset. Accounts with reserves still require a live reading. Stored balances never unlock an account. Disabling history leaves the live trend in memory and stops adding snapshots.
+
 ### Forecast settings
 
 The four switches in the dashboard update the plugin configuration. The defaults below apply to new installations and upgrades. Both providers retain their forecasts even if you disable routing. Set the database path in the configuration file only.
@@ -122,9 +130,9 @@ While enabled, a background worker saves observations every 15 seconds and keeps
 
 The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The live comparison runs in memory. Statistics compares committed visits across reloads. Missing identity, late completions and restarts before a flush can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity (v0.4.0-pre3).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity (v0.4.0-pre4).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
 
-## Usage history (v0.4.0-pre3)
+## Usage history (v0.4.0-pre4)
 
 Open **Statistics** at the right of the provider tabs. The report covers all providers. Choose today or yesterday for hourly bars, or 7, 30 or 90 local calendar days for daily bars. Switch the chart between tokens, requests and estimated API cost. Group the table by model, account or day. The page reads SQLite on opening, on a range change and once a minute while visible. You can also refresh it manually.
 

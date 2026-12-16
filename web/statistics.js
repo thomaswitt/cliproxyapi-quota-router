@@ -351,6 +351,24 @@ const usageReport = (() => {
     byId("statsRouteNote").textContent = note + "Host reports can be missing or delayed. Switches record the serving account. A temporary fallback can count twice. Prior limits are context, not proof of cause.";
   }
 
+  function forecasts({ pool_history, forecast_scores }) {
+    byId("statsForecast").hidden = !pool_history?.length;
+    if (!pool_history?.length) return;
+    const list = byId("statsForecastRows");
+    list.replaceChildren();
+    for (const sample of pool_history) {
+      const scores = (forecast_scores || []).filter(r => r.provider === sample.provider);
+      const latest = stamp(sample.at) + " · " + pct(sample.remaining) + " usable";
+      const lines = scores.map(s => s.hours + "h · " + s.mae.toFixed(1) + " pts (n=" + fmt(s.samples) + ")");
+      const item = el("div");
+      item.append(el("strong", sample.provider === "claude" ? "Claude" : "Codex"),
+        el("span", " · " + (lines.join("   /   ") || "Waiting for comparable readings")),
+        el("small", "Last snapshot " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "")));
+      if (scores.length) item.title = scores.map(s => s.hours + "h · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
+      list.append(item);
+    }
+  }
+
   function quota({ quota, edges }) {
     byId("statsQuota").hidden = !quota.length;
     const container = byId("statsQuotaRows");
@@ -403,6 +421,7 @@ const usageReport = (() => {
     bindings(report);
     bindingEvents(report);
     routing(report);
+    forecasts(report);
     quota(report);
     const notes = [];
     if (through) notes.push("Recorded through " + stamp(through) + " local time.");

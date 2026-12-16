@@ -111,6 +111,9 @@ function availability(a, now) {
   const sessionReached = session && (session.rejected || session.used >= 100);
   const weeklyReached = weekly && (weekly.rejected || weekly.used >= 100);
   const sessionReset = Date.parse(session?.reset), weeklyReset = Date.parse(weekly?.reset);
+  const savedLimit = Date.parse(a.weekly_blocked_until);
+  if (!weeklyReached && savedLimit > now)
+    waitUntil(savedLimit, "Weekly quota exhausted · resets " + date(savedLimit), "weeklyExhausted");
   if (sessionReached)
     waitUntil(sessionReset, "5-hour limit reached · resets " + date(sessionReset), "fiveHourLimited");
   const exhausted = a.override || a.policy?.limit === 100 || a.sample?.used >= 100;

@@ -235,3 +235,19 @@ test("routing summaries keep reports, successful returns and failures separate",
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, true);
 });
+
+test("pool accuracy shows only measured horizons and hides unavailable history", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    pool_history: [{ provider:"claude", at:1797412800, remaining:70 }],
+    forecast_scores: [{ provider:"claude", hours:6, mae:1.55, bias:-0.8, samples:12 }],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsForecast.hidden, false);
+  assert.match(elements.statsForecastRows.children[0].children[1].textContent, /6h · 1.6 pts .*12/);
+  data.pool_history = [];
+  await report.refresh();
+  assert.equal(elements.statsForecast.hidden, true);
+});
