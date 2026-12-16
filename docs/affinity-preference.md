@@ -11,7 +11,7 @@ It sends only the eligible candidates' IDs, providers and priorities.
 The host resolves concurrent bindings and retains control over the final choice.
 Existing session hits skip the callback. A full scheduler takes precedence.
 
-Schema 15 in [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122)
+Schema 15 in [CLIProxyAPI v8.1.29](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.29)
 adds the optional outcome observer proposed in [#9120](https://github.com/router-for-me/CLIProxyAPI/issues/9120).
 The dashboard reports how often the host applied a recommendation, a concurrent
 binding won, or no binding was made. The live counters restart with the plugin. Statistics keeps five-minute totals in SQLite and correlates delivered outcomes with usage by selection ID when available.
@@ -40,9 +40,8 @@ both capabilities at once.
 
 ## Restoring bindings after a proxy restart
 
-The [local host patch](patches/cliproxyapi-3454be74-binding-restore.patch)
-adds a separate lookup before a new account is selected. PR #9122 alone
-provides no lookup. Reapply and test the patch when upgrading the host.
+The [local host patch](patches/cliproxyapi-v8.1.29-binding-restore.patch)
+adds a separate lookup before a new account is selected. The official v8.1.29 build has no restart lookup. Reapply and test the patch when upgrading the host.
 Switching back to an unpatched binary leaves the SQLite data intact.
 
 1. Enable native session affinity, SQLite history and routing for the provider.
@@ -72,22 +71,21 @@ Open streams end at shutdown and the provider controls its own prompt cache.
 ## Local verification
 
 The compatibility suite runs the complete loopback test against each source
-tree and checks its ABI before starting. Use separate checkouts for each column.
+tree and checks its ABI before starting. Use a separate checkout for each row.
 
 | CLIProxyAPI source | Schema | New binding advice | Outcome reporting | Restart lookup |
 |---|---|---|---|---|
 | v8.1.28 | 13 | No | No | No |
 | 88bc4f75 | 14 | Yes | No | No |
-| PR #9122 at 3454be74 | 15 | Yes | Yes | No |
-| 3454be74 with local patch | 15 | Yes | Yes | Yes |
+| v8.1.29 | 15 | Yes | Yes | No |
+| v8.1.29 with local patch | 15 | Yes | Yes | Yes |
 
 ```sh
 python3 tests/compatibility.py /path/to/stock /path/to/advisor /path/to/observer --restore /path/to/patched
 ```
 
 Omit `--restore` to skip the local patch and the stock-to-patched upgrade test.
-Before a stable release, rerun with the merged upstream revision as the
-observer. A passing test on the PR branch alone does not verify a merge.
+Use the official v8.1.29 checkout as the observer.
 When changing from a preview to the stable build, keep the previous library
 as a backup outside the discovery directory. The host can sort a preview
 suffix after the stable filename. Verify the loaded version after reloading.
@@ -97,11 +95,11 @@ Set `QR_TEST_AFFINITY=1` only for the local prototype.
 The test uses temporary files and loopback providers.
 
 For the local restart test, use a clean, separate CLIProxyAPI checkout at
-`3454be743f2c6593d85e213c6a05950f00c14407`. From the plugin repository run
+`v8.1.29`. From the plugin repository run
 
 ```sh
 host=/path/to/CLIProxyAPI
-patch="$PWD/docs/patches/cliproxyapi-3454be74-binding-restore.patch"
+patch="$PWD/docs/patches/cliproxyapi-v8.1.29-binding-restore.patch"
 git -C "$host" apply --check "$patch" && git -C "$host" apply "$patch"
 go -C "$host" test -race -run 'LocalBindingRestore|SessionBinding|SessionAffinityAdvisor' ./internal/pluginhost ./sdk/pluginhost ./sdk/cliproxy/auth
 make integration CPA_SOURCE="$host"
