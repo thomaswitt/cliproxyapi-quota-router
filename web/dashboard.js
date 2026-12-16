@@ -491,7 +491,8 @@ function weeklyLimit(a) {
   return a.override ? 100 : a.policy?.limit ?? 100;
 }
 
-function weeklyPool(accounts, now, display = {}) {
+function weeklyPool(accounts, now, display = {}, plan) {
+  display.capacity = undefined;
   const members = accounts.filter((a) => !a.disabled && (a.policy?.limit !== 0 || a.override));
   if (!members.length) return "";
   let capacity = 0, remaining = 0, rate = 0, covered = 0, nextReset = Infinity, saved = 0;
@@ -521,10 +522,29 @@ function weeklyPool(accounts, now, display = {}) {
   }
   const usable = Math.round(1000 * remaining / capacity) / 10;
   display.tone = remainingTone(usable);
+  // The host can report a newer balance or reset between the two management reads.
+  const age = now - Date.parse(plan?.start);
+  if (age >= -minute && age < 5 * minute && Date.parse(plan.end) > now && plan.points?.length &&
+      Math.abs(plan.remaining - 100 * remaining / capacity) < 1e-8 &&
+      (plan.resets.length ? Math.abs(Date.parse(plan.resets[0].at) - nextReset) <= 1000 : nextReset > Date.parse(plan.end)) &&
+      !plan.gaps.some((gap) => Date.parse(gap.end) <= now)) {
+    display.capacity = plan;
+    covered = plan.observed_hours * 3600;
+  }
   const source = saved ? " · " + saved + " saved " + (saved === 1 ? "reading" : "readings") : "";
-  if (remaining === 0) return "No usable weekly quota until " + date(nextReset) + source;
+  if (remaining === 0) {
+    const recovery = display.capacity ? plan.resets.find(r => r.added > 0)?.at : nextReset;
+    return "No usable weekly quota" + (recovery ? " until " + date(recovery) : " in the next 7 days") + source;
+  }
   const balance = "~" + pct(usable) + " of weekly quota usable";
   const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
+  if (display.capacity) {
+    const gap = plan.gaps[0];
+    if (!gap) return balance + " · enough for 7 days" + history + source;
+    const start = Date.parse(gap.start);
+    display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
+    return balance + " · estimated to run out " + date(start) + history + source;
+  }
   if (!rate) return balance + " · no recent usage trend" + history + source;
   const until = now + remaining / rate * 60 * minute;
   if (until < nextReset) display.tone = until < now + 60 * minute ? "metric-bad" : "metric-warn";
@@ -533,13 +553,16 @@ function weeklyPool(accounts, now, display = {}) {
     : " · estimated to run out " + date(until)) + history + source;
 }
 
-function poolForecast(pool, accounts, now, display = {}) {
+function poolForecast(pool, accounts, now, display = {}, plan) {
   if (pool.complete && accounts.some(staleEstimate))
     return "Awaiting an updated forecast";
-  if (!pool.complete || (!pool.empty_at && pool.accounts > 1)) {
-    const weekly = weeklyPool(accounts, now, display);
-    if (weekly) return weekly;
-  }
+  const combine = !pool.complete || (!pool.empty_at && pool.accounts > 1);
+  const weekly = (combine || plan) && weeklyPool(accounts, now, display, plan);
+  // Keep actual outages and earlier five-hour limits ahead of the weekly model.
+  const startAt = Date.parse(pool.empty_at);
+  const firstGap = display.capacity?.gaps[0];
+  const priorLimit = startAt <= now || (pool.five_hour_gap && (!firstGap || startAt <= Date.parse(firstGap.start)));
+  if (weekly && (combine || (display.capacity && !priorLimit))) return weekly;
   if (!pool.complete)
     return `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
   if (!pool.empty_at) {
@@ -552,6 +575,79 @@ function poolForecast(pool, accounts, now, display = {}) {
   display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
   return "Projected quota gap " + (start <= now ? "now" : "from " + date(start)) +
     (end > start ? " until " + date(end) : "");
+}
+
+function capacityChart(plan) {
+  const start = Date.parse(plan.start);
+  const x = (at) => 1008 * (Date.parse(at) - start) / (Date.parse(plan.end) - start);
+  const figure = el("figure", undefined, "capacityChart");
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 1008 100");
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("role", "img");
+  const gaps = plan.gaps.length === 1 ? "1 projected gap" : plan.gaps.length + " projected gaps";
+  svg.setAttribute("aria-label", `Usable weekly quota from ${pct(plan.remaining)} now to ${pct(plan.points.at(-1).remaining)} in 7 days, with ${gaps}.`);
+  function shape(tag, attrs, cls) {
+    const node = document.createElementNS(svg.namespaceURI, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    node.setAttribute("class", cls);
+    svg.append(node);
+  }
+  for (let day = 1; day < 7; day++)
+    shape("line", { x1: day * 144, x2: day * 144, y2: 100 }, "day");
+  for (const gap of plan.gaps)
+    shape("rect", { x: x(gap.start), width: Math.max(2, x(gap.end) - x(gap.start)), height: 100 }, "gap");
+  // Insert the balances on both sides of each reset. Interpolating between
+  // hourly readings alone would show quota returning before it is available.
+  const points = [];
+  for (const reset of plan.resets) {
+    points.push({ at: reset.at, remaining: reset.remaining - reset.added + reset.unused }, reset);
+  }
+  for (const gap of plan.gaps) points.push({ at: gap.start, remaining: 0 });
+  points.push(...plan.points);
+  points.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const path = points.map((point) => `${x(point.at)},${100 - point.remaining}`).join(" ");
+  shape("polygon", { points: `0,100 ${path} 1008,100` }, "fill");
+  shape("polyline", { points: path }, "balance");
+  for (const reset of plan.resets)
+    shape("line", { x1: x(reset.at), x2: x(reset.at), y2: 100 }, "reset");
+  const dates = el("figcaption", undefined, "chartScale");
+  dates.append(el("span", date(plan.start)), el("span", date(plan.end)));
+  figure.append(el("span", "100%"), svg, el("span", "0%"), dates);
+  return figure;
+}
+
+function capacityPanel(provider, plan) {
+  const section = el("section");
+  const mode = plan.mode === "hourly" ? "time-of-day demand" : "average demand";
+  section.append(el("h3", `${provider} · ${mode}`));
+  const rates = el("div", undefined, "capacityRates");
+  for (const [title, value, tone] of [
+    ["Demand / day", plan.demand_per_day, plan.demand_per_day > plan.sustainable_per_day ? "metric-warn" : "metric-good"],
+    ["Sustainable / day", plan.sustainable_per_day],
+    ["Unmet demand", plan.unmet, plan.unmet > 0 ? "metric-bad" : "metric-good"],
+    ["Unused at resets", plan.unused, plan.unused > 0 ? "metric-warn" : "metric-good"],
+  ]) {
+    const box = el("div");
+    box.append(el("small", title), el("b", pct(value), tone));
+    rates.append(box);
+  }
+  section.append(rates, capacityChart(plan), el("small", "Hourly balance as a share of the full weekly pool. Dashed lines mark resets. Red shading marks demand gaps."));
+  for (const gap of plan.gaps) {
+    const end = Date.parse(gap.end) === Date.parse(plan.end) ? "forecast end" : date(gap.end);
+    const row = el("p", "Gap from ", "metric-bad");
+    row.append(el("time", date(gap.start)), " to ", el("span", end), " · ", el("span", pct(gap.unmet) + " unmet"));
+    section.append(row);
+  }
+  const resets = el("ul", undefined, "capacityResets");
+  resets.setAttribute("aria-label", "Weekly resets");
+  for (const reset of plan.resets) {
+    const item = el("li");
+    item.append(el("time", date(reset.at)), el("b", "+" + pct(reset.added)), el("small", pct(reset.unused) + " unused"));
+    resets.append(item);
+  }
+  section.append(resets);
+  return section;
 }
 
 // Host counters survive plugin reloads. Quota checks alone are not model traffic.
@@ -636,7 +732,7 @@ function routingHint(settings, preferences, restores) {
     : "Forecast routing prefers accounts with at least an hour of quota for new sessions.";
 }
 
-function drawForecast(forecast, visible, now, settings, dropped = 0, preferences, restores) {
+function drawForecast(forecast, visible, now, settings, dropped = 0, preferences, restores, capacity) {
   byId("forecastSettings").hidden = !settings;
   const hint = byId("routingHint");
   const refresh = byId("refreshHint");
@@ -656,6 +752,7 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
   }
   const pools = byId("forecastPools");
   const badges = new Map();
+  const plans = [];
   pools.replaceChildren();
   for (const name of ["claude", "codex"]) {
     const pool = forecast?.providers?.[name];
@@ -664,7 +761,8 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     const line = el("p");
     const providerName = name === "claude" ? "Claude" : "Codex";
     const display = {};
-    const text = poolForecast(pool, accounts, now, display);
+    const text = poolForecast(pool, accounts, now, display, capacity?.[name]);
+    if (display.capacity) plans.push([providerName, display.capacity]);
     line.append(
       el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
       el("span", text, display.tone),
@@ -679,6 +777,12 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     }
     pools.append(line);
   }
+  const details = byId("capacity");
+  details.hidden = !plans.length;
+  details.ontoggle = () => {
+    if (details.open) byId("capacityPlans").replaceChildren(...plans.map(([provider, plan]) => capacityPanel(provider, plan)));
+  };
+  details.ontoggle();
   const storage = byId("forecastStorage");
   const degraded = forecast?.storage === "unavailable";
   storage.className = degraded || dropped ? "warn" : "";
@@ -895,7 +999,7 @@ function draw() {
   const routes = displayRoutes(rows, now, snapshot.settings, provider);
   drawConnectionLights(routes);
   const badges = drawForecast(snapshot.forecast, visible, now, snapshot.settings,
-    snapshot.usage_history_dropped, snapshot.affinity_preferences, snapshot.binding_restores);
+    snapshot.usage_history_dropped, snapshot.affinity_preferences, snapshot.binding_restores, snapshot.capacity);
   const activeByModel =
     provider === "all"
       ? snapshot.active_by_model
@@ -1196,7 +1300,7 @@ async function load(afterSave = false) {
       return {
         ...a,
         ...mergeQuotaWindows(a, f, now),
-        plan: a.provider === "claude" ? claudePlan(f) : undefined,
+        plan: a.provider === "claude" ? (f?.organization_type || f?.rate_limit_tier ? claudePlan(f) : a.plan) : undefined,
         hostRequests: f?.success > 0 || f?.failed > 0,
         cooldowns: f?.cooldowns,
         requiresSignIn: f?.requires_sign_in,

@@ -70,6 +70,14 @@
           <section id="forecast" aria-labelledby="forecastTitle" hidden>
             <h2 id="forecastTitle">Forecast</h2>
             <div id="forecastPools"></div>
+            <details id="capacity" hidden>
+              <summary>7-day capacity</summary>
+              <div id="capacityPlans"></div>
+              <small>
+                Weekly quota only. The projection spends the earliest expiring quota first.
+                Model restrictions and five-hour limits can interrupt service sooner.
+              </small>
+            </details>
           </section>
           <ul id="connectionLights" aria-label="Connection status"></ul>
           <h2 class="sectionHead">Connections</h2>
@@ -93,8 +101,9 @@
             <small id="refreshHint" hidden></small>
             <small>SQLite history keeps quota readings and five-minute usage totals by account and model for 90 days.</small>
             <small>
-              Pool estimates average observed usage over the last seven days, including quiet periods, and subtract reserves.
-              Claude plan tiers approximate relative capacity. Five-hour limits can interrupt service sooner.
+              Pool estimates use up to seven days of observed usage, including quiet periods, and subtract reserves.
+              The projection models time of day after 36 hours of readings covering every hour of the day.
+              Claude plan tiers approximate relative capacity.
             </small>
             <small id="forecastStorage"></small>
           </section>
@@ -193,7 +202,7 @@
             <section id="statsForecast" hidden>
               <h3>Forecast accuracy</h3>
               <div id="statsForecastRows"></div>
-              <small>Weekly pool · average absolute error in percentage points before the first reset. Comparisons need the same accounts, plans and reserves.</small>
+              <small>Weekly pool · average absolute error in percentage points by forecast method. Comparisons need the same accounts, plans and reserves. Linear projections stop at the first reset.</small>
             </section>
             <section id="statsFiveHour" hidden>
               <h3>5-hour quota remaining</h3>

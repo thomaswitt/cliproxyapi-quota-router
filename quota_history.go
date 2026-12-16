@@ -30,6 +30,7 @@ const maxPendingPoints = 4096
 
 type quotaHistory struct {
 	states    quotaStateLog
+	policies  map[string][]capacityPolicy
 	series    map[seriesKey][]quotaPoint
 	pending   map[pointKey]quotaPoint
 	usage     usageHistory
@@ -202,6 +203,9 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 		return err
 	}
 	restored := newQuotaHistory()
+	if err := store.loadPolicies(&restored, now); err != nil {
+		return err
+	}
 	for _, p := range points {
 		if !p.At.After(now) && (p.Window == "weekly" || p.Reset.After(now) && now.Sub(p.At) <= paceWindow) {
 			restored.add(p)
@@ -214,6 +218,8 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 		}
 	}
 	r.trends.series = restored.series
+	restored.mergePolicies(r.trends.policies)
+	r.trends.policies = restored.policies
 	r.mu.Unlock()
 
 	ticker := time.NewTicker(15 * time.Second)

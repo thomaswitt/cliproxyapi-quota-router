@@ -294,11 +294,12 @@ func (a *row) canStart(now time.Time) bool {
 }
 
 type providerForecast struct {
-	Accounts  int       `json:"accounts"`
-	Estimated int       `json:"estimated"`
-	Complete  bool      `json:"complete"`
-	EmptyAt   time.Time `json:"empty_at,omitzero"`
-	Until     time.Time `json:"until,omitzero"`
+	FiveHourGap bool      `json:"five_hour_gap,omitempty"`
+	Accounts    int       `json:"accounts"`
+	Estimated   int       `json:"estimated"`
+	Complete    bool      `json:"complete"`
+	EmptyAt     time.Time `json:"empty_at,omitzero"`
+	Until       time.Time `json:"until,omitzero"`
 }
 
 type forecastSummary struct {
@@ -341,6 +342,9 @@ func summarizeForecast(rows []row, storage string, now time.Time) forecastSummar
 		}
 		p.Accounts++
 		start, end, known := projectedBlock(a, now)
+		if fh := a.Forecast.FiveHour; fh != nil && !start.IsZero() && fh.LimitAt.Equal(start) {
+			p.FiveHourGap = true
+		}
 		if known {
 			p.Estimated++
 		} else {
@@ -356,6 +360,7 @@ func summarizeForecast(rows []row, storage string, now time.Time) forecastSummar
 	for _, p := range summary.Providers {
 		if !p.Complete || p.EmptyAt.IsZero() || !p.EmptyAt.Before(p.Until) {
 			p.EmptyAt, p.Until = time.Time{}, time.Time{}
+			p.FiveHourGap = false
 		}
 	}
 	return summary

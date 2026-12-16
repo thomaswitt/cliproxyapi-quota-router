@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.4.0"
+const pluginVersion = "0.5.0"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -532,6 +532,7 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	for id := range r.inventory {
 		if _, exists := inventory[id]; !exists {
 			key := accountKey(r.inventory[id])
+			r.trends.notePolicy(key, capacityPolicy{at: now.UnixNano()})
 			if r.config.HistoryEnabled && r.config.HistoryPath != "" {
 				r.trends.states.put(quotaState{key: key, provider: r.inventory[id].Provider, at: now.UnixNano(), availability: "removed"})
 				delete(r.trends.states.latest, key)
@@ -724,6 +725,7 @@ func (r *router) overview(now time.Time) any {
 		"binding_restore_load_failed": r.restore.failed,
 		"affinity_preferences":        maps.Clone(r.preferences),
 		"forecast":                    summarizeForecast(rows, r.trends.storage, now),
+		"capacity":                    r.trends.capacity(rows, now),
 		"usage_history_dropped":       r.trends.usage.dropped,
 		"history_by_provider":         providerHistory,
 		"history_by_model":            models,

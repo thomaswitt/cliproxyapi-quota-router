@@ -48,7 +48,7 @@ func TestHourlyPoolHistoryAndAccuracy(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := out.(statisticsReport)
-	if len(report.PoolHistory) != 1 || len(report.ForecastScores) != 1 || report.ForecastScores[0] != (forecastScore{"claude", 6, 1, 1, 1}) {
+	if len(report.PoolHistory) != 1 || len(report.ForecastScores) != 1 || report.ForecastScores[0] != (forecastScore{"claude", "average", 6, 1, 1, 1}) {
 		t.Fatalf("wrong scores %+v", report)
 	}
 	r.readings[a.ID] = observation{Plan: quotaPlan{"Pro", 1}, Current: &sample{Used: 40, At: start, Reset: now.Add(week)}}
@@ -62,6 +62,63 @@ func TestHourlyPoolHistoryAndAccuracy(t *testing.T) {
 		t.Fatal("history did not expire")
 	}
 }
+func TestCapacityScoresBeyondResetsAndLegacyReadOnlyHistory(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	start := now.Add(-13 * time.Hour)
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	r := testUsageRouter(path, now)
+	members := []row{capacityFixture(start, "A", 90, 1, 2*time.Hour), capacityFixture(start, "B", 90, 1, 6*time.Hour)}
+	p, _ := projectPool("claude", members, start)
+	p.plan = planCapacity(nil, members, start)
+	p.plan.Mode = "hourly"
+	// 10 points at first, 8 before the first reset, 55 after the first renewal.
+	if p.plan.Points[12].Remaining != 94 || p.plan.Resets[0].Remaining != 55 {
+		t.Fatal(p.plan.Points[12], p.plan.Resets)
+	}
+	if err := s.savePools([]poolReading{p}, now); err != nil {
+		t.Fatal(err)
+	}
+	// Replaying a different estimate within the hour cannot revise a prediction.
+	p.plan.Points[12].Remaining = 42
+	if err := s.savePools([]poolReading{p}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []int{6, 12} {
+		a := p
+		a.plan = nil
+		a.at = start.Add(time.Duration(step) * time.Hour)
+		a.remaining = 91
+		if err := s.savePools([]poolReading{a}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() statisticsReport {
+		t.Helper()
+		out, err := r.statistics(statisticsRequest(start.Unix(), now.Unix()), now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.(statisticsReport)
+	}
+	report := read()
+	if len(report.ForecastScores) != 1 || report.ForecastScores[0] != (forecastScore{"claude", "hourly", 12, 1, 3, -3}) {
+		t.Fatal(report.ForecastScores)
+	}
+	if _, err := s.db.Exec("DROP TABLE capacity_forecasts"); err != nil {
+		t.Fatal(err)
+	}
+	if len(read().ForecastScores) != 0 {
+		t.Fatal("linear comparison across a reset")
+	}
+	if _, err := s.db.Exec("UPDATE pool_forecasts SET next_reset=? WHERE at=?", now.Add(week).Unix(), start.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if scores := read().ForecastScores; len(scores) != 2 || scores[0].Mode != "linear" {
+		t.Fatal(scores)
+	}
+}
+
 func TestPoolProjectionWeightsAndStaleAccounts(t *testing.T) {
 	now := time.Now()
 	m := row{account: account{ID: "first", Provider: "claude"}, observation: observation{Current: &sample{At: now, Used: 20, Reset: now.Add(time.Hour)}, Plan: quotaPlan{"Max 20x", 20}}, Policy: rule{Limit: ptr(80)}, Forecast: accountForecast{PoolRate: 1}}

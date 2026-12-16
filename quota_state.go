@@ -217,6 +217,7 @@ func (l *quotaStateLog) put(s quotaState) {
 }
 
 func (r *router) noteQuotaState(a account, o observation, now time.Time) {
+	r.trends.notePolicy(accountKey(a), policyFor(a, r.config.Accounts[a.ID], now))
 	if !r.config.HistoryEnabled || r.config.HistoryPath == "" || now.Before(r.trends.resumedAt) {
 		return
 	}

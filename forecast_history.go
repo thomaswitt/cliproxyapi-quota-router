@@ -18,6 +18,11 @@ CREATE TABLE IF NOT EXISTS pool_forecasts (
  observed_seconds INTEGER NOT NULL, remaining REAL NOT NULL, rate REAL NOT NULL,
  next_reset INTEGER NOT NULL, empty_at INTEGER, oldest_age INTEGER NOT NULL,
  PRIMARY KEY(hour,provider)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS capacity_forecasts (
+ hour INTEGER NOT NULL, provider TEXT NOT NULL, horizon INTEGER NOT NULL,
+ mode TEXT NOT NULL, projected REAL,
+ PRIMARY KEY(hour,provider,horizon)
 ) WITHOUT ROWID;`
 
 type poolReading struct {
@@ -27,6 +32,7 @@ type poolReading struct {
 	accounts         int
 	remaining, rate  float64
 	mix              [32]byte
+	plan             *capacityPlan
 }
 
 // Caller holds r.mu. Collect only providers for which the reported balances
@@ -50,20 +56,26 @@ func (r *router) poolReadings(now time.Time) []poolReading {
 			i := sort.Search(len(series), func(i int) bool { return !series[i].At.Before(h.resumedAt) })
 			h.series[k] = series[i:]
 		}
-		for _, m := range members {
-			if m.Current != nil && m.Current.At.Before(h.resumedAt) {
-				return nil
-			}
-		}
 	}
 	h.setPoolRates(members, now)
-	groups := make(map[string][]row)
-	for _, m := range members {
-		groups[m.Provider] = append(groups[m.Provider], m)
-	}
 	var out []poolReading
-	for provider, group := range groups {
+next:
+	for provider, group := range poolGroups(members) {
+		for _, m := range group {
+			if m.Current != nil && m.Current.At.Before(h.resumedAt) {
+				continue next
+			}
+		}
 		if p, ok := projectPool(provider, group, now); ok && (p.rate > 0 || p.observed >= 600) {
+			if plan := planCapacity(&h, group, now); plan != nil {
+				p.plan = plan
+				p.observed = int64(plan.ObservedHours * 3600)
+				p.rate = plan.DemandPerDay / 24
+				p.empty = time.Time{}
+				if len(plan.Gaps) > 0 {
+					p.empty = plan.Gaps[0].Start
+				}
+			}
 			out = append(out, p)
 		}
 	}
@@ -123,7 +135,11 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("DELETE FROM pool_forecasts WHERE hour<?", now.Add(-storeRetention).Unix()/3600); err != nil {
+	cutoff := now.Add(-storeRetention).Unix() / 3600
+	if _, err := tx.Exec("DELETE FROM capacity_forecasts WHERE hour<?", cutoff); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM pool_forecasts WHERE hour<?", cutoff); err != nil {
 		return err
 	}
 	for _, p := range readings {
@@ -131,21 +147,45 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 		if !p.empty.IsZero() {
 			empty = p.empty.Unix()
 		}
-		if _, err := tx.Exec(`INSERT INTO pool_forecasts
+		result, err := tx.Exec(`INSERT INTO pool_forecasts
    (hour,provider,at,version,mix,accounts,observed_seconds,remaining,rate,next_reset,empty_at,oldest_age)
    SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE ? > 0 OR EXISTS (SELECT 1 FROM usage_5m WHERE provider=?)
    ON CONFLICT(hour,provider) DO NOTHING`,
-			p.at.Unix()/3600, p.provider, p.at.Unix(), pluginVersion, p.mix[:], p.accounts, p.observed, p.remaining, p.rate, p.reset.Unix(), empty, p.oldest, p.rate, p.provider); err != nil {
+			p.at.Unix()/3600, p.provider, p.at.Unix(), pluginVersion, p.mix[:], p.accounts, p.observed, p.remaining, p.rate, p.reset.Unix(), empty, p.oldest, p.rate, p.provider)
+		if err != nil {
 			return err
+		}
+		written, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if p.plan == nil || written == 0 {
+			continue
+		}
+		for _, hours := range []int{6, 12, 24} {
+			point := p.plan.Points[hours]
+			var projected any = point.Remaining
+			// A five-minute timing difference can put two observations on
+			// opposite sides of a reset. Keep the model but skip this score.
+			for _, reset := range p.plan.Resets {
+				if point.At.Sub(reset.At).Abs() <= 5*time.Minute {
+					projected = nil
+					break
+				}
+			}
+			if _, err := tx.Exec("INSERT INTO capacity_forecasts(hour,provider,horizon,mode,projected) VALUES(?,?,?,?,?)",
+				p.at.Unix()/3600, p.provider, hours, p.plan.Mode, projected); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
 }
 
-// Only score predictions made with a measurable trend, for the same pool,
-// before the first reset and within five minutes of the intended horizon.
+// Keep older linear forecasts separate from reset-aware projections.
 type forecastScore struct {
 	Provider string  `json:"provider"`
+	Mode     string  `json:"mode"`
 	Hours    int     `json:"hours"`
 	Samples  int     `json:"samples"`
 	MAE      float64 `json:"mae"`
@@ -181,19 +221,31 @@ func (s *statisticsReport) readForecasts(ctx context.Context, tx *sql.Tx, edges 
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	scores, err := tx.QueryContext(ctx, `WITH horizons(h) AS (VALUES(6),(12),(24))
- SELECT p.provider,h,count(*),avg(abs(a.remaining-max(0,p.remaining-p.rate*h))),avg(a.remaining-max(0,p.remaining-p.rate*h))
+	// Paused pre-0.5 databases are opened read-only, without migrations.
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='capacity_forecasts')").Scan(&exists); err != nil {
+		return err
+	}
+	projections := "capacity_forecasts"
+	if !exists {
+		projections = "(SELECT NULL AS hour,NULL AS provider,NULL AS horizon,NULL AS mode,NULL AS projected WHERE 0)"
+	}
+	scores, err := tx.QueryContext(ctx, `WITH horizons(h) AS (VALUES(6),(12),(24)), errors AS (
+ SELECT p.provider,h,coalesce(c.mode,'linear') AS method,
+ a.remaining-CASE WHEN c.mode IS NOT NULL THEN c.projected
+     WHEN p.next_reset>a.at AND p.next_reset>p.at+h*3600 THEN max(0,p.remaining-p.rate*h) END AS delta
  FROM pool_forecasts p CROSS JOIN horizons JOIN pool_forecasts a ON a.hour=p.hour+h AND p.provider=a.provider AND p.mix=a.mix
- WHERE p.hour>=?1/3600 AND p.hour<=?2/3600 AND p.at>=?1 AND a.at<?2 AND p.rate>0 AND p.next_reset>a.at AND
- p.next_reset>p.at+h*3600 AND abs(a.at-p.at-h*3600)<=300 AND (?3='' OR p.provider=?3)
- GROUP BY p.provider,h ORDER BY p.provider,h`, lo, hi, provider)
+ LEFT JOIN `+projections+` c ON c.hour=p.hour AND c.provider=p.provider AND c.horizon=h
+ WHERE p.hour>=?1/3600 AND p.hour<=?2/3600 AND p.at>=?1 AND a.at<?2 AND p.rate>0
+ AND abs(a.at-p.at-h*3600)<=300 AND (?3='' OR p.provider=?3))
+ SELECT provider,method,h,count(*),avg(abs(delta)),avg(delta) FROM errors WHERE delta IS NOT NULL
+ GROUP BY provider,method,h ORDER BY provider,method,h`, lo, hi, provider)
 	if err != nil {
 		return err
 	}
 	defer scores.Close()
 	for scores.Next() {
 		var f forecastScore
-		if err := scores.Scan(&f.Provider, &f.Hours, &f.Samples, &f.MAE, &f.Bias); err != nil {
+		if err := scores.Scan(&f.Provider, &f.Mode, &f.Hours, &f.Samples, &f.MAE, &f.Bias); err != nil {
 			return err
 		}
 		s.ForecastScores = append(s.ForecastScores, f)

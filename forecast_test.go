@@ -358,7 +358,7 @@ func TestProviderGapRequiresOverlapAndCoverage(t *testing.T) {
 	hidden.Disabled = true
 	s := summarizeForecast([]row{a, b, c, hidden}, "memory", now)
 	p := s.Providers["claude"]
-	if p.Accounts != 2 || !p.Complete || !p.EmptyAt.Equal(now.Add(10*time.Minute)) || !p.Until.Equal(now.Add(40*time.Minute)) || s.Providers["codex"].Complete {
+	if p.Accounts != 2 || !p.Complete || p.FiveHourGap || !p.EmptyAt.Equal(now.Add(10*time.Minute)) || !p.Until.Equal(now.Add(40*time.Minute)) || s.Providers["codex"].Complete {
 		t.Fatalf("wrong provider forecast %+v", p)
 	}
 	for _, other := range []row{connection("claude", 40, 50), {account: account{Provider: "claude"}}} {
@@ -368,6 +368,9 @@ func TestProviderGapRequiresOverlapAndCoverage(t *testing.T) {
 		}
 	}
 	a.Forecast.FiveHour = &windowForecast{LimitAt: now, Reset: now.Add(70 * time.Minute)}
+	if !summarizeForecast([]row{a, b}, "memory", now).Providers["claude"].FiveHourGap {
+		t.Fatal("five-hour interruption lost")
+	}
 	a.Forecast.Weekly.LimitAt = now
 	_, until, ok := projectedBlock(a, now)
 	if !ok || !until.Equal(a.Forecast.FiveHour.Reset) {

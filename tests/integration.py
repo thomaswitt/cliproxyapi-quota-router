@@ -818,6 +818,15 @@ def run(source, folder, serve):
         )
         eventually(lambda: used("team.json") == 10)
         after_click = Provider.quota_reads.copy()
+        if affinity:
+            # Each Claude account has a restored trend. The temporary reserve
+            # release applies only through the first shared reset.
+            plan = eventually(lambda: overview()["capacity"].get("claude"))
+            assert plan["mode"] == "average" and len(plan["points"]) == 169
+            assert plan["remaining"] == 85 and plan["points"][0]["remaining"] == 85
+            assert sum(item["added"] for item in plan["resets"]) == 60
+            assert abs(plan["sustainable_per_day"] - 60 / 7) < 1e-8
+            assert plan["unmet"] > 0 and plan["gaps"]
         assert sorted(after_click[len(before_restart) :]) == sorted(
             [("engineering", True), ("personal", False), ("team", False)]
         )

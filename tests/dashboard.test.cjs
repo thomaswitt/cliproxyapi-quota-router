@@ -583,6 +583,79 @@ test("weekly pool respects resets, paused accounts, rejections and actual quota 
   assert.equal(ui.weeklyPool(rows, Date.parse(reset)), "");
 });
 
+function projection() {
+  const hour = (n) => new Date(now + n * 3_600_000).toISOString();
+  return {
+    start: at, end: hour(168), mode: "hourly", observed_hours: 50, remaining: 20,
+    demand_per_day: 21, sustainable_per_day: 14.29, unmet: 27, unused: 7,
+    gaps: [{ start: hour(138), end: hour(168), unmet: 27 }],
+    resets: [{ at: reset, unused: 7, added: 100, remaining: 100 }],
+    points: Array.from({ length: 169 }, (_, i) =>
+      ({ at: hour(i), remaining: i < 3 ? 20 - i * 4 : Math.max(0, 100 - (i - 3) * 100 / 135) })),
+  };
+}
+
+test("the simulation looks past resets and yields to known interruptions or newer readings", () => {
+  const plan = projection();
+  const a = connection("one", 1, { sample: { used: 80, at, reset }, forecast: { pool_rate: 10 } });
+  const pool = { accounts: 1, complete: false };
+  const display = {};
+  const projected = () => ui.poolForecast(pool, [a], now, display, plan);
+  assert.equal(projected(), "~20% of weekly quota usable · estimated to run out " +
+    ui.date(plan.gaps[0].start) + " · 2d 2h observed");
+  assert.equal(display.tone, "metric-warn");
+  plan.gaps = [];
+  assert.match(projected(), /enough for 7 days/);
+  const shortTerm = { ...pool, complete: true, empty_at: plan.points[1].at, until: reset };
+  assert.match(ui.poolForecast(shortTerm, [a], now, {}, plan), /enough for 7 days/);
+  assert.doesNotMatch(ui.poolForecast({ ...shortTerm, five_hour_gap: true }, [a], now, {}, plan), /enough for 7 days/);
+  const empty = { ...plan, remaining: 0, resets: [{at: reset, added: 0}, {at: plan.points[6].at, added: 50}] };
+  assert.match(ui.weeklyPool([{...a, sample: {...a.sample, used: 100}}], now, {}, empty), new RegExp(ui.date(plan.points[6].at)));
+  assert.match(ui.poolForecast({ ...pool, complete: true, empty_at: at, until: reset }, [a], now, {}, plan),
+    /^Projected quota gap now/);
+  a.weekly = { ...a.sample, used: 90 };
+  assert.doesNotMatch(ui.poolForecast(pool, [a], now, {}, plan), /enough for 7 days/);
+  delete a.weekly;
+  assert.doesNotMatch(ui.poolForecast(pool, [a], now + 5 * 60_000, {}, plan), /enough for 7 days/);
+  a.sample.reset = plan.end;
+  assert.doesNotMatch(ui.poolForecast(pool, [a], now, {}, plan), /enough for 7 days/);
+});
+
+test("capacity details stay open during polling and follow active provider filters", () => {
+  const { ui, elements } = createDashboard();
+  const plan = projection();
+  const pool = { accounts: 1, complete: true };
+  const a = connection("a", 1, { hostRequests: true, sample: { used: 80, at, reset } });
+  const b = { ...a, provider: "codex", hostRequests: false };
+  const render = (rows) => ui.drawForecast({ providers: { claude: pool, codex: pool } }, rows, now,
+    settings, 0, {}, {}, { claude: plan, codex: { ...plan, mode: "average" } });
+  render([a, b]);
+  const toggle = elements.capacity;
+  assert.equal(toggle.hidden, false);
+  toggle.open = true;
+  toggle.ontoggle();
+  assert.equal(elements.capacityPlans.childElementCount, 1);
+  const panel = elements.capacityPlans.children[0];
+  assert.match(panel.children[0].textContent, /Claude · time-of-day/);
+  assert.equal(panel.children[1].children[0].children[1].className, "metric-warn");
+  const svg = panel.children[2].children[1];
+  assert.match(svg["aria-label"], /from 20% now to 0%/);
+  assert.ok(svg.children.some((node) => node.class === "gap"));
+  assert.ok(svg.children.some((node) => node.class === "reset"));
+  assert.match(svg.children.find((node) => node.class === "balance").points, /18,93 18,0 /);
+  assert.equal(panel.children.at(-2).children[2].textContent, "forecast end");
+  assert.equal(panel.children.at(-2).children[4].textContent, "27% unmet");
+  assert.match(panel.children.at(-1).children[0].children[2].textContent, /7% unused/);
+  render([a, b]);
+  assert.equal(elements.capacity, toggle);
+  assert.equal(toggle.open, true);
+  render([b]);
+  assert.equal(toggle.hidden, true);
+  b.hostRequests = true;
+  render([b]);
+  assert.match(elements.capacityPlans.children[0].children[0].textContent, /Codex · average/);
+});
+
 test("provider forecasts show coverage, gap times and storage fallback on the selected tab", () => {
   const claude = { complete: true, accounts: 2, estimated: 2, empty_at: at, until: reset };
   const codex = { complete: false, accounts: 3, estimated: 1 };

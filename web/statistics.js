@@ -444,12 +444,13 @@ const usageReport = (() => {
     for (const sample of pool_history) {
       const scores = (forecast_scores || []).filter(r => r.provider === sample.provider);
       const latest = stamp(sample.at) + " · " + pct(sample.remaining) + " usable";
-      const lines = scores.map(s => s.hours + "h · " + s.mae.toFixed(1) + " pts (n=" + fmt(s.samples) + ")");
+      const horizon = s => (s.mode ? s.mode + " · " : "") + s.hours + "h";
+      const lines = scores.map(s => horizon(s) + " · " + s.mae.toFixed(1) + " pts (n=" + fmt(s.samples) + ")");
       const item = el("div");
       item.append(el("strong", sample.provider === "claude" ? "Claude" : "Codex"),
         el("span", " · " + (lines.join("   /   ") || "Waiting for comparable readings")),
         el("small", "Last snapshot " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "")));
-      if (scores.length) item.title = scores.map(s => s.hours + "h · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
+      if (scores.length) item.title = scores.map(s => horizon(s) + " · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
       list.append(item);
     }
   }
