@@ -14,7 +14,7 @@ Existing session hits skip the callback. A full scheduler takes precedence.
 Schema 15 in [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122)
 adds the optional outcome observer proposed in [#9120](https://github.com/router-for-me/CLIProxyAPI/issues/9120).
 The dashboard reports how often the host applied a recommendation, a concurrent
-binding won, or no binding was made. These counters restart with the plugin.
+binding won, or no binding was made. The live counters restart with the plugin. Statistics keeps five-minute totals in SQLite and correlates delivered outcomes with usage by selection ID when available.
 Reports can arrive late or be lost. An applied recommendation describes the
 host's choice, even if the request later fails.
 

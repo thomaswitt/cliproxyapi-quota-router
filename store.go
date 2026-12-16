@@ -100,7 +100,7 @@ func initHistorySchema(db *sql.DB) error {
 		observed_ns INTEGER NOT NULL CHECK(observed_ns < reset_ns),
 		used REAL NOT NULL CHECK(used BETWEEN 0 AND 100),
 		PRIMARY KEY(bucket, account, window, reset_ns)
-	) WITHOUT ROWID;` + usageSchema + bindingSchema)
+	) WITHOUT ROWID;` + usageSchema + bindingSchema + routingSchema + visitSchema)
 	if err != nil {
 		return err
 	}

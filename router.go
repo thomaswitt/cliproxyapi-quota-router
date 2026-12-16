@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.4.0-pre2"
+const pluginVersion = "0.4.0-pre3"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -90,6 +90,7 @@ type hit struct {
 	At    time.Time `json:"at"`
 }
 type attempt struct {
+	failover              string
 	ID, Model, chartModel string
 	binding               bindingPoint
 }
@@ -605,7 +606,18 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 		r.saveBinding(previous.binding, false)
 	}
 	if gate == "" {
-		r.setAttempt(requestID, attempt{ID: id, Model: model, binding: point}, now)
+		next := attempt{ID: id, Model: model, binding: point}
+		if meta.Failover {
+			next.failover = "unknown"
+			if meta.Bound != nil {
+				if *meta.Bound {
+					next.failover = "bound"
+				} else {
+					next.failover = "temporary"
+				}
+			}
+		}
+		r.setAttempt(requestID, next, now)
 		return struct{}{}
 	}
 	r.saveBinding(point, false)
@@ -761,11 +773,14 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		}
 		return r.preferBinding(req.Candidates, time.Now()), nil
 	case "session_binding.outcome":
-		var event struct{ Provider, Result string }
+		var event struct {
+			Provider, Result string
+			SelectionID      string `json:"selection_id"`
+		}
 		if err := decode(raw, &event); err != nil {
 			return nil, err
 		}
-		r.recordBindingOutcome(event.Provider, event.Result)
+		r.recordBindingOutcome(event.Provider, event.Result, event.SelectionID)
 	case "model.static":
 		// In schema 12, this callback supplies host settings at startup and on reload.
 		// An empty model response leaves the host's provider catalogs untouched.
@@ -818,6 +833,12 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		r.mu.Lock()
 		a := r.active[req.RequestID]
 		if req.Outcome == "succeeded" {
+			now := time.Now()
+			acct := r.inventory[a.ID]
+			r.recordReturn(a.binding, acct.Provider, now)
+			if a.failover != "" {
+				r.routeEvent(now, acct.Provider, accountKey(acct), a.Model, "", "failover", a.failover)
+			}
 			r.saveBinding(a.binding, true)
 			if a.binding.Restored && r.restore.matches != nil {
 				r.restore.matches[a.binding.restoreProvider]++

@@ -321,6 +321,36 @@ const usageReport = (() => {
       : restore_since > edges[0] ? "Restores before " + stamp(restore_since) + " may be incomplete." : "";
   }
 
+  function routing({ routing, routing_since, edges }) {
+    byId("statsRouting").hidden = !routing?.length;
+    if (!routing?.length) return;
+    const count = (kind, detail) => routing.reduce((n, r) =>
+      n + (r.kind === kind && (!detail || detail === r.detail) ? r.events : 0), 0);
+    const evaluated = count("evaluation");
+    const suggested = evaluated - count("evaluation", "native");
+    const results = count("outcome");
+    const summary = [];
+    if (evaluated) summary.push(fmt(evaluated) + " evaluated", fmt(suggested) + " recommended");
+    if (results) summary.push(fmt(count("outcome", "applied")) + " applied of " + fmt(results) + " host reports");
+    if (count("return")) summary.push(fmt(count("return") - count("return", "changed")) + " of " + fmt(count("return")) + " returning bindings on the same account");
+    if (count("switch")) summary.push(fmt(count("switch")) + " serving account switches");
+    if (count("failure")) summary.push(fmt(count("failure")) + " failed attempts");
+    byId("statsRouteSummary").textContent = summary.join(" · ");
+    const table = el("table");
+    const header = table.createTHead().insertRow();
+    for (const name of ["Event", "Observation", "Provider", "From", "Account", "Model", "Count"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    for (const r of routing) {
+      const tr = body.insertRow();
+      for (const v of [r.kind, r.detail.replaceAll("_", " "), r.provider, r.previous, r.account, r.model, fmt(r.events)])
+        tr.append(el("td", v || "—"));
+    }
+    byId("statsRouteRows").replaceChildren(table);
+    const note = routing_since > edges[0] ? "Tracking since " + stamp(routing_since) + ". " : "";
+    byId("statsRouteNote").textContent = note + "Host reports can be missing or delayed. Switches record the serving account. A temporary fallback can count twice. Prior limits are context, not proof of cause.";
+  }
+
   function quota({ quota, edges }) {
     byId("statsQuota").hidden = !quota.length;
     const container = byId("statsQuotaRows");
@@ -372,6 +402,7 @@ const usageReport = (() => {
     }
     bindings(report);
     bindingEvents(report);
+    routing(report);
     quota(report);
     const notes = [];
     if (through) notes.push("Recorded through " + stamp(through) + " local time.");

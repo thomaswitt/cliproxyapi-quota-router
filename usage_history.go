@@ -29,6 +29,9 @@ type restoreKey struct {
 }
 
 type usageBatch struct {
+	outcomes        bool
+	routing         map[routingKey]int64
+	resumedAt       time.Time
 	run             [16]byte
 	seq, dropped    int64
 	start, through  time.Time
@@ -38,6 +41,10 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	outcomes        bool
+	routing         map[routingKey]int64
+	selections      map[[32]byte]selectionReport
+	resumedAt       time.Time
 	pending         []usageDelta
 	waiting         []usageDelta
 	writing         *usageBatch
@@ -116,7 +123,7 @@ func (h *usageHistory) nextBatch(now time.Time, stopping bool) *usageBatch {
 	if h.writing != nil {
 		return h.writing
 	}
-	if !stopping && len(h.pending) == 0 && len(h.restores) == 0 && !h.through.IsZero() && now.Sub(h.through) < time.Minute {
+	if !stopping && len(h.pending) == 0 && len(h.restores) == 0 && len(h.routing) == 0 && !h.through.IsZero() && now.Sub(h.through) < time.Minute {
 		return nil
 	}
 	if h.start.IsZero() {
@@ -125,7 +132,9 @@ func (h *usageHistory) nextBatch(now time.Time, stopping bool) *usageBatch {
 	}
 	h.seq++
 	h.writing = &usageBatch{run: h.run, seq: h.seq, start: h.start, through: now, dropped: h.dropped,
+		routing: h.routing, resumedAt: h.resumedAt, outcomes: h.outcomes,
 		deltas: h.pending, restores: h.restores, restoreTracking: h.restoreTracking}
+	h.routing = nil
 	h.pending = nil
 	h.restores = nil
 	return h.writing

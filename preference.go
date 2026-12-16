@@ -23,7 +23,7 @@ type preferenceStats struct {
 	Unbound       uint64 `json:"unbound"`
 }
 
-func (r *router) recordBindingOutcome(provider, result string) {
+func (r *router) recordBindingOutcome(provider, result, selectionID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Routing can be switched off while an earlier recommendation is in flight.
@@ -42,6 +42,9 @@ func (r *router) recordBindingOutcome(provider, result string) {
 		return
 	}
 	r.preferences[provider] = stats
+	now := time.Now()
+	r.routeEvent(now, provider, "", "", "", "outcome", result)
+	r.linkSelection(selectionID, selectionReport{at: now, provider: provider, outcome: result})
 }
 
 func (r *router) forecastRowLocked(a account, now time.Time) row {
@@ -102,5 +105,14 @@ func (r *router) preferBinding(candidates []affinityCandidate, now time.Time) af
 		}
 	}
 	r.preferences[provider] = stats
+	detail, selected := "native", ""
+	if reply.Handled {
+		detail = "suggested"
+		selected = accountKey(best.account)
+		if best.Priority < top {
+			detail = "lower_priority"
+		}
+	}
+	r.routeEvent(now, provider, selected, "", "", "evaluation", detail)
 	return reply
 }

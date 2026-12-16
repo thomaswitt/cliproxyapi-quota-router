@@ -1,0 +1,187 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"time"
+)
+
+// Events use a closed vocabulary. Missing dimensions stay empty, e.g. a
+// provider-level advisor callback doesn't identify a model or session.
+const routingSchema = `
+CREATE TABLE IF NOT EXISTS routing_runs (
+ run BLOB PRIMARY KEY, started_ns INTEGER NOT NULL, outcomes INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS routing_5m (
+ bucket INTEGER NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL,
+ model TEXT NOT NULL, previous TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT NOT NULL,
+ events INTEGER NOT NULL,
+ PRIMARY KEY(bucket,provider,account,model,previous,kind,detail)
+) WITHOUT ROWID;`
+
+type routingKey struct {
+	usageKey
+	previous, kind, detail string
+}
+
+func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels map[string]string, edges []int64) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='routing_5m')").Scan(&exists); err != nil || !exists {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, "SELECT coalesce(min(started_ns)/1000000000,0) FROM routing_runs").Scan(&s.RoutingSince); err != nil {
+		return err
+	}
+	rows, err := statisticsRows(ctx, tx, labels, `SELECT provider,account,model,previous,kind,detail,sum(events) AS events
+ FROM routing_5m WHERE bucket>=? AND bucket<? GROUP BY provider,account,model,previous,kind,detail
+ ORDER BY kind,events DESC,provider,account,model,previous,detail`, edges, false)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		for _, field := range []string{"account", "previous"} {
+			if id, _ := row[field].(string); id != "" {
+				row[field] = accountLabel(labels, id)
+			}
+		}
+	}
+	s.Routing = rows
+	return nil
+}
+
+func failureClass(code int) string {
+	switch code {
+	case 401, 403:
+		return "authentication"
+	case 429:
+		return "rate_limit"
+	case 408, 504:
+		return "timeout"
+	case 499:
+		return "cancelled"
+	}
+	if code >= 500 && code <= 599 {
+		return "server"
+	}
+	if code >= 400 && code <= 499 {
+		return "other_client"
+	}
+	return "unknown"
+}
+
+// Call under r.mu. In-flight callbacks must respect pauses and history changes.
+func (r *router) routeEvent(now time.Time, provider, account, model, previous, kind, detail string) {
+	if !r.config.saveBindings() || now.Before(r.trends.resumedAt) || (provider != "claude" && provider != "codex") {
+		return
+	}
+	h := &r.trends.usage
+	if model != "" && !modelName.MatchString(model) {
+		model = otherModels
+	}
+	k := routingKey{usageKey{historyBucket(now), provider, account, model}, previous, kind, detail}
+	if h.routing == nil {
+		h.routing = make(map[routingKey]int64)
+	}
+	if len(h.routing) >= maxPendingUsage && h.routing[k] == 0 {
+		h.dropped++
+		return
+	}
+	h.routing[k]++
+}
+
+func writeRoute(tx *sql.Tx, k routingKey, n int64) error {
+	_, err := tx.Exec(`INSERT INTO routing_5m(bucket,provider,account,model,previous,kind,detail,events)
+ VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET events=events+excluded.events`,
+		k.bucket, k.provider, k.account, k.model, k.previous, k.kind, k.detail, n)
+	return err
+}
+
+// Usage-derived events share the attempt's deduplication and commit boundary.
+func writeAttemptEvents(tx *sql.Tx, k usageKey, e usageEvent) error {
+	if e.Totals.Failed > 0 {
+		if e.ErrorClass == "" {
+			e.ErrorClass = "unknown"
+		}
+		if err := writeRoute(tx, routingKey{k, "", "failure", e.ErrorClass}, e.Totals.Failed); err != nil {
+			return err
+		}
+	}
+	if e.Totals.Switches > 0 {
+		if e.SwitchReason == "" {
+			e.SwitchReason = "unknown"
+		}
+		return writeRoute(tx, routingKey{k, e.PreviousAccount, "switch", e.SwitchReason}, e.Totals.Switches)
+	}
+	return nil
+}
+
+type selectionReport struct {
+	provider, account, model, outcome string
+	failed                            bool
+	at                                time.Time
+}
+
+// The observer is asynchronous. Join the two callbacks in either order and
+// discard the identifier. A missing callback is never inferred as a failure.
+func (r *router) linkSelection(id string, part selectionReport) {
+	if id == "" || len(id) > 128 || !r.config.BindingOutcomesSupported || !r.config.saveBindings() {
+		return
+	}
+	h := &r.trends.usage
+	if h.selections == nil {
+		h.selections = make(map[[32]byte]selectionReport)
+	}
+	key := sha256.Sum256([]byte(part.provider + "\x00" + id))
+	prior, exists := h.selections[key]
+	if !exists || part.at.Sub(prior.at) > time.Hour {
+		if len(h.selections) >= maxPendingUsage {
+			for k, v := range h.selections {
+				if part.at.Sub(v.at) > time.Hour {
+					delete(h.selections, k)
+				}
+			}
+			if len(h.selections) >= maxPendingUsage {
+				h.dropped++
+				return
+			}
+		}
+		h.selections[key] = part
+		return
+	}
+	if (prior.outcome == "") == (part.outcome == "") {
+		return
+	}
+	delete(h.selections, key)
+	if part.outcome != "" {
+		prior, part = part, prior
+	}
+	result := "succeeded"
+	if part.failed {
+		result = "failed"
+	}
+	r.routeEvent(part.at, part.provider, part.account, part.model, "", "execution", prior.outcome+"_"+result)
+}
+
+// A completed request on the original account is distinct from a confirmed
+// restoration. Only compare once, when an eligible saved identity returns.
+func (r *router) recordReturn(p bindingPoint, provider string, now time.Time) {
+	old, known := r.restore.before[p.Key]
+	if !known || p.At.IsZero() || p.At.Before(old.At) {
+		return
+	}
+	delete(r.restore.before, p.Key)
+	if p.At.Sub(old.At) >= bindingTTL || !r.config.saveBindings() {
+		return
+	}
+	detail := "changed"
+	if p.Restored {
+		detail = "confirmed"
+	} else if old.Account == p.Account {
+		detail = "same_account"
+	}
+	if provider == "" {
+		provider = p.restoreProvider
+	}
+	r.routeEvent(now, provider, p.Account, "", old.Account, "return", detail)
+}

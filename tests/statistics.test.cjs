@@ -215,3 +215,23 @@ test("binding events combine accounts by slot and preserve earlier restores acro
   assert.deepEqual(totals(), ["—", "0"]);
   assert.match(elements.statsEventPlot.children[0].textContent, /No binding events/);
 });
+
+test("routing summaries keep reports, successful returns and failures separate", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    routing: [
+      { kind: "evaluation", detail: "lower_priority", provider: "claude", events: 3 },
+      { kind: "outcome", detail: "applied", provider: "claude", events: 2 },
+      { kind: "return", detail: "same_account", provider: "claude", events: 1 },
+      { kind: "return", detail: "changed", provider: "claude", events: 2 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsRouting.hidden, false);
+  assert.match(elements.statsRouteSummary.textContent, /3 recommended · 2 applied of 2 host reports · 1 of 3 returning/);
+  data.routing = [];
+  await report.refresh();
+  assert.equal(elements.statsRouting.hidden, true);
+});

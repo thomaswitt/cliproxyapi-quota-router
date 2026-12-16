@@ -839,6 +839,8 @@ def run(source, folder, serve):
             assert resumed_at <= binding["last_used"] <= int(time.time())
             assert sum(row["restored"] for row in stats["bindings"]) == 1
             assert sum(row["restored"] for row in stats["restores"]) == 1
+            assert any(row["kind"] == "return" and row["detail"] == "confirmed"
+                       and row["account"] == team for row in stats["routing"])
             assert all(
                 row["account"] == team and row["slot"] in (0, 1)
                 for row in stats["restores"]
@@ -872,6 +874,13 @@ def run(source, folder, serve):
                 assert after[key] == before[key] + 1, (key, before, after)
             assert after["applied"] == before["applied"] + int(outcomes)
             assert after["superseded"] == after["unbound"] == 0
+            if outcomes:
+                def matched_execution():
+                    with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                        return db.execute(
+                            "SELECT 1 FROM routing_5m WHERE kind='execution' AND detail='applied_succeeded'"
+                        ).fetchone()
+                eventually(matched_execution)
             switches(claude_routing=False, history_enabled=True)
             assert b"personal" in message(session="native-order")
             assert b"team" in message(session="warm-team")

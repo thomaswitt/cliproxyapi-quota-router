@@ -6,7 +6,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.3.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.3.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64.
 
-The [v0.4.0-pre2 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre2) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre2`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
+The [v0.4.0-pre3 preview](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.4.0-pre3) adds Statistics and support for host-reported routing outcomes. For the preview, replace both occurrences of `0.3.0` in the install script with `0.4.0-pre3`. The plugin runs on older compatible hosts. [PR #9122](https://github.com/router-for-me/CLIProxyAPI/pull/9122) adds outcome reporting. Restoring assignments across proxy restarts additionally requires a [local host patch](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart).
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -120,11 +120,11 @@ An explicitly absent window is ignored while the observation is fresh. A missing
 
 While enabled, a background worker saves observations every 15 seconds and keeps 90 days of data. Each row contains a hash of the provider and account ID, window, reset time, utilization and observation time. The newest reading per five-minute bucket and reset wins. A storage error falls back to memory and is retried after a minute. Restored data can inform a trend but cannot unlock a reserved account.
 
-The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The comparison runs in memory. Restarts, requests missing session identity and late arrivals can leave gaps. A switch alone does not establish a cache miss.
+The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The live comparison runs in memory. Statistics compares committed visits across reloads. Missing identity, late completions and restarts before a flush can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity (v0.4.0-pre2).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity (v0.4.0-pre3).** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
 
-## Usage history (v0.4.0-pre2)
+## Usage history (v0.4.0-pre3)
 
 Open **Statistics** at the right of the provider tabs. The report covers all providers. Choose today or yesterday for hourly bars, or 7, 30 or 90 local calendar days for daily bars. Switch the chart between tokens, requests and estimated API cost. Group the table by model, account or day. The page reads SQLite on opening, on a range change and once a minute while visible. You can also refresh it manually.
 
@@ -151,6 +151,14 @@ sqlite3 -readonly -header -column "$HOME/.local/share/cliproxyapi/weekly-quota-r
 - `usage_seen` stores only SHA-256 digests of execution IDs with one-hour expiry to recognize replays across reloads. Expired entries are removed on the next write. Attempts without IDs cannot be deduplicated across deliveries. No prompts, responses, raw account identifiers or session IDs are stored.
 - `session_bindings` stores the latest assignment per scoped digest. `observed_ns` records selection time. A successful restoration sets `restored_ns`, which is cleared on reassignment or invalidation. An empty account invalidates a previous assignment. Expired rows are ignored and pruned while the writer runs.
 - `binding_restores_5m` counts successful restores per five-minute interval and account hash for 90 days. The first upgrade imports any confirmations still present in the binding snapshot. Earlier history can be incomplete. Subsequent requests on a warm binding do not increment the counter.
+
+### Routing history
+
+Statistics groups decisions and HTTP failure categories in five-minute intervals for 90 days. Expand **Decisions, switches and errors** to see how often the advisor suggested a change, what the host reported and which attempts succeeded. Schema 15 connects reports to usage via a short-lived selection digest held in memory. Reports can arrive late or go missing. Older hosts cannot confirm decisions.
+
+- `routing_5m` separates evaluations, host outcomes, matched executions, failovers, restore lookups, returning assignments, serving-account switches and failed attempts. A successful return on the same account can happen without a confirmed restore. Silent chats are excluded from return counts.
+- Switches include both accounts and the observed context on the previous account. A retry on the same trace can supply an error class. If evidence is insufficient the context is unknown. A temporary fallback and return can count twice without a permanent change.
+- `usage_visits` retains a hashed session/model key, the last serving account hash and start time for up to one hour while recording. Only Statistics uses it. Pausing history resets comparisons. Execution traces and failure bodies stay out of SQLite.
 
 ## Testing with Claude Code
 

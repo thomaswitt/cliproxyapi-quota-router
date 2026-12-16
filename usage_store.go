@@ -186,11 +186,20 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		return err
 	}
 	before := now.Add(-storeRetention)
+	if _, err := tx.Exec("INSERT OR IGNORE INTO routing_runs(run,started_ns,outcomes) VALUES(?,?,?)", batch.run[:], batch.start.UnixNano(), batch.outcomes); err != nil {
+		return err
+	}
+	expireVisits := now.Add(-time.Hour).UnixNano()
+	if !batch.resumedAt.IsZero() {
+		expireVisits = max(expireVisits, batch.resumedAt.UnixNano()-1)
+	}
 	for _, q := range []struct {
 		sql    string
 		cutoff int64
 	}{
 		{"DELETE FROM usage_seen WHERE expires <= ?", now.Unix()},
+		{"DELETE FROM routing_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM usage_visits WHERE started_ns <= ?", expireVisits},
 		{"DELETE FROM usage_runs WHERE through_ns < ?", before.UnixNano()},
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
@@ -208,6 +217,16 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 			VALUES (?, ?, ?) ON CONFLICT(bucket, account) DO UPDATE SET restored=restored+excluded.restored`,
 			key.bucket, key.account, count); err != nil {
 			return err
+		}
+	}
+	if _, err := tx.Exec("DELETE FROM routing_runs WHERE run NOT IN (SELECT run FROM usage_runs)"); err != nil {
+		return err
+	}
+	for key, n := range batch.routing {
+		if key.bucket >= historyBucket(before) {
+			if err := writeRoute(tx, key, n); err != nil {
+				return err
+			}
 		}
 	}
 	if len(batch.deltas) > 0 {
@@ -264,12 +283,18 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
 		} else if k.model != otherModels {
 			names[k.model] = true
 		}
+		d.event.Totals.classifyUsage(k.provider)
+		if err := writeVisit(tx, k, &d.event, now); err != nil {
+			return err
+		}
+		if err := writeAttemptEvents(tx, k, d.event); err != nil {
+			return err
+		}
 		g := groups[k]
 		if g == nil {
 			g = &usageGroup{bins: make(map[int]*timingCounts)}
 			groups[k] = g
 		}
-		d.event.Totals.classifyUsage(k.provider)
 		g.record(d.event)
 	}
 	if _, err := tx.Exec("UPDATE usage_runs SET duplicates=duplicates+?, missing_ids=missing_ids+? WHERE run=?", duplicates, missing, batch.run[:]); err != nil {

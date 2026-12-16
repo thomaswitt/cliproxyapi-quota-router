@@ -81,6 +81,8 @@ func (r *router) applySettings(s settings) {
 	}
 	r.config = s
 	r.trends.usage.restoreTracking = s.BindingRestoreStart > 0
+	r.trends.usage.resumedAt = r.trends.resumedAt
+	r.trends.usage.outcomes = s.BindingOutcomesSupported
 	r.setHostProxyLocked(nil)
 	r.mu.Unlock()
 	if s.Enabled && s.HistoryEnabled && s.HistoryPath != "" && r.stopHistory == nil {
@@ -252,7 +254,7 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 			r.trends.usage.through = usage.through
 		}
 		r.trends.storage = "sqlite"
-		more := len(r.trends.usage.pending) > 0 || len(r.trends.usage.restores) > 0
+		more := len(r.trends.usage.pending) > 0 || len(r.trends.usage.restores) > 0 || len(r.trends.usage.routing) > 0
 		r.mu.Unlock()
 		if stopping {
 			if more {

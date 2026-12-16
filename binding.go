@@ -83,6 +83,7 @@ func (r *router) saveBinding(p bindingPoint, accepted bool) {
 }
 
 type bindingRestore struct {
+	before      map[[32]byte]bindingPoint
 	initialized bool
 	failed      bool
 	points      map[[32]byte]bindingPoint
@@ -97,6 +98,7 @@ func (r *router) prepareRestore(s settings) {
 	if !enabled || r.restore.initialized {
 		if !enabled || r.config.HistoryPath != s.HistoryPath {
 			r.restore.points = nil
+			r.restore.before = nil
 		}
 		r.restore.initialized = true
 		r.mu.Unlock()
@@ -110,10 +112,12 @@ func (r *router) prepareRestore(s settings) {
 	defer r.mu.Unlock()
 	r.restore.failed = err != nil
 	r.restore.points = make(map[[32]byte]bindingPoint, len(points))
+	r.restore.before = make(map[[32]byte]bindingPoint, len(points))
 	r.restore.matches = make(map[string]uint64)
 	for _, p := range points {
 		if p.At.UnixNano() < s.BindingRestoreStart {
 			r.restore.points[p.Key] = p
+			r.restore.before[p.Key] = p
 		}
 	}
 }
@@ -142,9 +146,12 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 	}
 	ttl := time.Duration(min(req.TTL, int64(bindingTTL/time.Second))) * time.Second
 	if now.Before(p.At) || now.Sub(p.At) >= ttl {
+		delete(r.restore.before, key)
+		r.restoreEvent(now, p, "expired")
 		delete(r.restore.points, key)
 		return affinityReply{}
 	}
+	reason := "ineligible"
 	for _, c := range req.Candidates {
 		if c.ID == "" || !r.config.routingEnabled(c.Provider) {
 			continue
@@ -163,14 +170,33 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 		}
 		row := r.forecastRowLocked(a, now)
 		if !row.canStart(now) {
+			reason = "blocked"
+			if row.Gate == "unknown" {
+				reason = "missing_quota"
+			}
 			break
 		}
 		// Concurrent cold picks must see the same hint until the selected
 		// request reaches the interceptor. The host resolves competing writes.
 		p.restoreProvider = a.Provider
 		r.restore.points[key] = p
+		r.restoreEvent(now, p, "suggested")
 		return affinityReply{Handled: true, AuthID: c.ID}
 	}
+	r.restoreEvent(now, p, reason)
 	delete(r.restore.points, key)
 	return affinityReply{}
+}
+
+func (r *router) restoreEvent(now time.Time, p bindingPoint, detail string) {
+	if p.restoreProvider != "" {
+		r.routeEvent(now, p.restoreProvider, p.Account, "", "", "lookup", detail)
+		return
+	}
+	for _, a := range r.inventory {
+		if accountKey(a) == p.Account {
+			r.routeEvent(now, a.Provider, p.Account, "", "", "lookup", detail)
+			return
+		}
+	}
 }

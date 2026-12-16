@@ -17,6 +17,8 @@ const (
 
 // Field names match CLIProxyAPI's pluginapi.UsageRecord. Durations are nanoseconds.
 type usageRecord struct {
+	SelectionID, TraceID                    string
+	Failure                                 struct{ StatusCode int }
 	RequestID, AuthID, Model, ResponseModel string
 	SessionID, ParentSessionID              string
 	ResponseHeaders                         http.Header
@@ -203,7 +205,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	a, monitored := r.inventory[u.AuthID]
 	if !monitored {
 		if u.Generate && !r.inventoryReady {
-			r.enqueueUsage(account{ID: u.AuthID}, u.historyModel(), u.RequestID, at, now, u.event())
+			r.enqueueUsage(account{ID: u.AuthID}, u.historyModel(), u.RequestID, at, now, u.historicalEvent(at, r.trends.resumedAt))
 		}
 		return
 	}
@@ -226,7 +228,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if at.Unix() < oldest || at.Before(r.startedAt) {
 		// The host can deliver queued attempts after a reload. Only the
 		// persistent history can recognize an attempt from the previous run.
-		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, u.event())
+		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, u.historicalEvent(at, r.trends.resumedAt))
 		return
 	}
 	perAccount := r.usage[u.AuthID]
@@ -235,7 +237,8 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		r.usage[u.AuthID] = perAccount
 	}
 	if b, event := perAccount.add(u, at.Unix(), oldest); b != nil {
-		r.trackSession(b, &event.Totals, a.Provider, u, at)
+		r.linkSelection(u.SelectionID, selectionReport{provider: a.Provider, account: accountKey(a), model: u.historyModel(), failed: u.Failed, at: now})
+		event.Visit = r.trackSession(b, &event.Totals, a.Provider, u, at)
 		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, event)
 	}
 }
@@ -257,45 +260,60 @@ func (c *cacheActivity) add(other cacheActivity) {
 }
 
 type sessionVisit struct {
-	account string
-	at      time.Time
+	account     string
+	at          time.Time
+	failedTrace [32]byte
+	failedAt    time.Time
+	status      int
 }
 
 // Compare successful starts, not completion order. A long stream may finish
 // after its successor. Separate child sessions must not look like switches.
-func (r *router) trackSession(b *usageBucket, totals *usageTotals, provider string, u usageRecord, completed time.Time) {
-	if u.Failed || u.Model == "" || strings.TrimSpace(u.SessionID) == "" || len(u.SessionID) > 1024 {
-		return
+func (r *router) trackSession(b *usageBucket, totals *usageTotals, provider string, u usageRecord, completed time.Time) *visitSample {
+	v := u.visit(completed)
+	if v == nil {
+		return nil
 	}
-	at := u.RequestedAt
-	if at.IsZero() || at.After(completed) {
-		at = completed
-	}
-	key := sha256.Sum256([]byte(provider + "\x00" + u.Model + "\x00" + u.SessionID))
+	at := v.at
+	key := v.key(provider)
 	last, known := r.sessions[key]
+	if u.Failed {
+		if known && last.account == u.AuthID && at.After(last.at) && completed.After(last.failedAt) && u.TraceID != "" && len(u.TraceID) <= 64 {
+			last.failedTrace = sha256.Sum256([]byte(u.TraceID))
+			last.failedAt, last.status = completed, u.Failure.StatusCode
+			r.sessions[key] = last
+		}
+		return nil
+	}
 	if !known && len(r.sessions) >= 4096 {
-		return
+		return nil
 	}
 	if known && !at.After(last.at) {
-		return
+		return nil
 	}
 	b.Tracked++
-	r.sessions[key] = sessionVisit{u.AuthID, at}
-	totals.Tracked = 1
-	if !known || at.Sub(last.at) >= time.Hour {
-		return
-	}
-	b.Continuations++
-	if last.account != u.AuthID {
-		b.Switches++
+	r.sessions[key] = sessionVisit{account: u.AuthID, at: at}
+	comparable := known && at.Sub(last.at) < time.Hour
+	if comparable {
+		b.Continuations++
+		if last.account != u.AuthID {
+			b.Switches++
+		}
 	}
 	// Live statistics continue during a pause. Historical comparisons must
 	// start with two attempts from the same uninterrupted recording period.
-	if !last.at.Before(r.trends.resumedAt) {
+	if at.Before(r.trends.resumedAt) {
+		return nil
+	}
+	totals.Tracked = 1
+	if comparable && !last.at.Before(r.trends.resumedAt) {
 		totals.Continuations = 1
 		if last.account != u.AuthID {
 			totals.Switches = 1
 			totals.SwitchCacheCreation = totals.CacheCreation
+			v.previous = accountKey(account{Provider: provider, ID: last.account})
+			v.context = r.switchContext(last, u.TraceID, at)
 		}
 	}
+	return v
 }

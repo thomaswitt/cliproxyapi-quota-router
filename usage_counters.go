@@ -8,8 +8,10 @@ import (
 
 // One generation attempt, with no request, session or account identifiers.
 type usageEvent struct {
-	Totals              usageTotals
-	TTFTBin, LatencyBin int
+	Visit                                     *visitSample
+	PreviousAccount, SwitchReason, ErrorClass string
+	Totals                                    usageTotals
+	TTFTBin, LatencyBin                       int
 }
 
 // Keep native counters separate. Cached tokens can overlap input, reasoning
@@ -86,6 +88,7 @@ func (u *usageRecord) event() usageEvent {
 	}
 	if u.Failed {
 		t.Failed = 1
+		e.ErrorClass = failureClass(u.Failure.StatusCode)
 	} else {
 		t.Success = 1
 		e.LatencyBin = durationBin(u.Latency)

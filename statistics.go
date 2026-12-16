@@ -129,6 +129,8 @@ const statisticsTimingSQL = `
 	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ? GROUP BY bin ORDER BY bin`
 
 type statisticsReport struct {
+	Routing          []map[string]any `json:"routing"`
+	RoutingSince     int64            `json:"routing_since"`
 	Enabled          bool             `json:"enabled"`
 	Available        bool             `json:"available"`
 	From             int64            `json:"from"`
@@ -290,6 +292,9 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	report.Available = true
+	if err := report.readRouting(ctx, tx, labels, edges); err != nil {
+		return nil, err
+	}
 	if err := report.readBindings(ctx, tx, labels, edges, now, cfg.BindingRestoreStart); err != nil {
 		return nil, err
 	}
