@@ -4,9 +4,9 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.5.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.5.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64. The seven-day forecast uses hourly usage patterns and simulates weekly resets. Open **7-day capacity** to compare demand with available quota.
+The [v0.5.6 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.5.6) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Weekly quota coverage** shows when the pool runs out and when each account can serve again. Open **Statistics → Weekly plan lifetime** to compare five-day and seven-day schedules.
 
-[CLIProxyAPI v8.1.29](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.29) supports account recommendations for new bindings and reports which recommendations it applied. Restoring assignments across proxy restarts additionally requires a [local host patch](https://github.com/thomaswitt/cliproxyapi-quota-router/blob/v0.5.0/docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart). When upgrading from a preview, move previous libraries outside the plugin directory before restarting the host.
+[CLIProxyAPI v8.1.29](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.29) supports account recommendations for new bindings and reports which recommendations it applied. Restoring assignments across proxy restarts additionally requires a [local host patch](https://github.com/thomaswitt/cliproxyapi-quota-router/blob/v0.5.6/docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart). When upgrading from a preview, move previous libraries outside the plugin directory before restarting the host.
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -21,8 +21,8 @@ The [v0.5.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/rele
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.5.0"
-  archive="weekly-quota-router_0.5.0_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.5.6"
+  archive="weekly-quota-router_0.5.6_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -80,7 +80,7 @@ Expand a limit on the account card to see when it was measured and how long it m
 
 The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and weekly quota coverage.
 
-![Weekly quota dashboard with synthetic Claude and Codex accounts](docs/dashboard.png)
+![Weekly quota coverage for three example Claude accounts with an 18-hour gap before the next reset](docs/dashboard.png)
 
 ## Quota forecast
 
@@ -213,7 +213,7 @@ make build
 
 Set `plugins.dir` to the absolute path of this checkout’s `dist` directory to load the local build. The setting applies to all plugins. Restart the proxy after rebuilding at the same path.
 
-`make store-package` builds a store ZIP for the current platform. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.25` with Python 3.11+. The test uses fictitious accounts and a local HTTP server. A build overlay restricts the Go network dialer in the disposable host and plugin to loopback addresses.
+`make store-package` builds a store ZIP for the current platform. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.29` with Python 3.11+. The test uses fictitious accounts and a local HTTP server. A build overlay restricts the Go network dialer in the disposable host and plugin to loopback addresses.
 
 GitHub Actions builds and load-tests all six packages on pushes to `main`. To publish a release, update `pluginVersion` in `router.go` and push the matching `v<version>` tag. The workflow publishes the six ZIPs and a single `checksums.txt` once every platform passes.
 

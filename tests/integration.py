@@ -1,5 +1,5 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
-Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.25 [--serve]
+Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.29 [--serve]
 Schema 14+ is detected automatically. Set QR_TEST_AFFINITY=1 for the local prototype.
 Set QR_MIGRATE_FROM to an older checkout to test a host upgrade at the first restart.
 The host and plugin use loopback upstreams. The plugin's manual double-click

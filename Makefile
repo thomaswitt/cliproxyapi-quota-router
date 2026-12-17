@@ -71,5 +71,5 @@ test:
 	node --test tests/*.test.cjs
 
 integration:
-	@test -n "$(CPA_SOURCE)" || { echo "Set CPA_SOURCE to a CLIProxyAPI v8.1.18 source checkout"; exit 1; }
+	@test -n "$(CPA_SOURCE)" || { echo "Set CPA_SOURCE to a CLIProxyAPI source checkout, e.g. v8.1.29"; exit 1; }
 	python3 tests/integration.py "$(CPA_SOURCE)"
