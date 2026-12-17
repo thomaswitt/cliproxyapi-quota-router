@@ -25,7 +25,7 @@ type visitSample struct {
 }
 
 func (u *usageRecord) visit(completed time.Time) *visitSample {
-	if u.Model == "" || strings.TrimSpace(u.SessionID) == "" || len(u.SessionID) > 1024 || strings.ContainsRune(u.Model, 0) {
+	if strings.TrimSpace(u.Model) == "" || strings.TrimSpace(u.SessionID) == "" || len(u.SessionID) > 1024 || strings.ContainsRune(u.Model, 0) {
 		return nil
 	}
 	at := u.RequestedAt
@@ -104,6 +104,7 @@ func writeVisit(tx *sql.Tx, k usageKey, e *usageEvent, now time.Time) error {
 		}
 		if started > v.at.Add(-time.Hour).UnixNano() {
 			t.Continuations = 1
+			e.visitGap = time.Duration(v.at.UnixNano() - started)
 			if previous != k.account {
 				t.Switches = 1
 				t.SwitchCacheCreation = max(t.CacheCreation, t.ExtraWrite)

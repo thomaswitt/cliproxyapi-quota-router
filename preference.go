@@ -114,5 +114,52 @@ func (r *router) preferBinding(candidates []affinityCandidate, now time.Time) af
 		}
 	}
 	r.routeEvent(now, provider, selected, "", "", "evaluation", detail)
+	if r.config.saveBindings() {
+		if comparison := compareResetOrder(rows, best, reply.Handled, now); comparison != "" {
+			r.routeEvent(now, provider, "", "", "", "reset_comparison", comparison)
+		}
+	}
 	return reply
+}
+
+// Only weekly resets affect this ordering. The existing sufficient class
+// already checks the 60-minute horizon for every applicable window.
+func compareResetOrder(rows []row, best *row, handled bool, now time.Time) string {
+	if best == nil || best.Forecast.Class != "sufficient" || best.Forecast.Weekly == nil || !best.Forecast.Weekly.Reset.After(now) {
+		return ""
+	}
+	first := best
+	var comparable, tied bool
+	for i := range rows {
+		a := &rows[i]
+		if a.ID == best.ID || !a.canStart(now) || a.Forecast.Class != "sufficient" {
+			continue
+		}
+		tied = tied || a.Priority == best.Priority
+		if a.Forecast.Weekly == nil || !a.Forecast.Weekly.Reset.After(now) {
+			continue
+		}
+		comparable = true
+		reset, earliest := a.Forecast.Weekly.Reset, first.Forecast.Weekly.Reset
+		if reset.Before(earliest) || reset.Equal(earliest) &&
+			(a.Priority > first.Priority || a.Priority == first.Priority && a.ID < first.ID) {
+			first = a
+		}
+	}
+	if !comparable {
+		return ""
+	}
+	// A deferral reveals no host choice. Only compare against a unique
+	// priority leader, keeping those counts apart from explicit advice.
+	if !handled && tied {
+		return "tie"
+	}
+	result := "same"
+	if first.ID != best.ID {
+		result = "different"
+	}
+	if !handled {
+		return "native_" + result
+	}
+	return result
 }

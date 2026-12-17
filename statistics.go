@@ -141,6 +141,8 @@ const statisticsTimingSQL = `
 	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ?`
 
 type statisticsReport struct {
+	CacheHealth      []cacheHealthRow  `json:"cache_health"`
+	CacheHealthSince int64             `json:"cache_health_since"`
 	QuotaSummary     []quotaSummary    `json:"quota_summary"`
 	PlanLifetimes    []planLifetime    `json:"plan_lifetimes"`
 	PoolHistory      []forecastSample  `json:"pool_history"`
@@ -466,6 +468,9 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return report, nil
 	}
 	if err := report.readCoverage(ctx, tx, edges); err != nil {
+		return nil, err
+	}
+	if err := report.readCacheHealth(ctx, tx, edges, filter, args); err != nil {
 		return nil, err
 	}
 	// A paused history can still have the original five-minute counter schema.

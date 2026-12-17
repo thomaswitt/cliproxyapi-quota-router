@@ -174,6 +174,15 @@
                 <small id="statsPricing"></small>
               </section>
               <div id="statsDetails"></div>
+              <section id="statsCacheHealth" class="statsChart" hidden>
+                <h3 id="statsCacheTitle">Claude cache health</h3>
+                <small id="statsCacheNote"></small>
+                <div id="statsCacheRows" class="statsScroll"></div>
+                <details>
+                  <summary>What counts as a large write?</summary>
+                  <small>We compare successful follow-ups in the same session and model less than an hour apart, with usable token counts. A large write stores at least half the input context in cache. The rate counts large writes per 100 follow-ups in each row. Neither the pause nor an account switch establishes why a write occurred.</small>
+                </details>
+              </section>
               <section id="statsHeat" hidden>
                 <h3>Attempts by weekday and hour</h3>
                 <div id="statsHeatGrid"></div>
@@ -222,6 +231,15 @@
               <h3>Account availability</h3>
               <div id="statsAvailabilityRows" class="statsScroll"></div>
               <small>Observed account states only. Unused quota is the last usable balance before each weekly reset, after reserves. Hover for measurement age.</small>
+            </section>
+            <section id="statsReset" class="statsChart" hidden>
+              <h3>Earlier weekly resets <span>Dry run</span></h3>
+              <div id="statsResetRows" class="statsScroll"></div>
+              <details>
+                <summary>What the comparison measures</summary>
+                <small>Only new binding decisions with two or more eligible accounts, known weekly resets and at least an hour of projected headroom qualify. Host choices are unknown when the advisor defers.</small>
+                <small>The separate 7-day simulation spends weekly quota in each order, after reserves. It cannot replay session bindings, model restrictions or 5-hour limits. No routing changes are applied.</small>
+              </details>
             </section>
             <section id="statsForecast" hidden>
               <h3>Forecast accuracy</h3>

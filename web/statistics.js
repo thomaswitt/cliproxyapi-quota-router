@@ -353,6 +353,48 @@ const usageReport = (() => {
     ]);
   }
 
+  function cacheHealth({ usage, edges, cache_health, cache_health_since }) {
+    const section = byId("statsCacheHealth");
+    section.hidden = !usage.some(row => row.provider === "claude");
+    if (section.hidden) return;
+    const note = byId("statsCacheNote"), container = byId("statsCacheRows");
+    container.replaceChildren();
+    if (!cache_health_since) {
+      note.textContent = "Cache health tracking was unavailable for this period.";
+      return;
+    }
+    note.textContent = cache_health_since > edges[0] ? "Tracking started " + stamp(cache_health_since) + "." : "";
+    if (!cache_health?.some(row => row.eligible)) {
+      note.textContent = (note.textContent + " No comparable Claude follow-ups for these filters.").trim();
+      return;
+    }
+    const table = el("table");
+    table.setAttribute("aria-labelledby", "statsCacheTitle");
+    const header = table.createTHead().insertRow();
+    for (const name of ["Pause · account", "Follow-ups", "Large writes", "Per 100", "Tokens written", "In large writes"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    for (const idle of [false, true]) {
+      for (const switched of [false, true]) {
+        const row = cache_health.find(r => r.idle === idle && r.switched === switched);
+        const tr = body.insertRow();
+        const th = el("th", (idle ? "5 to <60 min" : "Under 5 min") + (switched ? " · Switched" : " · Same account"));
+        th.scope = "row";
+        tr.append(th);
+        if (!row?.eligible) {
+          const empty = el("td", "No comparable follow-ups");
+          empty.colSpan = 5;
+          tr.append(empty);
+          continue;
+        }
+        const rate = 100 * row.large / row.eligible;
+        tr.append(el("td", fmt(row.eligible)), el("td", fmt(row.large)), el("td", rate > 0 && rate < 0.01 ? "<0.01" : fmt(rate)),
+          el("td", fmt(row.written_tokens)), el("td", fmt(row.large_tokens)));
+      }
+    }
+    container.append(table);
+  }
+
   function bindings({ bindings, restore_supported }) {
     byId("statsBindings").hidden = !bindings;
     if (!bindings) return;
@@ -418,6 +460,7 @@ const usageReport = (() => {
   }
 
   function routing({ routing, routing_since, outcome_coverage, edges }) {
+    routing = routing?.filter(r => r.kind !== "reset_comparison");
     byId("statsRouting").hidden = !routing?.length;
     if (!routing?.length) return;
     const count = (kind, detail) => routing.reduce((n, r) =>
@@ -449,6 +492,52 @@ const usageReport = (() => {
       : (outcome_coverage === "partial" ? "The host supported outcome reporting for only part of this period. " : "") +
         "Host reports can be missing or delayed.";
     byId("statsRouteNote").textContent = note + coverage + " Switches record the serving account. A temporary fallback can count twice. Prior limits alone cannot establish the cause.";
+  }
+
+  function resetComparison({ routing, quota_summary, filters }, live) {
+    const list = byId("statsResetRows");
+    list.replaceChildren();
+    // Advisor decisions have no model or selected account dimension.
+    if (filters.account || filters.model) {
+      byId("statsReset").hidden = true;
+      return;
+    }
+    for (const provider of ["claude", "codex"]) {
+      if (filters.provider && filters.provider !== provider) continue;
+      const events = (routing || []).filter(r => r.kind === "reset_comparison" && r.provider === provider);
+      const accounts = live?.accounts.filter(a => a.provider === provider) ?? [];
+      const plan = statisticsPlans([], accounts, live?.data.capacity?.[provider], Date.now()).projection;
+      if (!events.length && !plan?.reset_first) continue;
+      const resets = (quota_summary || []).filter(s => s.provider === provider).flatMap(s => s.resets);
+      const measured = resets.length ? fmt(resets.filter(r => r.unused_pct > 0).length) + " of " +
+        fmt(resets.length) + " measured resets left quota unused" : "No measured resets in this period";
+      const heading = el("div", undefined, "planHeading");
+      heading.append(el("strong", provider === "claude" ? "Claude" : "Codex"), el("small", measured));
+      list.append(heading);
+      const count = detail => events.reduce((n, r) => n + (r.detail === detail ? r.events : 0), 0);
+      const changed = count("different"), deferred = count("native_different");
+      const info = [];
+      if (changed + count("same")) info.push(fmt(changed) + " of " + fmt(changed + count("same")) + " recommendations would differ");
+      if (deferred + count("native_same")) info.push("Host decides · " + fmt(deferred) + " of " +
+        fmt(deferred + count("native_same")) + " would differ from the priority leader");
+      if (count("tie")) info.push(fmt(count("tie")) + " priority ties excluded");
+      list.append(el("small", info.join(" · ") || "No eligible comparisons recorded in this period."));
+      const alt = plan?.reset_first;
+      if (!alt) continue;
+      const table = el("table");
+      const header = table.createTHead().insertRow();
+      for (const name of ["Next 7 days · simulated", "Unused at resets", "Unmet demand", "Time in gaps"])
+        header.append(el("th", name));
+      const body = table.createTBody();
+      const seconds = plan.gaps.reduce((s, g) => s + (Date.parse(g.end) - Date.parse(g.start)) / 1000, 0);
+      for (const [label, scenario, duration] of [["Priority first", plan, seconds], ["Reset first", alt, alt.gap_seconds]]) {
+        const row = body.insertRow();
+        row.append(el("th", label), el("td", fmt(scenario.unused) + " pts"), el("td", fmt(scenario.unmet) + " pts"),
+          el("td", duration > 0 ? (duration < 60 ? "<1m" : timeUntil(duration * 1000, 0)) : "None"));
+      }
+      list.append(table);
+    }
+    byId("statsReset").hidden = !list.children.length;
   }
 
   function availability({ quota_summary }) {
@@ -684,6 +773,7 @@ const usageReport = (() => {
       chart();
       breakdown();
       details(report);
+      cacheHealth(report);
       heatmap();
     }
     bindings(report);
@@ -691,6 +781,7 @@ const usageReport = (() => {
     routing(report);
     planLifetime(report, live);
     availability(report);
+    resetComparison(report, live);
     forecasts(report);
     quota("statsQuota", report.quota);
     quota("statsFiveHour", report.five_hour);

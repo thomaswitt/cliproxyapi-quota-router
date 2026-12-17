@@ -9,6 +9,7 @@ import (
 // One generation attempt, with no request, session or account identifiers.
 type usageEvent struct {
 	Visit                                     *visitSample
+	visitGap                                  time.Duration
 	PreviousAccount, SwitchReason, ErrorClass string
 	Totals                                    usageTotals
 	TTFTBin, LatencyBin                       int

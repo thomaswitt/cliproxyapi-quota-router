@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.5.6"
+const pluginVersion = "0.6.0-pre1"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -717,6 +717,16 @@ func (r *router) overview(now time.Time) any {
 }
 
 func (r *router) overviewWithWorkweek(now time.Time, workweek *time.Location) any {
+	status, plans := r.dashboardSnapshot(now, workweek)
+	if workweek != nil {
+		for _, p := range plans {
+			p.compareResets()
+		}
+	}
+	return status
+}
+
+func (r *router) dashboardSnapshot(now time.Time, workweek *time.Location) (map[string]any, map[string]*capacityPlan) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	rows := make([]row, 0, len(r.inventory))
@@ -784,7 +794,7 @@ func (r *router) overviewWithWorkweek(now time.Time, workweek *time.Location) an
 		"active_by_model":             r.history.current.models,
 		"active_by_provider_model":    activeModels,
 		"usage_seconds":               min(float64(usageWindowSeconds), max(0, now.Sub(r.startedAt).Seconds())),
-	}
+	}, plans
 }
 func decode(raw []byte, v any) error {
 	if err := json.Unmarshal(raw, v); err != nil {

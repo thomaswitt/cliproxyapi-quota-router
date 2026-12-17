@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS usage_timing_5m (
 	ttft INTEGER NOT NULL,
 	latency INTEGER NOT NULL,
 	PRIMARY KEY(bucket,provider,account,model,bin)
-) WITHOUT ROWID;`
+) WITHOUT ROWID;` + cacheHealthSchema
 
 var usageColumns = strings.Fields(`success failed streams missing_tokens input_tokens output_tokens
 		reasoning_tokens cached_tokens cache_read_tokens cache_creation_tokens total_tokens
@@ -84,6 +84,15 @@ var legacyUsageExtras = map[string]string{
 }
 
 func migrateUsage(tx *sql.Tx) error {
+	var tracking bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='cache_tracking')").Scan(&tracking); err != nil {
+		return err
+	}
+	if !tracking {
+		if _, err := tx.Exec("ALTER TABLE usage_runs ADD COLUMN cache_tracking INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return err
+		}
+	}
 	var backfill []string
 	for _, column := range usageColumns {
 		expr, ok := legacyUsageExtras[column]
@@ -124,7 +133,8 @@ var addUsageSQL = func() string {
 
 type usageGroup struct {
 	usageTotals
-	bins map[int]*timingCounts
+	bins  map[int]*timingCounts
+	cache [4]cacheHealthRow
 }
 
 type timingCounts struct{ ttft, latency int64 }
@@ -174,8 +184,8 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking)
-		VALUES (?,?,?,?,?,?) ON CONFLICT(run) DO UPDATE SET
+	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking,cache_tracking)
+		VALUES (?,?,?,?,?,?,1) ON CONFLICT(run) DO UPDATE SET
 		through_ns=excluded.through_ns, sequence=excluded.sequence, dropped=excluded.dropped
 		WHERE usage_runs.sequence < excluded.sequence`,
 		batch.run[:], batch.start.UnixNano(), batch.through.UnixNano(), batch.seq, batch.dropped, batch.restoreTracking)
@@ -203,6 +213,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		{"DELETE FROM usage_runs WHERE through_ns < ?", before.UnixNano()},
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM cache_health_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM binding_restores_5m WHERE bucket < ?", historyBucket(before)},
 	} {
 		if _, err := tx.Exec(q.sql, q.cutoff); err != nil {
@@ -295,6 +306,9 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
 			g = &usageGroup{bins: make(map[int]*timingCounts)}
 			groups[k] = g
 		}
+		if k.provider == "claude" {
+			g.recordCacheHealth(d.event)
+		}
 		g.record(d.event)
 	}
 	if _, err := tx.Exec("UPDATE usage_runs SET duplicates=duplicates+?, missing_ids=missing_ids+? WHERE run=?", duplicates, missing, batch.run[:]); err != nil {
@@ -313,6 +327,9 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
 	}
 	defer timing.Close()
 	for k, g := range groups {
+		if err := g.saveCacheHealth(tx, k); err != nil {
+			return err
+		}
 		if _, err := totals.Exec(k.bucket, k.provider, k.account, k.model,
 			g.Success, g.Failed, g.Streams, g.MissingTokens, g.Input, g.Output, g.Reasoning, g.Cached, g.CacheRead,
 			g.CacheCreation, g.Total, g.CacheCreation5m, g.CacheCreation1h, g.Cache5mReported, g.Cache1hReported,

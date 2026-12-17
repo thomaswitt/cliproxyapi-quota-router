@@ -24,7 +24,35 @@ type capacityPlan struct {
 	Resets            []capacityReset            `json:"resets"`
 	Windows           map[string]*capacityWindow `json:"windows"`
 	Workweek          *capacityScenario          `json:"workweek,omitempty"`
+	ResetFirst        *resetScenario             `json:"reset_first,omitempty"`
+	// Private copies allow Statistics to replay the forecast after releasing the router lock.
+	members []capacityMember
+	hourly  [24]float64
 }
+
+type resetScenario struct {
+	Unmet      float64 `json:"unmet"`
+	Unused     float64 `json:"unused"`
+	GapSeconds float64 `json:"gap_seconds"`
+}
+
+func (p *capacityPlan) compareResets() {
+	if p == nil || len(p.members) < 2 {
+		return
+	}
+	alt := p.scenario()
+	alt.project(slices.Clone(p.members), p.rate, nil, true)
+	p.ResetFirst = &resetScenario{Unmet: alt.Unmet, Unused: alt.Unused}
+	for _, gap := range alt.Gaps {
+		p.ResetFirst.GapSeconds += gap.End.Sub(gap.Start).Seconds()
+	}
+}
+
+func (p *capacityPlan) scenario() capacityPlan {
+	return capacityPlan{Start: p.Start, End: p.End, Remaining: p.Remaining, Gaps: []capacityGap{}}
+}
+
+func (p *capacityPlan) rate(at time.Time) float64 { return p.hourly[at.Hour()] }
 
 // Average demand per calendar day and uncovered demand over the same 168h.
 type capacityScenario struct {
@@ -360,24 +388,25 @@ func planCapacityWithWorkweek(h *quotaHistory, rows []row, now time.Time, workwe
 		return nil
 	}
 	d := observedDemand(h, members, now)
-	hourly := d.rates(p)
+	p.hourly = d.rates(p)
 	if p.DemandPerDay <= 0 {
 		return nil
 	}
+	p.members = slices.Clone(members)
 	if workweek != nil {
 		// Run both schedules from identical balances. The comparison never
 		// writes to the main projection's windows or changes forecast history.
-		alt := capacityPlan{Start: p.Start, End: p.End, Remaining: p.Remaining, Gaps: []capacityGap{}}
-		total := alt.project(slices.Clone(members), hourly, workweek)
+		alt := p.scenario()
+		total := alt.project(slices.Clone(members), p.rate, workweek, false)
 		p.Workweek = &capacityScenario{DemandPerDay: total / 7, Unmet: alt.Unmet, Gaps: alt.Gaps}
 	}
-	p.project(members, hourly, nil)
+	p.project(members, p.rate, nil, false)
 	return p
 }
 
 // The reset queue is chronological. Spending follows priority, breaking ties
 // by the next expiry. A renewed account can serve again immediately.
-func (p *capacityPlan) project(members []capacityMember, hourly [24]float64, workweek *time.Location) float64 {
+func (p *capacityPlan) project(members []capacityMember, rate func(time.Time) float64, workweek *time.Location, resetFirst bool) float64 {
 	order := make([]*capacityMember, len(members))
 	for i := range members {
 		order[i] = &members[i]
@@ -385,11 +414,14 @@ func (p *capacityPlan) project(members []capacityMember, hourly [24]float64, wor
 	rank := func(at time.Time) {
 		sort.SliceStable(order, func(i, j int) bool {
 			a, b := order[i], order[j]
-			if a.priority != b.priority {
+			if !resetFirst && a.priority != b.priority {
 				return a.priority > b.priority
 			}
 			if a.reset.After(at) != b.reset.After(at) {
 				return a.reset.After(at)
+			}
+			if a.reset.Equal(b.reset) {
+				return a.priority > b.priority
 			}
 			return a.reset.Before(b.reset)
 		})
@@ -408,7 +440,7 @@ func (p *capacityPlan) project(members []capacityMember, hourly [24]float64, wor
 		if len(members) > 0 && members[0].reset.Before(until) {
 			until = members[0].reset
 		}
-		pace := hourly[at.Hour()]
+		pace := rate(at)
 		if workweek != nil {
 			// A local midnight can fall inside a UTC hour. Resets on days
 			// without demand still replenish quota and end temporary overrides.

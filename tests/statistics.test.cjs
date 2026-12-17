@@ -114,12 +114,16 @@ test("a single plan uses its raw tier, and stale or unidentified pools get no si
 
 test("Statistics refreshes the same live forecast, retaining measured plan life if the live read fails", async () => {
   const { accounts, plan } = planFixture(Date.now());
+  plan.unused = 12;
+  plan.reset_first = { unmet: 70, unused: 2, gap_seconds: 30 };
   const history = [{ provider: "claude", plan: "Max 20x", weight: 20, windows: 1, total_seconds: 5400 }];
   let outage = false;
   let statusURL;
   const { ui, elements } = setup(async url => {
     if (url.endsWith("/statistics")) return { ok: true, json: () => ({
       enabled: true, available: true, usage: [], quota: [], plan_lifetimes: history,
+      routing: [["same", 3], ["different", 1], ["native_same", 5], ["native_different", 2], ["tie", 4]]
+        .map(([detail, events]) => ({ provider: "claude", kind: "reset_comparison", detail, events })),
     }) };
     if (outage) throw new Error("offline");
     if (url.includes("/status")) statusURL = url;
@@ -132,6 +136,10 @@ test("Statistics refreshes the same live forecast, retaining measured plan life 
   const rows = () => elements.statsPlanRows.children[1].children[1].children;
   assert.ok(statusURL.endsWith("/status?workweek=" + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)));
   assert.equal(elements.statsPlans.hidden, false);
+  assert.equal(elements.statsRouting.hidden, true);
+  const reset = elements.statsResetRows.children;
+  assert.match(reset[1].textContent, /1 of 4 recommendations.*2 of 7.*4 priority ties/);
+  assert.equal(reset[2].children[1].children[1].children[3].textContent, "<1m");
   assert.equal(rows()[0].children[1].textContent, "1.5 h");
   assert.equal(rows()[0].children[2].textContent, "112.0 h");
   assert.equal(rows()[0].children[3].children[0].textContent, "+1");
@@ -147,6 +155,7 @@ test("Statistics refreshes the same live forecast, retaining measured plan life 
   await report.refresh();
   assert.equal(elements.statsContent.hidden, false);
   assert.equal(elements.statsPlanBasis.hidden, true);
+  assert.equal(elements.statsResetRows.children.length, 2);
   assert.equal(rows()[0].children[1].textContent, "1.5 h");
   assert.equal(rows()[0].children[3].children[0].textContent, "—");
 });
@@ -472,4 +481,38 @@ test("pool accuracy shows only measured horizons and hides unavailable history",
   data.pool_history = [];
   await report.refresh();
   assert.equal(elements.statsForecast.hidden, true);
+});
+
+test("Claude cache health compares matched pause groups and separates no data from measured zero", async () => {
+  const data = {
+    enabled: true, available: true, usage: [base], quota: [], timing: [],
+    cache_health_since: Math.floor(new Date().setHours(13, 0, 0, 0) / 1000),
+    cache_health: [
+      { idle: true, switched: true, eligible: 3, large: 1, written_tokens: 1200, large_tokens: 900 },
+      { idle: false, switched: false, eligible: 7, large: 0, written_tokens: 120, large_tokens: 0 },
+      { idle: true, switched: false, eligible: 45000, large: 1, written_tokens: 3000, large_tokens: 500 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsCacheHealth.hidden, false);
+  assert.match(elements.statsCacheNote.textContent, /Tracking started/);
+  const table = elements.statsCacheRows.children[0];
+  assert.equal(table["aria-labelledby"], "statsCacheTitle");
+  const row = i => table.children[1].children[i].children.map(c => c.textContent);
+  assert.deepEqual(row(0), ["Under 5 min · Same account", "7", "0", "0", "120", "0"]);
+  assert.deepEqual(row(1), ["Under 5 min · Switched", "No comparable follow-ups"]);
+  assert.equal(row(2)[3], "<0.01");
+  assert.deepEqual(row(3), ["5 to <60 min · Switched", "3", "1", "33.33", "1,200", "900"]);
+  data.cache_health = [];
+  await report.refresh();
+  assert.equal(elements.statsCacheRows.children.length, 0);
+  assert.match(elements.statsCacheNote.textContent, /No comparable Claude/);
+  delete data.cache_health_since;
+  await report.refresh();
+  assert.match(elements.statsCacheNote.textContent, /unavailable/);
+  data.usage = [{ ...base, provider: "codex" }];
+  await report.refresh();
+  assert.equal(elements.statsCacheHealth.hidden, true);
 });
