@@ -6,7 +6,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 The [v0.5.6 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.5.6) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Weekly quota coverage** shows when the pool runs out and when each account can serve again. Open **Statistics → Weekly plan lifetime** to compare five-day and seven-day schedules.
 
-[CLIProxyAPI v8.1.29](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.29) supports account recommendations for new bindings and reports which recommendations it applied. Restoring assignments across proxy restarts additionally requires a [local host patch](https://github.com/thomaswitt/cliproxyapi-quota-router/blob/v0.5.6/docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart). When upgrading from a preview, move previous libraries outside the plugin directory before restarting the host.
+**Session restore preview.** Starting with plugin v0.6.0-pre6 and [CLIProxyAPI v8.1.30](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.30), the official proxy can [restore eligible account assignments across restarts](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) without a host patch. [Build from source](#build-from-source) to try it. The v0.5.6 download below predates this support. Move previous libraries outside the plugin directory before restarting the host.
 
 **Upgrading from v0.2.6?** Automatic quota checks and 90 days of local SQLite quota history are enabled by default. You can turn either off in the dashboard or set `auto_refresh: false` and `history_enabled: false` before upgrading. The [forecast](#quota-forecast) previews account preferences on standard CLIProxyAPI builds through v8.1.28.
 
@@ -88,7 +88,7 @@ The weekly headline, capacity chart, account cards and **Weekly quota coverage**
 
 Each account has a thinner bar. Green returns at the white reset mark if the renewed allowance is usable. It ends when the simulation expects the account to reach its next reserve or limit. Gray indicates no usable quota and dots indicate an unknown forecast. Hover over a green segment for its dates. The account's recent pace is available on the current segment.
 
-**Forecast routing** uses the [session binding advisor](docs/affinity-preference.md) in CLIProxyAPI RPC schema 14 and requires native session affinity. Earlier standard builds show **Forecast only**. The host can ask for a recommendation when it needs a new binding. Existing usable bindings take precedence. Turning off a provider's routing switch restores native selection for new bindings and leaves existing sessions alone.
+**Forecast routing** uses the [session binding advisor](docs/affinity-preference.md) in CLIProxyAPI RPC schema 14 or later and requires native session affinity. Standard builds through v8.1.28 show **Forecast only**. From v8.1.29 the host can ask for a recommendation when it needs a new binding and report its decision. Existing usable bindings take precedence. Turning off a provider's routing switch restores native selection for new bindings and leaves existing sessions alone.
 
 The **Preferred** badge marks the forecast's recommendation for new sessions. **Up next** shows the host's priority order. Hover over either badge or focus it with the keyboard for details. **Serving now** shows actual traffic. The card summarizes account availability in a single status line, taking model cooldowns into account.
 
@@ -144,7 +144,9 @@ While enabled, a background worker saves observations every 15 seconds and keeps
 
 The 15-minute usage details include cache reads, cache creation, tracked requests and observed account switches. A switch counts on the destination account when successive successful generations for the same provider, model and session use different accounts less than an hour apart. The live comparison runs in memory. Statistics compares committed visits across reloads. Missing identity, late completions and restarts before a flush can leave gaps. A switch alone does not establish a cache miss.
 
-**Session continuity.** With SQLite history and routing enabled for a provider, the plugin records explicit session bindings for up to one hour. It stores a scoped SHA-256 digest and an account hash. Raw session IDs stay out of SQLite. [Restoring a binding after a proxy restart](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) requires the local host patch. A standard host can still choose a different account.
+**Session continuity.** Enable native session affinity, SQLite history and routing for the provider. On schema 16, the proxy can reuse an eligible assignment until the earlier of the host timeout and one hour after its last activity. Quota limits and reserves still apply. Raw session IDs stay out of SQLite.
+
+**Upgrading from the v8.1.29 patch?** Schedule the first switch while chats are idle. The [new binding keys](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) cannot be derived from the old hashes. A returning chat may get a different account once. The plugin learns the new assignment for subsequent restarts.
 
 ## Usage history
 
@@ -176,7 +178,7 @@ Statistics shows the weekly median and model shares by estimated API cost from t
 
 At 6, 12 and 24 hours, both predictions use the same observed balance, pool mix and five-minute tolerance. Targets close to resets are excluded. MAE measures the average absolute error in pool percentage points. Positive bias means more quota remained than predicted. Review weekday and weekend results after at least four weeks. The production forecast stays in place until a separate decision.
 
-**Saved bindings** always covers the last 60 minutes. Each session and model combination can have its own assignment. **Restored** counts the assignments still in this table that the proxy confirmed after its latest start. **Binding events** follows the date filter and counts completed restorations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
+**Saved bindings** covers up to 60 minutes. Each session and model combination can have its own assignment. **Restored** counts saved assignments the proxy confirmed after its latest start. On schema 16, confirmation happens before inference, so a failed request can still have a confirmed restore. **Binding events** follows the date filter and counts confirmations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
 
 Weekly balances turn amber at 25 percentage points and red at 10. Account cards subtract any active reserve when choosing a color. Low five-hour balances stay amber. For failures and account switches, green means zero, amber means below 5% and red means at least 5% of attempts or comparable requests. The colors only affect the display.
 
@@ -197,12 +199,12 @@ sqlite3 -readonly -header -column "$HOME/.local/share/cliproxyapi/weekly-quota-r
 - `usage_timing_5m` contains histograms for successful requests with measured latency and successful streams with measured time to first token. Sum counts by bin before calculating percentiles. The upper bound is `2^(bin/16)` milliseconds with a one-millisecond floor.
 - `usage_runs` records the collection period, skipped reports, duplicate deliveries detected by SQLite and missing execution IDs. Records more than 15 minutes late or beyond the bounded backlog are skipped. The writer flushes every 15 seconds and on normal shutdown. Pausing discards unsaved data. A crash or storage outage can leave gaps.
 - `usage_seen` stores only SHA-256 digests of execution IDs with one-hour expiry to recognize replays across reloads. Expired entries are removed on the next write. Attempts without IDs cannot be deduplicated across deliveries. No prompts, responses, raw account identifiers or session IDs are stored.
-- `session_bindings` stores the latest assignment per scoped digest. `observed_ns` records selection time. A successful restoration sets `restored_ns`, which is cleared on reassignment or invalidation. An empty account invalidates a previous assignment. Expired rows are ignored and pruned while the writer runs.
+- `session_bindings` stores the latest assignment per scoped digest. On schema 16, `native` contains session, verified alias and model hashes, expiry and cross-account failover status. `observed_ns` records the last binding observation. A confirmed restoration sets `restored_ns`, which is cleared on reassignment or invalidation. An empty account invalidates a previous assignment. Expired rows are ignored and pruned while the writer runs.
 - `binding_restores_5m` counts successful restores per five-minute interval and account hash for 90 days. The first upgrade imports any confirmations still present in the binding snapshot. Earlier history can be incomplete. Subsequent requests on a warm binding do not increment the counter.
 
 ### Routing history
 
-Statistics groups decisions and HTTP failure categories in five-minute intervals for 90 days. Expand **Decisions, switches and errors** to see how often the advisor suggested a change, what the host reported and which attempts succeeded. Schema 15 connects reports to usage via a short-lived selection digest held in memory. Reports can arrive late or go missing. Older hosts cannot confirm decisions.
+Statistics groups decisions and HTTP failure categories in five-minute intervals for 90 days. Expand **Decisions, switches and errors** to see how often the advisor suggested a change, what the host reported and which attempts succeeded. Schema 15 and later connect reports to usage via a short-lived selection digest held in memory. Reports can arrive late or go missing. Older hosts cannot confirm decisions.
 
 - `routing_5m` separates evaluations, host outcomes, matched executions, failovers, restore lookups, returning assignments, serving-account switches and failed attempts. A successful return on the same account can happen without a confirmed restore. Silent chats are excluded from return counts.
 - Switches include both accounts and the observed context on the previous account. A retry on the same trace can supply an error class. If evidence is insufficient the context is unknown. A temporary fallback and return can count twice without a permanent change.
@@ -229,7 +231,7 @@ make build
 
 Set `plugins.dir` to the absolute path of this checkout’s `dist` directory to load the local build. The setting applies to all plugins. Restart the proxy after rebuilding at the same path.
 
-`make store-package` builds a store ZIP for the current platform. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.29` with Python 3.11+. The test uses fictitious accounts and a local HTTP server. A build overlay restricts the Go network dialer in the disposable host and plugin to loopback addresses.
+`make store-package` builds a store ZIP for the current platform. To run the isolated integration test, use `make integration CPA_SOURCE=/path/to/CLIProxyAPI-8.1.31` with Python 3.11+. The test uses fictitious accounts and a local HTTP server. A build overlay restricts the Go network dialer in the disposable host and plugin to loopback addresses.
 
 GitHub Actions builds and load-tests all six packages on pushes to `main`. To publish a release, update `pluginVersion` in `router.go` and push the matching `v<version>` tag. The workflow publishes the six ZIPs and a single `checksums.txt` once every platform passes.
 

@@ -39,10 +39,14 @@ func (s settings) saveBindings() bool {
 	return s.Enabled && s.HistoryEnabled && s.HistoryPath != ""
 }
 
+func (s settings) supportsRestore() bool {
+	return s.NativeRestore || s.BindingRestoreStart > 0
+}
+
 // Called under r.mu. A transient failover can use another account without
 // moving the binding. Older hosts cannot disambiguate these cases.
 func (r *router) bindingForAttempt(m bindingMetadata, id string, now time.Time) bindingPoint {
-	if !r.config.saveBindings() || m.Pin != "" || m.Prefix != "" || m.Count || m.Session == "" || len(m.Session) > 256 ||
+	if r.config.NativeRestore || !r.config.saveBindings() || m.Pin != "" || m.Prefix != "" || m.Count || m.Session == "" || len(m.Session) > 256 ||
 		strings.TrimSpace(m.Model) == "" || strings.ContainsRune(m.Session+m.Scope+m.Provider+m.Model, 0) {
 		return bindingPoint{}
 	}
@@ -85,7 +89,18 @@ func (r *router) saveBinding(p bindingPoint, accepted bool) {
 	r.trends.bindings.put(p)
 }
 
+func (r *router) countRestore(p bindingPoint, now time.Time) {
+	if p.Restored && r.restore.matches != nil {
+		r.restore.matches[p.restoreProvider]++
+		if r.config.saveBindings() && !p.At.Before(r.trends.resumedAt) {
+			r.trends.usage.recordRestore(p.Account, now)
+		}
+	}
+}
+
 type bindingRestore struct {
+	hostStart   time.Time
+	sequence    uint64
 	before      map[[32]byte]bindingPoint
 	initialized bool
 	failed      bool
@@ -93,11 +108,14 @@ type bindingRestore struct {
 	matches     map[string]uint64
 }
 
-// The local host supplies its own process start. Never seed the cache from
-// decisions made in this process, even on a later plugin hot reload.
+// Schema 16 supplies the host start at lookup time. The older local patch
+// supplies it at registration. Never restore this host's own decisions.
 func (r *router) prepareRestore(s settings) {
 	r.mu.Lock()
-	enabled := s.saveBindings() && s.BindingRestoreStart > 0
+	enabled := s.saveBindings() && s.supportsRestore()
+	if enabled && r.restore.matches == nil {
+		r.restore.matches = make(map[string]uint64)
+	}
 	if !enabled || r.restore.initialized {
 		if !enabled || r.config.HistoryPath != s.HistoryPath {
 			r.restore.points = nil
@@ -116,12 +134,12 @@ func (r *router) prepareRestore(s settings) {
 	r.restore.failed = err != nil
 	r.restore.points = make(map[[32]byte]bindingPoint, len(points))
 	r.restore.before = make(map[[32]byte]bindingPoint, len(points))
-	r.restore.matches = make(map[string]uint64)
 	for _, p := range points {
-		if p.At.UnixNano() < s.BindingRestoreStart {
-			r.restore.points[p.Key] = p
-			r.restore.before[p.Key] = p
+		if s.NativeRestore != (p.Native != nil) || !s.NativeRestore && p.At.UnixNano() >= s.BindingRestoreStart {
+			continue
 		}
+		r.restore.points[p.Key] = p
+		r.restore.before[p.Key] = p
 	}
 }
 
@@ -148,14 +166,19 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 		return affinityReply{}
 	}
 	ttl := time.Duration(min(req.TTL, int64(bindingTTL/time.Second))) * time.Second
-	if now.Before(p.At) || now.Sub(p.At) >= ttl {
+	return r.eligibleBinding(p, req.Candidates, now, p.At.Add(ttl))
+}
+
+func (r *router) eligibleBinding(p bindingPoint, candidates []affinityCandidate, now, expires time.Time) affinityReply {
+	key := p.Key
+	if now.Before(p.At) || !now.Before(expires) {
 		delete(r.restore.before, key)
 		r.restoreEvent(now, p, "expired")
 		delete(r.restore.points, key)
 		return affinityReply{}
 	}
 	reason := "ineligible"
-	for _, c := range req.Candidates {
+	for _, c := range candidates {
 		if c.ID == "" || !r.config.routingEnabled(c.Provider) {
 			continue
 		}
@@ -187,7 +210,7 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 			break
 		}
 		// Concurrent cold picks must see the same hint until the selected
-		// request reaches the interceptor. The host resolves competing writes.
+		// binding is confirmed. The host resolves competing writes.
 		p.restoreProvider = a.Provider
 		r.restore.points[key] = p
 		r.restoreEvent(now, p, "suggested")

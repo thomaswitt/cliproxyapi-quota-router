@@ -107,13 +107,15 @@ func initHistorySchema(db *sql.DB) error {
 	if err := migrateUsage(tx); err != nil {
 		return err
 	}
-	var hasRestoreTime bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name='restored_ns')").Scan(&hasRestoreTime); err != nil {
-		return err
-	}
-	if !hasRestoreTime {
-		if _, err := tx.Exec("ALTER TABLE session_bindings ADD COLUMN restored_ns INTEGER"); err != nil {
+	for name, definition := range map[string]string{"restored_ns": "INTEGER", "native": "TEXT"} {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name=?)", name).Scan(&exists); err != nil {
 			return err
+		}
+		if !exists {
+			if _, err := tx.Exec("ALTER TABLE session_bindings ADD COLUMN " + name + " " + definition); err != nil {
+				return err
+			}
 		}
 	}
 	// Import the confirmations still present at the first upgrade, once.

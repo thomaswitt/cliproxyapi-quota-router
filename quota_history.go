@@ -99,7 +99,7 @@ func (r *router) applySettings(s settings) {
 		}
 	}
 	r.noteInventoryStates(now)
-	r.trends.usage.restoreTracking = s.BindingRestoreStart > 0
+	r.trends.usage.restoreTracking = s.supportsRestore()
 	r.trends.usage.resumedAt = r.trends.resumedAt
 	r.trends.usage.outcomes = s.BindingOutcomesSupported
 	r.setHostProxyLocked(nil)
@@ -199,6 +199,16 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 		return err
 	}
 	defer store.close()
+	// No writes or release tracking while paused. Discard pre-pause hints
+	// on resume before a later restart can resurrect a released binding.
+	r.mu.RLock()
+	resumed := r.trends.resumedAt
+	r.mu.RUnlock()
+	if !resumed.IsZero() {
+		if _, err := store.db.Exec("DELETE FROM session_bindings WHERE native IS NOT NULL AND observed_ns < ?", resumed.UnixNano()); err != nil {
+			return err
+		}
+	}
 	now := time.Now()
 	points, err := store.load(now.Add(-poolHistory))
 	if err != nil {

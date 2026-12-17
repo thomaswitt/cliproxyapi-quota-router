@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.6.0-pre5"
+const pluginVersion = "0.6.0-pre6"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -36,6 +36,7 @@ type settings struct {
 	RoutingSupported         bool            `yaml:"-"`
 	BindingOutcomesSupported bool            `yaml:"-"`
 	BindingRestoreStart      int64           `yaml:"-"`
+	NativeRestore            bool            `yaml:"-"`
 	AutoRefresh              bool            `yaml:"auto_refresh"`
 }
 
@@ -120,6 +121,7 @@ type router struct {
 	quotaWaits
 	mu              sync.RWMutex
 	lifecycle       sync.Mutex
+	bindingIO       sync.Mutex
 	config          settings
 	inventory       map[string]account
 	readings        map[string]observation
@@ -781,7 +783,7 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 			"codex_routing":              r.config.CodexRouting,
 			"routing_supported":          r.config.RoutingSupported,
 			"binding_outcomes_supported": r.config.BindingOutcomesSupported,
-			"binding_restore_supported":  r.config.BindingRestoreStart > 0,
+			"binding_restore_supported":  r.config.supportsRestore(),
 		},
 		"binding_restores":            maps.Clone(r.restore.matches),
 		"binding_restore_load_failed": r.restore.failed,
@@ -828,11 +830,12 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		legacy := !advisor && req.AffinityPreference
 		schema := 12
 		if advisor {
-			schema = min(req.Schema, 15)
+			schema = min(req.Schema, 16)
 		}
 		cfg.RoutingSupported = advisor || legacy
 		cfg.BindingOutcomesSupported = schema >= 15
-		if req.Restore && req.Started > 0 && advisor {
+		cfg.NativeRestore = schema >= 16
+		if !cfg.NativeRestore && req.Restore && req.Started > 0 && advisor {
 			cfg.BindingRestoreStart = req.Started
 		}
 		r.configure(cfg)
@@ -845,6 +848,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 			"capabilities": map[string]bool{
 				"session_binding_advisor":              advisor,
 				"session_binding_outcome_observer":     cfg.BindingOutcomesSupported,
+				"session_binding_restorer":             cfg.NativeRestore,
 				"binding_restore":                      cfg.BindingRestoreStart > 0,
 				"affinity_preference":                  legacy,
 				"request_interceptor":                  true,
@@ -856,6 +860,26 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 				"model_provider":                       true,
 			},
 		}, nil
+	case "session_binding.restore.lookup":
+		var req nativeLookup
+		if err := decode(raw, &req); err != nil {
+			return nativeReply{}, nil
+		}
+		return r.lookupNative(req, time.Now()), nil
+	case "session_binding.restore.event":
+		var event nativeEvent
+		if err := decode(raw, &event); err != nil {
+			return nil, err
+		}
+		r.observeNative(event, time.Now())
+	case "session_binding.restore.release":
+		var release nativeRelease
+		if err := decode(raw, &release); err != nil {
+			return nil, err
+		}
+		if err := r.releaseNative(release); err != nil {
+			return nil, errors.New("could not invalidate saved session bindings")
+		}
 	case "session_binding.restore":
 		var req bindingRestoreRequest
 		if err := decode(raw, &req); err != nil {
@@ -937,12 +961,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 				r.routeEvent(now, acct.Provider, accountKey(acct), a.Model, "", "failover", a.failover)
 			}
 			r.saveBinding(a.binding, true)
-			if a.binding.Restored && r.restore.matches != nil {
-				r.restore.matches[a.binding.restoreProvider]++
-				if r.config.saveBindings() && !a.binding.At.Before(r.trends.resumedAt) {
-					r.trends.usage.recordRestore(a.binding.Account, time.Now())
-				}
-			}
+			r.countRestore(a.binding, now)
 		} else if req.Outcome == "rejected" || req.Outcome == "failed" && (req.StatusCode == 401 || req.StatusCode == 403 || req.StatusCode == 429) {
 			r.saveBinding(a.binding, false)
 		}

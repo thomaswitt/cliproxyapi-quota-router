@@ -183,12 +183,13 @@ type bindingSummary struct {
 
 // The live snapshot always uses the rolling TTL, even in a historical report.
 // Only the aggregate series follows the browser's local calendar boundaries.
-func (s *statisticsReport) readBindings(ctx context.Context, tx *sql.Tx, labels map[string]string, edges []int64, now time.Time, started int64) error {
-	var hasBindings, hasTimes, hasHistory bool
+func (s *statisticsReport) readBindings(ctx context.Context, tx *sql.Tx, labels map[string]string, edges []int64, now time.Time, cfg settings) error {
+	var hasBindings, hasTimes, hasHistory, hasNative bool
 	if err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM sqlite_schema WHERE name='session_bindings'),
 		EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name='restored_ns'),
-		EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='restore_tracking')`).Scan(&hasBindings, &hasTimes, &hasHistory); err != nil {
+		EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='restore_tracking'),
+		EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name='native')`).Scan(&hasBindings, &hasTimes, &hasHistory, &hasNative); err != nil {
 		return err
 	}
 	if hasHistory {
@@ -209,15 +210,24 @@ func (s *statisticsReport) readBindings(ctx context.Context, tx *sql.Tx, labels 
 	if !hasBindings {
 		return nil
 	}
-	s.RestoreSupported = started > 0 && hasTimes
+	s.RestoreSupported = cfg.supportsRestore() && hasTimes
+	if cfg.NativeRestore && !hasNative {
+		return nil
+	}
 	restored := "0"
 	args := []any{now.Add(-bindingTTL).UnixNano(), now.UnixNano()}
 	if s.RestoreSupported {
 		restored = "count(*) FILTER(WHERE restored_ns BETWEEN ?3 AND observed_ns)"
-		args = append(args, started)
+		args = append(args, cfg.BindingRestoreStart)
+	}
+	active := ""
+	if cfg.NativeRestore {
+		active = " AND native IS NOT NULL AND json_extract(native,'$.expires_ns')>?2"
+	} else if hasNative {
+		active = " AND native IS NULL"
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT account,count(*),`+restored+`,max(observed_ns)/1000000000
-		FROM session_bindings WHERE observed_ns>?1 AND observed_ns<=?2 AND account<>''
+		FROM session_bindings WHERE observed_ns>?1 AND observed_ns<=?2 AND account<>''`+active+`
 		GROUP BY account ORDER BY count(*) DESC, account LIMIT 10001`, args...)
 	if err != nil {
 		return err
@@ -389,6 +399,10 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	edges := q.Edges
 	r.mu.RLock()
 	cfg := r.config
+	if cfg.NativeRestore {
+		// The official host supplies its own boundary on the first callback.
+		cfg.BindingRestoreStart = cmp.Or(r.restore.hostStart, r.startedAt).UnixNano()
+	}
 	labels := make(map[string]string, len(r.inventory))
 	providers := make(map[string]string, len(r.inventory))
 	counts := make(map[string]int)
@@ -449,7 +463,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	if err := report.readRouting(ctx, tx, labels, edges); err != nil {
 		return nil, err
 	}
-	if err := report.readBindings(ctx, tx, labels, edges, now, cfg.BindingRestoreStart); err != nil {
+	if err := report.readBindings(ctx, tx, labels, edges, now, cfg); err != nil {
 		return nil, err
 	}
 	var hasUsage bool

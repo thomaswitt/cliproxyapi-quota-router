@@ -1,5 +1,5 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
-Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.29 [--serve]
+Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.31 [--serve]
 Schema 14+ is detected automatically. Set QR_TEST_AFFINITY=1 for the local prototype.
 Set QR_MIGRATE_FROM to an older checkout to test a host upgrade at the first restart.
 The host and plugin use loopback upstreams. The plugin's manual double-click
@@ -269,19 +269,20 @@ def build(cwd, files, out, package, shared=False):
 def capabilities(source):
     abi = (source / "sdk/pluginabi/types.go").read_text()
     rpc = (source / "internal/pluginhost/rpc_schema.go").read_text()
+    official = "SchemaVersionSessionBindingRestore" in abi
     return {
         "routing_supported": (
             "SchemaVersionSessionBindingAdvisor" in abi or os.environ.get("QR_TEST_AFFINITY") == "1"
         ),
         "binding_outcomes_supported": "SchemaVersionSessionBindingOutcomeObserver" in abi,
-        "binding_restore_supported": "binding_restore_supported" in rpc,
-    }
+        "binding_restore_supported": official or "binding_restore_supported" in rpc,
+    }, official
 
 
 def run(source, folder, serve):
     migrate_from = os.environ.get("QR_MIGRATE_FROM")
-    expected = capabilities(source)
-    initial = capabilities(Path(migrate_from)) if migrate_from else expected
+    expected, official = capabilities(source)
+    initial, initial_official = capabilities(Path(migrate_from)) if migrate_from else (expected, official)
     affinity = expected["routing_supported"]
     outcomes = expected["binding_outcomes_supported"]
     restore = expected["binding_restore_supported"]
@@ -496,8 +497,8 @@ def run(source, folder, serve):
                 (account,),
             ).fetchall()
 
-    def stored_team_bindings():
-        account = hashlib.sha256(b"claude\0team.json").hexdigest()
+    def stored_bindings(name="team.json"):
+        account = hashlib.sha256(b"claude\0" + name.encode()).hexdigest()
         with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
             rows = db.execute(
                 "SELECT session_hash FROM session_bindings WHERE account = ? AND observed_ns > 0",
@@ -817,13 +818,13 @@ def run(source, folder, serve):
         eventually(lambda: used("engineering.json") == 37)
         resume_session = "fixture-resume-after-restart"
         if restore or migrate_from:
-            previous_bindings = stored_team_bindings()
+            previous_bindings = stored_bindings()
             if stock_upgrade:
                 # The old host's reserve failover serves team but stays bound to personal.
                 assert b"team" in message(claude_session="fixture-transient")
                 team_priority(11)
             assert b"team" in message(claude_session=resume_session)
-            saved_bindings = eventually(lambda: stored_team_bindings() - previous_bindings)
+            saved_bindings = eventually(lambda: stored_bindings() - previous_bindings)
             assert all(isinstance(key, bytes) and len(key) == 32 for key in saved_bindings)
             if stock_upgrade:
                 team_priority(1)
@@ -854,7 +855,7 @@ def run(source, folder, serve):
         before_restart = Provider.quota_reads.copy()
         stop(p)
         if stock_upgrade:
-            assert len(stored_team_bindings() - previous_bindings) == 1, "saved a transient failover"
+            assert len(stored_bindings() - previous_bindings) == 1, "saved a transient failover"
         with closing(sqlite3.connect(history)) as db:
             samples = db.execute("SELECT account, window FROM quota_history").fetchall()
             assert {window for _, window in samples} == {"weekly", "five_hour"}
@@ -931,7 +932,7 @@ def run(source, folder, serve):
         assert sorted(after_click[len(before_restart) :]) == sorted(
             [("engineering", True), ("personal", False), ("team", False)]
         )
-        if restore:
+        if restore and official == initial_official:
             assert b"personal" in message(claude_session="fresh-after-restart")
             before = overview()["affinity_preferences"]["claude"]
             assert overview()["binding_restores"].get("claude", 0) == 0
@@ -953,9 +954,10 @@ def run(source, folder, serve):
                     keys = db.execute(
                         "SELECT session_hash FROM session_bindings WHERE restored_ns IS NOT NULL"
                     )
-                    return any(key in saved_bindings for (key,) in keys)
+                    return {key for (key,) in keys}
 
-            eventually(restored)
+            restored_keys = eventually(restored)
+            assert len(restored_keys) == 1 and restored_keys <= saved_bindings
             hour = resumed_at // 3600 * 3600
             # Keep both requests in range even if a clock hour rolls over.
             raw, _ = api(
@@ -981,10 +983,23 @@ def run(source, folder, serve):
                 assert digest.hex().encode() not in raw
                 assert base64.b64encode(digest) not in raw
             print("PASS: explicit Claude session restored once across host restart.", flush=True)
+            if official:
+                # The host must also clear the persisted hint on explicit release.
+                api("/v8/management/routing/session-affinity?session_id=" + resume_session, "DELETE")
+                eventually(lambda: stored_bindings().isdisjoint(restored_keys))
+                assert b"personal" in message(claude_session=resume_session)
+                assert overview()["binding_restores"]["claude"] == 1
+                print("PASS: explicit release invalidated the persisted binding.", flush=True)
         elif migrate_from:
             # A saved team binding alone cannot override the new host's native order.
+            previous_personal = stored_bindings("personal.json")
             assert b"personal" in message(claude_session=resume_session)
             assert not overview()["binding_restores"]
+            if official:
+                # Schema 16 scopes bindings with a different digest than the local patch.
+                learned = eventually(lambda: stored_bindings("personal.json") - previous_personal)
+                assert learned.isdisjoint(saved_bindings)
+                print("PASS: learned a fresh binding after the restore key format changed.", flush=True)
         if affinity:
             assert overview()["settings"]["routing_supported"] is True
             assert b"personal" in message(session="warm-personal")

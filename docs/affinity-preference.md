@@ -4,7 +4,7 @@ CLIProxyAPI added the [session binding advisor](https://github.com/router-for-me
 in response to [#9109](https://github.com/router-for-me/CLIProxyAPI/issues/9109).
 Standard hosts through v8.1.28 retain the preview.
 
-On registration and reconfiguration, the plugin negotiates schema 14 or 15
+On registration and reconfiguration, the plugin negotiates schema 14 through 16
 with `session_binding_advisor` enabled when the host supports it. The native selector
 invokes `scheduler.pick` when it needs a new binding or a lasting replacement.
 It sends only the eligible candidates' IDs, providers and priorities.
@@ -40,38 +40,52 @@ both capabilities at once.
 
 ## Restoring bindings after a proxy restart
 
-The [local host patch](patches/cliproxyapi-v8.1.29-binding-restore.patch)
-adds a separate lookup before a new account is selected. The official v8.1.29 build has no restart lookup. Reapply and test the patch when upgrading the host.
-Switching back to an unpatched binary leaves the SQLite data intact.
+[CLIProxyAPI v8.1.30](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.30)
+introduced the schema 16 [session binding restorer](https://github.com/router-for-me/CLIProxyAPI/issues/9130).
+Plugin v0.6.0-pre6 and later use this interface on official builds. Enable
+native session affinity, SQLite history and routing for the provider. A
+restart still ends open streams. The provider controls its own prompt cache.
 
-1. Enable native session affinity, SQLite history and routing for the provider.
-   The plugin learns assignments from successful requests. During a first
-   upgrade, hot-load the plugin on the old host and let active chats send
-   traffic before restarting. A silent chat may still have no recorded account.
-2. The writer batches updates every two seconds and flushes on normal shutdown.
-   A crash can lose pending updates. The key hashes caller scope, provider,
-   routing model and explicit session ID. Token counts, pinned requests and
-   inferred prefix matches are excluded. Older hosts cannot confirm every
-   native binding, so the plugin skips ambiguous failovers.
-3. On startup the plugin loads at most 4,096 recent assignments that predate
-   the host process. The lookup expires at the shorter of the native timeout
-   and one hour from selection. A plugin reload does not advance this cutoff.
-4. Native cache hits and parent lookups take precedence. Only a currently
-   eligible candidate can be restored. The plugin checks the current quota
-   windows and reserve. The host resolves concurrent choices. A miss falls
-   through to ordinary selection. A manual release is enforced in that host
-   process but may leave a saved assignment until it expires or is replaced.
+**First upgrade from an older host.** Switch while chats are idle. The old
+binding hashes cannot be converted to the host's new keys. Returning chats
+may get a new account on their first request. Keep the existing SQLite
+database for historical statistics and future restores.
 
-A missing quota reading alone leaves the saved assignment
-and its original expiry intact. A temporary fallback can serve a request
-without replacing that assignment. The host still owns the live binding.
-A committed switch followed by a successful request can replace the saved account.
+1. **Save.** The host reports committed assignments for explicit sessions via
+   `session_binding.restore.event`. A temporary fallback leaves the saved
+   account intact. The writer batches changes every two seconds and flushes
+   on normal shutdown. A crash can lose pending changes.
+2. **Look up.** Native cache hits and parent lookups take precedence. On a
+   miss, `session_binding.restore.lookup` can match one of up to 4,096 recent
+   assignments. Its last activity must predate the host's start and fall
+   within both the host timeout and one hour. Reloading the plugin leaves
+   the host's start time unchanged.
+3. **Confirm.** The plugin checks current candidates, limits and reserves.
+   A missing quota reading alone preserves the original expiry and grants
+   no access. The host makes the final choice and falls back to normal
+   selection on a miss. **Restored** counts the host's `restored` event
+   before inference. A lookup alone never increments the count.
+4. **Release.** `session_binding.restore.release` invalidates saved assignments
+   for a scoped key, session, verified alias or account, even after restart
+   with an empty native cache. Account releases respect model exclusions.
+   While history is paused, SQLite receives no new binding events.
+   Resuming history discards earlier saved hints to avoid reviving a
+   session released during the pause.
 
-The dashboard's **restored** count requires both a confirmed native binding
-and a successful completion. A later successful request on the same account
-keeps the original `restored_ns` in SQLite. An out-of-order completion can
-leave that timestamp missing. The assignment preserves account affinity.
-Open streams end at shutdown and the provider controls its own prompt cache.
+The host's [opaque keys](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.31/sdk/cliproxy/auth/session_binding_restore.go)
+include a scoped digest (`sbr1`) over caller, provider, routing model and
+explicit session identity, plus session and verified alias digests (`sbs1`)
+for releases. SQLite also keeps account and model hashes, timestamps,
+expiry and cross-account failover status. Raw session IDs, prompts and
+responses stay out of SQLite.
+
+### Older hosts
+
+The official v8.1.29 build reports decisions but has no restart lookup.
+The [legacy v8.1.29 patch](patches/cliproxyapi-v8.1.29-binding-restore.patch)
+still works with the original keys. This path learns from successful requests
+and counts a restore only after a successful completion. A manual release on
+the patched host can leave a saved assignment until expiry or replacement.
 
 ## Local verification
 
@@ -84,9 +98,11 @@ tree and checks its ABI before starting. Use a separate checkout for each row.
 | 88bc4f75 | 14 | Yes | No | No |
 | v8.1.29 | 15 | Yes | Yes | No |
 | v8.1.29 with local patch | 15 | Yes | Yes | Yes |
+| [v8.1.31](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.31) | 16 | Yes | Yes | Yes |
 
 ```sh
-python3 tests/compatibility.py /path/to/stock /path/to/advisor /path/to/observer --restore /path/to/patched
+python3 tests/compatibility.py /path/to/stock /path/to/advisor /path/to/observer \
+  --restore /path/to/patched --official /path/to/CLIProxyAPI-8.1.31
 ```
 
 The advisor-to-observer upgrade reuses the same SQLite database. The report
@@ -95,7 +111,9 @@ The returning chat follows the new host's normal account order even though
 the previous account was saved. Adding `--restore` also tests the patched
 host and the stock-to-patched upgrade. When both builds are supplied, the
 suite also removes restore support and verifies that the historical
-coverage remains visible without claiming new restorations.
+coverage remains visible without claiming new restorations. With both
+`--restore` and `--official`, the suite also switches from the patch to
+schema 16 and verifies that the returning chat learns a fresh assignment.
 
 Use the official v8.1.29 checkout as the observer.
 When changing from a preview to the stable build, keep the previous library
@@ -106,7 +124,7 @@ Run `make integration CPA_SOURCE=/path/to/CLIProxyAPI` against upstream source.
 Set `QR_TEST_AFFINITY=1` only for the local prototype.
 The test uses temporary files and loopback providers.
 
-For the local restart test, use a clean, separate CLIProxyAPI checkout at
+To test the legacy patch, use a clean, separate CLIProxyAPI checkout at
 `v8.1.29`. From the plugin repository run
 
 ```sh
@@ -119,14 +137,16 @@ make integration CPA_SOURCE="$host"
 
 Set `QR_MIGRATE_FROM` to an older compatible checkout for the first process
 in a single integration test. The suite checks both hosts' capabilities.
-With the local patch, a fresh chat picks A while the returning chat stays
-on B for two requests with one confirmed restoration.
+When both processes use the same restore protocol, a fresh chat picks A
+while the returning chat stays on B for two requests with one confirmed
+restoration. On schema 16 the test also releases the saved binding and
+checks that the next request follows normal selection.
 
 The plugin abstains for mixed providers, unknown accounts, incomplete inventory,
 disabled routing and equivalent top choices. It uses only in-memory measurements.
 The management status field `affinity_preferences` tracks evaluations, suggestions
 and suggestions for a lower priority per provider since plugin startup.
-On schema 15 the same field includes the host's best-effort outcome counts.
+On schema 15 and later the same field includes the host's best-effort outcome counts.
 `binding_restores` tracks successful restores independently by provider.
 
 ## Acceptance cases

@@ -1,6 +1,6 @@
 """Exercise distinct CLIProxyAPI source trees using the loopback integration suite.
 
-python3 tests/compatibility.py STOCK ADVISOR OBSERVER --restore PATCHED
+python3 tests/compatibility.py STOCK ADVISOR OBSERVER --restore PATCHED --official OFFICIAL
 """
 
 import argparse
@@ -18,14 +18,18 @@ def verify(role, source):
     if not schema:
         raise ValueError(f"{source}: unknown plugin schema")
     version = int(schema[1])
-    expected = {"stock": 13, "advisor": 14, "observer": 15, "restore": 15}[role]
+    expected = {"stock": 13, "advisor": 14, "observer": 15, "restore": 15, "official": 16}[role]
     markers = (
         ("SchemaVersionSessionBindingAdvisor" in abi, expected >= 14),
         ("SchemaVersionSessionBindingOutcomeObserver" in abi, expected >= 15),
         ('"session_binding.outcome"' in abi, expected >= 15),
         ("binding_restore_supported" in rpc, role == "restore"),
+        ("SchemaVersionSessionBindingRestore" in abi, expected >= 16),
+        ('"session_binding.restore.lookup"' in abi, expected >= 16),
+        ('"session_binding.restore.event"' in abi, expected >= 16),
+        ('"session_binding.restore.release"' in abi, expected >= 16),
     )
-    if min(version, 15) != expected or any(found != required for found, required in markers):
+    if min(version, 16) != expected or any(found != required for found, required in markers):
         raise ValueError(f"{source}: schema {version} or capabilities do not match {role}")
 
 
@@ -49,9 +53,10 @@ def main():
     cli.add_argument("advisor", type=Path, help="advisor only (schema 14)")
     cli.add_argument("observer", type=Path, nargs="?", help="outcome observer without restore")
     cli.add_argument("--restore", type=Path, help="observer plus local restore patch")
+    cli.add_argument("--official", type=Path, help="official session binding restorer (schema 16+)")
     args = cli.parse_args()
-    if not (args.observer or args.restore):
-        cli.error("provide the observer tree, the restore tree, or both")
+    if not (args.observer or args.restore or args.official):
+        cli.error("provide at least one observer or restore tree")
     hosts = {role: path.resolve() for role, path in vars(args).items() if path}
     try:
         for role, source in hosts.items():
@@ -66,6 +71,8 @@ def main():
         exercise("stock → restore", hosts["restore"], hosts["stock"])
         if args.observer:
             exercise("restore → observer", hosts["observer"], hosts["restore"])
+    if args.official and args.restore:
+        exercise("restore → official", hosts["official"], hosts["restore"])
 
 
 if __name__ == "__main__":

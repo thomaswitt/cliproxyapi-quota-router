@@ -19,7 +19,8 @@ func TestAffinityHandshake(t *testing.T) {
 		{"plugin.register", `{"schema_version":14}`, 14, false},
 		{"plugin.reconfigure", `{"schema_version":15,"affinity_preference_supported":true}`, 15, false},
 		{"plugin.register", `{"schema_version":15}`, 15, false},
-		{"plugin.reconfigure", `{"schema_version":16}`, 15, false},
+		{"plugin.reconfigure", `{"schema_version":16}`, 16, false},
+		{"plugin.reconfigure", `{"schema_version":17}`, 16, false},
 		{"plugin.reconfigure", `{"schema_version":14}`, 14, false},
 		{"plugin.reconfigure", `{"schema_version":13}`, 12, false},
 	} {
@@ -33,6 +34,7 @@ func TestAffinityHandshake(t *testing.T) {
 		advisor := step.schema >= 14
 		outcomes := step.schema >= 15
 		if reply["schema_version"] != step.schema || caps["scheduler"] || caps["affinity_preference"] != step.legacy ||
+			caps["session_binding_restorer"] != (step.schema >= 16) || settings["binding_restore_supported"] != (step.schema >= 16) ||
 			caps["session_binding_outcome_observer"] != outcomes || settings["binding_outcomes_supported"] != outcomes ||
 			caps["session_binding_advisor"] != advisor || settings["routing_supported"] != (advisor || step.legacy) {
 			t.Fatalf("%s %s: unexpected reply %v, settings %v", step.method, step.payload, reply, settings)

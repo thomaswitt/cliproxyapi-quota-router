@@ -1,6 +1,9 @@
 package main
 
 import (
+	"database/sql"
+	"encoding/json"
+	"maps"
 	"strings"
 	"time"
 )
@@ -13,7 +16,8 @@ CREATE TABLE IF NOT EXISTS session_bindings (
 	session_hash BLOB PRIMARY KEY CHECK(typeof(session_hash)='blob' AND length(session_hash)=32),
 	account TEXT NOT NULL CHECK(account='' OR (length(account)=64 AND account NOT GLOB '*[^0-9a-f]*')),
 	observed_ns INTEGER NOT NULL,
-	restored_ns INTEGER
+	restored_ns INTEGER,
+	native TEXT
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS session_bindings_time ON session_bindings(observed_ns);`
 )
@@ -25,6 +29,7 @@ type bindingPoint struct {
 	Account         string
 	At              time.Time
 	Restored        bool
+	Native          *nativeDetails
 	restoreProvider string // In memory only, independent of later inventory changes.
 	// Preserve the original restore time across coalesced warm requests.
 	restoredNS int64
@@ -61,6 +66,9 @@ func (h *bindingHistory) put(p bindingPoint) {
 		if p.At.Before(old.At) || p.At.Equal(old.At) && p.Account != "" {
 			return
 		}
+		if old.Native != nil && p.Native != nil {
+			maps.Copy(p.Native.Sessions, old.Native.Sessions)
+		}
 		if old.Account != p.Account {
 			p.rebound = true
 		} else if !p.rebound {
@@ -86,9 +94,12 @@ func (s *historyStore) saveBindings(points map[[32]byte]bindingPoint, now time.T
 		return err
 	}
 	if len(points) > 0 {
-		insert, err := tx.Prepare(`INSERT INTO session_bindings(session_hash, account, observed_ns, restored_ns)
-			VALUES(?,?,?,NULLIF(?,0))
+		// JSON merge patch keeps verified aliases from earlier flushes. A
+		// tombstone clears all release metadata along with the assignment.
+		insert, err := tx.Prepare(`INSERT INTO session_bindings(session_hash, account, observed_ns, restored_ns,native)
+			VALUES(?,?,?,NULLIF(?,0),?)
 			ON CONFLICT(session_hash) DO UPDATE SET account=excluded.account, observed_ns=excluded.observed_ns,
+				native=CASE WHEN excluded.native IS NOT NULL THEN json_patch(coalesce(native,'{}'),excluded.native) END,
 				restored_ns=CASE WHEN account=excluded.account AND excluded.account<>'' AND NOT ?
 					THEN coalesce(excluded.restored_ns, restored_ns) ELSE excluded.restored_ns END
 			WHERE excluded.observed_ns > observed_ns OR (excluded.observed_ns = observed_ns AND excluded.account = '')`)
@@ -98,7 +109,15 @@ func (s *historyStore) saveBindings(points map[[32]byte]bindingPoint, now time.T
 		defer insert.Close()
 		for _, p := range points {
 			if p.valid(now) {
-				if _, err := insert.Exec(p.Key[:], p.Account, p.At.UnixNano(), p.restorationTime(), p.rebound); err != nil {
+				var details any
+				if p.Native != nil {
+					data, err := json.Marshal(p.Native)
+					if err != nil {
+						return err
+					}
+					details = string(data)
+				}
+				if _, err := insert.Exec(p.Key[:], p.Account, p.At.UnixNano(), p.restorationTime(), details, p.rebound); err != nil {
 					return err
 				}
 			}
@@ -108,6 +127,12 @@ func (s *historyStore) saveBindings(points map[[32]byte]bindingPoint, now time.T
 }
 
 func (r *router) flushBindings(store *historyStore, prune bool) error {
+	r.bindingIO.Lock()
+	defer r.bindingIO.Unlock()
+	return r.flushBindingBatch(store, prune)
+}
+
+func (r *router) flushBindingBatch(store *historyStore, prune bool) error {
 	r.mu.Lock()
 	if !r.config.HistoryEnabled {
 		r.mu.Unlock()
@@ -140,15 +165,24 @@ func loadSessionBindings(path string, now time.Time) ([]bindingPoint, error) {
 		return nil, err
 	}
 	defer db.Close()
-	var exists bool
-	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings')").Scan(&exists); err != nil || !exists {
+	return readSessionBindings(db, now, maxSessionBindings)
+}
+
+func readSessionBindings(db *sql.DB, now time.Time, limit int) ([]bindingPoint, error) {
+	var exists, native bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_bindings'),
+		EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name='native')`).Scan(&exists, &native); err != nil || !exists {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT session_hash, account, observed_ns FROM session_bindings
+	column := "NULL"
+	if native {
+		column = "native"
+	}
+	rows, err := db.Query(`SELECT session_hash, account, observed_ns, `+column+` FROM session_bindings
 		WHERE observed_ns > ? AND observed_ns <= ? AND account <> ''
 			AND typeof(observed_ns)='integer' AND typeof(session_hash)='blob' AND length(session_hash)=32
 			AND typeof(account)='text' AND length(account)=64
-		ORDER BY observed_ns DESC LIMIT ?`, now.Add(-bindingTTL).UnixNano(), now.UnixNano(), maxSessionBindings)
+		ORDER BY observed_ns DESC LIMIT ?`, now.Add(-bindingTTL).UnixNano(), now.UnixNano(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -158,8 +192,12 @@ func loadSessionBindings(path string, now time.Time) ([]bindingPoint, error) {
 		var key []byte
 		var p bindingPoint
 		var ns int64
-		if err := rows.Scan(&key, &p.Account, &ns); err != nil {
+		var details []byte
+		if err := rows.Scan(&key, &p.Account, &ns, &details); err != nil {
 			return nil, err
+		}
+		if details != nil && (json.Unmarshal(details, &p.Native) != nil || p.Native == nil || p.Native.ExpiresNS <= now.UnixNano()) {
+			continue
 		}
 		copy(p.Key[:], key)
 		p.At = time.Unix(0, ns).UTC()

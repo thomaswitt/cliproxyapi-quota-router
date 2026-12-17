@@ -450,7 +450,7 @@ func TestBindingRestoreHistoryMigrationAndRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	stamp := now.Add(-time.Minute).UnixNano()
-	if _, err := s.db.Exec("INSERT INTO session_bindings VALUES (zeroblob(32),?,?,?)", key, stamp, stamp); err != nil {
+	if _, err := s.db.Exec("INSERT INTO session_bindings(session_hash,account,observed_ns,restored_ns) VALUES (zeroblob(32),?,?,?)", key, stamp, stamp); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
