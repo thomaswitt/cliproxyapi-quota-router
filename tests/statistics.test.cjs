@@ -489,6 +489,35 @@ test("binding events combine accounts by slot and preserve earlier restores acro
   assert.match(elements.statsEventPlot.children[0].textContent, /No binding events/);
 });
 
+test("recovery counts completed waits separately from retries, coverage and reset exclusions", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    routing: [
+      ["quota_wait", "succeeded", 5], ["quota_wait", "fallback_succeeded", 2], ["quota_wait", "rejected", 1],
+      ["retry_success", "rate_limit", 2], ["retry_success", "rate_limit", 1],
+      ["five_hour_reading", "measured", 4], ["five_hour_reading", "absent", 2], ["five_hour_reading", "unknown", 3],
+      ["reserve_reading", "under_5m", 2], ["reserve_reading", "missing", 1], ["reserve_reading", "at_least_1h", 1],
+      ["reset_excluded", "only_one", 8], ["reset_excluded", "weekly_stale", 3],
+    ].map(([kind, detail, events]) => ({ kind, detail, provider: "claude", events })),
+  };
+  data.routing.push({ provider: "codex", kind: "five_hour_reading", detail: "absent", events: 1 });
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsRouting.hidden, true);
+  assert.equal(elements.statsRecovery.hidden, false);
+  const [table, claude] = elements.statsRecoveryRows.children;
+  const rows = table.children[1].children.map(row => row.children.map(cell => cell.textContent));
+  assert.deepEqual(rows[0], ["Claude", "5 of 8", "2 of 8", "3", "3 of 9", "2 of 4"]);
+  assert.deepEqual(rows[1], ["Codex", "—", "—", "0", "0 of 1", "—"]);
+  assert.match(claude.textContent, /1 rejected.*3 rate limit.*2 no window reported.*1 ≥1h.*1 missing/);
+  assert.match(elements.statsResetRows.children[2].textContent, /8 one available account.*3 stale weekly/);
+  data.routing = [];
+  await report.refresh();
+  assert.equal(elements.statsRecovery.hidden, true);
+  assert.equal(elements.statsReset.hidden, true);
+});
+
 test("routing summaries keep reports, successful returns and failures separate", async () => {
   const data = {
     enabled: true, available: true, usage: [], quota: [], timing: [],

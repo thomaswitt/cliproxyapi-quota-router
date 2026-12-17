@@ -41,6 +41,7 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	failures        map[[32]byte]retryFailure
 	outcomes        bool
 	routing         map[routingKey]int64
 	selections      map[[32]byte]selectionReport

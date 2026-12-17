@@ -782,7 +782,7 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
       : "";
     refresh.textContent = settings.auto_refresh === false
       ? "Hourly checks are off. Refresh manually or use readings from traffic."
-      : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts. Missing readings trigger a check at startup. Temporary failures retry after about 30 seconds, then at longer intervals.";
+      : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts, or every 20–30 minutes within 10 points of the reserve. Below 5 points, requests need a reading under 5 minutes old. Temporary failures retry after about 30 seconds, then at longer intervals.";
   }
   const pools = byId("forecastPools");
   const savedRows = [];

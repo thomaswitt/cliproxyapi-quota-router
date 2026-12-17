@@ -15,6 +15,8 @@ func TestTrafficDefersAutoRefreshWithoutShorteningBackoff(t *testing.T) {
 	r.inventory["a"] = account{ID: "a", Provider: "claude"}
 	record := func(at time.Time) {
 		r.recordUsage(usageRecord{AuthID: "a", RequestedAt: at, ResponseHeaders: http.Header{
+			"anthropic-ratelimit-unified-5h-utilization": {"0.15"},
+			"anthropic-ratelimit-unified-5h-reset":       {strconv.FormatInt(now.Add(fiveHours).Unix(), 10)},
 			"anthropic-ratelimit-unified-7d-utilization": {"0.2"},
 			"anthropic-ratelimit-unified-7d-reset":       {strconv.FormatInt(now.Add(week).Unix(), 10)},
 		}}, at)

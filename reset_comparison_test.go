@@ -82,6 +82,54 @@ func TestResetComparisonDecisions(t *testing.T) {
 	check("a", "", a, b)
 }
 
+func TestResetComparisonExclusions(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	r, _ := bindingFixture(t)
+	a, b, short := resetCandidates(r, now)
+	check := func(want string, candidates ...affinityCandidate) {
+		t.Helper()
+		clear(r.trends.usage.routing)
+		r.preferBinding(candidates, now)
+		var count int64
+		for k, n := range r.trends.usage.routing {
+			if k.kind == "reset_excluded" || k.kind == "reset_comparison" {
+				if k.kind != "reset_excluded" || k.detail != want || k.account != "" || k.model != "" || k.previous != "" {
+					t.Fatalf("%v: unexpected event %+v, want %q", candidates, k, want)
+				}
+				count += n
+			}
+		}
+		if want != "" && count != 1 {
+			t.Fatalf("%v: recorded %d exclusions, want one %q", candidates, count, want)
+		}
+	}
+	check("", a)
+	r.config.HistoryEnabled = false
+	check("", a, short)
+	r.config.HistoryEnabled = true
+	check("only_one", a, a)
+	check("short_runway", a, short)
+	r.config.Accounts["a"] = rule{Limit: ptr(0)}
+	r.config.Accounts["b"] = rule{Limit: ptr(0)}
+	check("none_available", a, b)
+	delete(r.config.Accounts, "a")
+	check("only_one", b, a)
+	delete(r.config.Accounts, "b")
+	valid := r.readings["b"]
+	delete(r.readings, "b")
+	check("missing_reset", a, b)
+	check("short_runway", b, short, a)
+	check("short_runway", a, short, b)
+	r.readings["b"] = observation{Current: valid.Current}
+	check("five_hour_unknown", b, a)
+	r.readings["b"] = valid
+	valid.Current.At = now.Add(-sampleTTL)
+	check("weekly_stale", a, b)
+	valid.Current.At = now
+	delete(r.trends.series, seriesKey{accountKey(r.inventory["b"]), "weekly"})
+	check("missing_pace", b, a)
+}
+
 func TestResetComparisonConcurrentPicksAndRestores(t *testing.T) {
 	r, meta := bindingFixture(t)
 	s := testHistoryStore(t, r.config.HistoryPath)

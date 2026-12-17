@@ -106,6 +106,11 @@ func writeRoute(tx *sql.Tx, k routingKey, n int64) error {
 
 // Usage-derived events share the attempt's deduplication and commit boundary.
 func writeAttemptEvents(tx *sql.Tx, k usageKey, e usageEvent) error {
+	if e.retryAfter != "" && e.Totals.Success > 0 {
+		if err := writeRoute(tx, routingKey{k, "", "retry_success", e.retryAfter}, 1); err != nil {
+			return err
+		}
+	}
 	if e.Totals.Failed > 0 {
 		if e.ErrorClass == "" {
 			e.ErrorClass = "unknown"

@@ -253,6 +253,17 @@ func (f accountForecast) firstLimit() time.Time {
 	return first
 }
 
+func fiveHourCoverage(o observation, now time.Time) string {
+	if h := o.FiveHour; h != nil {
+		if !h.At.After(now) && now.Before(h.At.Add(sampleTTL)) && now.Before(h.Reset) && (h.Used != nil || h.Rejected) {
+			return "measured"
+		}
+	} else if !o.FiveHourAbsentAt.After(now) && now.Before(o.FiveHourAbsentAt.Add(sampleTTL)) {
+		return "absent"
+	}
+	return "unknown"
+}
+
 func (f accountForecast) covers(o observation, now time.Time) bool {
 	absent := func(at time.Time) bool {
 		return !at.After(now) && now.Before(at.Add(sampleTTL))

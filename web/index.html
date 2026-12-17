@@ -204,6 +204,15 @@
                 <small id="statsEventNote"></small>
               </section>
             </div>
+            <section id="statsRecovery" class="statsChart" hidden>
+              <h3>Request recovery and quota coverage</h3>
+              <div id="statsRecoveryRows" class="statsScroll"></div>
+              <details><summary>What counts as recovery?</summary>
+                <small>A successful wait needs admission after waiting and a successful final response. A fallback succeeded on another account. Only completed waits count.</small>
+                <small>Retries match a failed execution to a successful one within a minute on the same proxy request, model and session. Separate client requests cannot be linked. Waits and retries can overlap.</small>
+                <small>Coverage counts generation attempts before any check. A missing five-hour window reported by the provider counts separately from an unknown or stale reading. Weekly age covers accounts with a reserve.</small>
+              </details>
+            </section>
             <section id="statsRouting" hidden>
               <h3>Routing history</h3>
               <div id="statsRouteSummary"></div>

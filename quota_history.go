@@ -93,6 +93,10 @@ func (r *router) applySettings(s settings) {
 	r.notifyQuotaWaiters()
 	r.reconfigureGrants(s)
 	r.config = s
+	for id, o := range r.readings {
+		o.advanceNearReserve(s.Accounts[id], now)
+		r.readings[id] = o
+	}
 	if startup != nil {
 		r.trends.states.startup = startup
 		for _, a := range r.inventory {

@@ -9,11 +9,33 @@ import (
 
 const quotaWaitLimit = 10 * time.Second
 
+func nearReserve(p rule, s *sample, now time.Time) bool {
+	if p.Limit == nil || *p.Limit >= 100 || s == nil || s.At.IsZero() || s.At.After(now) || !now.Before(s.Reset) ||
+		p.Until != nil && sameWindow(*p.Until, s.Reset, now) {
+		return false
+	}
+	gap := *p.Limit - s.Used
+	return gap > 0 && gap <= 10
+}
+
+// Keep the earlier deadline when weekly-only traffic continues. Neither
+// a near-limit reading nor a pending request can shorten provider backoff.
+func (o *observation) advanceNearReserve(p rule, now time.Time) {
+	if nearReserve(p, o.Current, now) && o.NextAutoRefresh.After(now.Add(30*time.Minute)) {
+		o.NextAutoRefresh = now.Add(20*time.Minute + rand.N(10*time.Minute+1))
+		if o.NextAutoRefresh.Before(o.RefreshAfter) {
+			o.NextAutoRefresh = o.RefreshAfter
+		}
+	}
+}
+
 // One deadline survives credential changes. The host can complete a cancelled
 // request while the original synchronous plugin callback is still running.
 type quotaWait struct {
-	until time.Time
-	done  chan struct{}
+	until   time.Time
+	done    chan struct{}
+	first   string
+	tracked bool
 }
 
 type quotaWaits struct {
@@ -63,7 +85,8 @@ func (r *router) awaitQuota(requestID, id string, meta bindingMetadata, now time
 		if r.budgets == nil {
 			r.budgets = make(map[string]quotaWait)
 		}
-		b = quotaWait{until: now.Add(quotaWaitLimit), done: make(chan struct{})}
+		b = quotaWait{until: now.Add(quotaWaitLimit), done: make(chan struct{}), first: id,
+			tracked: !meta.Count && r.config.saveBindings()}
 		r.budgets[requestID] = b
 	}
 	if !now.Before(b.until) {
@@ -115,10 +138,13 @@ func (r *router) quotaPending(id string, now time.Time) bool {
 	if !r.config.AutoRefresh {
 		return false
 	}
-	// A weekly reset can happen before the next hourly check. Only advance
-	// that check if we have not already tried to read the new window.
-	if o.Current != nil && !now.Before(o.Current.Reset) && o.LastCheckError.Before(o.Current.Reset) &&
-		o.NextAutoRefresh.After(now) && !o.RefreshAfter.After(now) {
+	// Recheck a reset or a stale, narrow balance once. Repeated attempts
+	// share the same check and must observe any scheduled retry.
+	s := o.Current
+	p := r.config.Accounts[id]
+	if s != nil && o.NextAutoRefresh.After(now) && !o.RefreshAfter.After(now) &&
+		(!now.Before(s.Reset) && o.LastCheckError.Before(s.Reset) ||
+			nearReserve(p, s, now) && *p.Limit-s.Used < 5 && !s.fresh(now) && o.LastCheckError.Before(s.At)) {
 		o.NextAutoRefresh = now
 		r.readings[id] = o
 	}

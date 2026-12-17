@@ -559,8 +559,52 @@ const usageReport = (() => {
       : restore_since > edges[0] ? "Restores before " + stamp(restore_since) + " may be incomplete." : "";
   }
 
+  const recoveryKinds = ["quota_wait", "retry_success", "five_hour_reading", "reserve_reading"];
+
+  function recovery({ routing, cache_context_since, edges }) {
+    const records = (routing || []).filter(r => recoveryKinds.includes(r.kind));
+    const section = byId("statsRecovery"), list = byId("statsRecoveryRows");
+    section.hidden = !records.length;
+    list.replaceChildren();
+    if (section.hidden) return;
+    const table = el("table"), header = table.createTHead().insertRow();
+    for (const name of ["Provider", "Successful waits", "Fallbacks after waiting", "Successful retries", "5h unknown", "Reserve ≥5m old or missing"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    list.append(table);
+    for (const provider of ["claude", "codex"]) {
+      const rows = records.filter(r => r.provider === provider);
+      if (!rows.length) continue;
+      const count = (kind, detail) => rows.reduce((n, r) =>
+        n + (r.kind === kind && (!detail || r.detail === detail) ? r.events : 0), 0);
+      const ratio = (value, total) => total ? fmt(value) + " of " + fmt(total) : "—";
+      const waits = count("quota_wait"), five = count("five_hour_reading"), weekly = count("reserve_reading");
+      const name = provider === "claude" ? "Claude" : "Codex";
+      const tr = body.insertRow();
+      tr.append(el("th", name), el("td", ratio(count("quota_wait", "succeeded"), waits)),
+        el("td", ratio(count("quota_wait", "fallback_succeeded"), waits)),
+        el("td", fmt(count("retry_success"))), el("td", ratio(count("five_hour_reading", "unknown"), five)),
+        el("td", ratio(weekly - count("reserve_reading", "under_5m"), weekly)));
+      const parts = [];
+      for (const [kind, label, labels] of [
+        ["quota_wait", "Other waits", { failed: "failed", canceled: "canceled", rejected: "rejected", unknown: "unclassified" }],
+        ["retry_success", "Retried after", null],
+        ["five_hour_reading", "5h", { measured: "measured", absent: "no window reported", unknown: "unknown" }],
+        ["reserve_reading", "Reserve", { under_5m: "<5m", "5m_to_1h": "5m to <1h", at_least_1h: "≥1h", missing: "missing" }],
+      ]) {
+        const keys = labels ? Object.keys(labels) : [...new Set(rows.filter(r => r.kind === kind).map(r => r.detail))];
+        const details = keys.filter(k => count(kind, k)).map(k => fmt(count(kind, k)) + " " + (labels?.[k] || k.replaceAll("_", " ")));
+        if (details.length) parts.push(label + " · " + details.join(", "));
+      }
+      if (parts.length) list.append(el("small", name + " · " + parts.join(" · ")));
+    }
+    stackLabels(table, header, body);
+    if (filters.model) list.append(el("small", "Waits and coverage use the requested model. Retries use the response model when available. Aliases may differ."));
+    if (cache_context_since > edges[0]) list.append(el("small", "Tracking since " + stamp(cache_context_since) + "."));
+  }
+
   function routing({ routing, routing_since, outcome_coverage, edges }) {
-    routing = routing?.filter(r => r.kind !== "reset_comparison");
+    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded"].includes(r.kind));
     byId("statsRouting").hidden = !routing?.length;
     if (!routing?.length) return;
     const count = (kind, detail) => routing.reduce((n, r) =>
@@ -605,10 +649,11 @@ const usageReport = (() => {
     for (const provider of ["claude", "codex"]) {
       if (filters.provider && filters.provider !== provider) continue;
       const events = (routing || []).filter(r => r.kind === "reset_comparison" && r.provider === provider);
+      const exclusions = (routing || []).filter(r => r.kind === "reset_excluded" && r.provider === provider);
       const accounts = live?.accounts.filter(a => a.provider === provider) ?? [];
       const plan = statisticsPlans([], accounts, live?.data.capacity?.[provider], Date.now()).projection;
       const resets = (quota_summary || []).filter(s => s.provider === provider).flatMap(s => s.resets);
-      if (!events.length && !plan?.reset_first && !resets.length) continue;
+      if (!events.length && !exclusions.length && !plan?.reset_first && !resets.length) continue;
       const measured = resets.length ? fmt(resets.filter(r => r.unused_pct > 0).length) + " of " +
         fmt(resets.length) + " measured resets left quota unused" : "No measured resets in this period";
       const heading = el("div", undefined, "planHeading");
@@ -626,6 +671,16 @@ const usageReport = (() => {
       const empty = cache_health_since ? "No eligible comparisons recorded in this period." :
         "Comparison tracking was unavailable for this period.";
       list.append(el("small", since + (info.join(" · ") || empty)));
+      if (exclusions.length) {
+        const reasons = {
+          none_available: "no available account", only_one: "one available account", missing_reset: "missing weekly reset",
+          short_runway: "under 60 min left", five_hour_unknown: "unknown 5h window", weekly_stale: "stale weekly reading",
+          missing_pace: "insufficient pace data",
+        };
+        list.append(el("small", "Skipped · " + exclusions.map(r => fmt(r.events) + " " +
+          (reasons[r.detail] || r.detail.replaceAll("_", " "))).join(" · ")));
+        list.append(el("small", "One reason per decision. The host omits single-candidate decisions and earlier model exclusions."));
+      }
       const alt = plan?.reset_first;
       if (!alt) {
         list.append(el("small", "7-day simulation unavailable."));
@@ -998,6 +1053,7 @@ const usageReport = (() => {
     }
     bindings(report);
     bindingEvents(report);
+    recovery(report);
     routing(report);
     planLifetime(report, live);
     planValue(report, live);

@@ -102,6 +102,7 @@ type hit struct {
 	At    time.Time `json:"at"`
 }
 type attempt struct {
+	afterWait             bool
 	failover              string
 	ID, Model, chartModel string
 	binding               bindingPoint
@@ -451,6 +452,9 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		o.Error = ""
 	}
 	o.scheduleRefresh(err, now)
+	if err == nil {
+		o.advanceNearReserve(r.config.Accounts[id], now)
+	}
 	r.readings[id] = o
 	r.notifyQuotaWaiters()
 	if a, ok := r.inventory[id]; ok {
@@ -519,8 +523,8 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 	if p.Limit == nil {
 		return "", false
 	}
-	// A quiet account cannot produce a new usage header if the old one locks it
-	// out. Keep the last measured balance until its reset, never into a new week.
+	// A confirmed block lasts through the window. Only small positive
+	// margins need verification before admitting another request.
 	current := s != nil && !s.At.IsZero() && !s.At.After(now) && now.Before(s.Reset)
 	if current && p.Until != nil && sameWindow(*p.Until, s.Reset, now) {
 		if s.Used >= 100 {
@@ -537,6 +541,9 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 	if s.Used >= *p.Limit {
 		return "limit", false
 	}
+	if nearReserve(p, s, now) && *p.Limit-s.Used < 5 && !s.fresh(now) {
+		return "unknown", false
+	}
 	return "", false
 }
 
@@ -544,6 +551,11 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 // Both replaceInventory and setAttempt run under the router's write lock.
 func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	r.pruneQuotaWaits(now)
+	for key, f := range r.trends.usage.failures {
+		if now.Sub(f.completed) >= time.Hour {
+			delete(r.trends.usage.failures, key)
+		}
+	}
 	r.notifyQuotaWaiters()
 	for key, visit := range r.sessions {
 		if _, ok := inventory[visit.account]; !ok || now.Sub(visit.at) >= time.Hour {
@@ -669,6 +681,10 @@ func (r *router) intercept(requestID, id, model string, now time.Time) any {
 func (r *router) interceptWithBinding(requestID, id, model string, meta bindingMetadata, now time.Time) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if !meta.Count && r.config.saveBindings() {
+		r.recordCoverage(id, model, now)
+	}
+	arrived := now
 	gate, override, grant := r.admission(id, meta, now)
 	if gate == "unknown" {
 		var abort bool
@@ -696,7 +712,7 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 			a := r.inventory[id]
 			r.routeEvent(now, a.Provider, accountKey(a), model, "", "reserve_access", grant.Mode)
 		}
-		next := attempt{ID: id, Model: model, binding: point}
+		next := attempt{ID: id, Model: model, binding: point, afterWait: now.After(arrived)}
 		if meta.Failover {
 			next.failover = "unknown"
 			if meta.Bound != nil {
@@ -976,15 +992,21 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		return reply, nil
 	case "request.complete":
 		var req struct {
-			RequestID, Outcome string
-			StatusCode         int
+			RequestID, Outcome, Model, RequestedModel string
+			StatusCode                                int
 		}
 		if err := decode(raw, &req); err != nil {
 			return nil, err
 		}
 		r.mu.Lock()
-		r.completeQuotaWait(req.RequestID)
 		a := r.active[req.RequestID]
+		if wait, ok := r.budgets[req.RequestID]; ok {
+			if req.RequestedModel != "" {
+				req.Model = req.RequestedModel
+			}
+			r.recordWait(wait, a, req.Outcome, req.Model, time.Now())
+			r.completeQuotaWait(req.RequestID)
+		}
 		if req.Outcome == "succeeded" {
 			now := time.Now()
 			acct := r.inventory[a.ID]

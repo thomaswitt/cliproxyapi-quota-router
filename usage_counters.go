@@ -8,6 +8,7 @@ import (
 
 // One generation attempt, with no request, session or account identifiers.
 type usageEvent struct {
+	retryAfter                                string
 	Visit                                     *visitSample
 	visitGap                                  time.Duration
 	cacheContext                              cacheContext

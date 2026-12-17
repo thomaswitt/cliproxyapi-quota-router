@@ -117,9 +117,57 @@ func (r *router) preferBinding(candidates []affinityCandidate, now time.Time) af
 	if r.config.saveBindings() {
 		if comparison := compareResetOrder(rows, best, reply.Handled, now); comparison != "" {
 			r.routeEvent(now, provider, "", "", "", "reset_comparison", comparison)
+		} else {
+			r.routeEvent(now, provider, "", "", "", "reset_excluded", resetExclusion(rows, now))
 		}
 	}
 	return reply
+}
+
+// One reason per excluded decision. Count distinct candidates at each
+// step, so the first step leaving fewer than two is order-independent.
+func resetExclusion(rows []row, now time.Time) string {
+	var available, reset, runway, windows, current int
+	seen := make(map[string]bool, len(rows))
+	for i := range rows {
+		a := &rows[i]
+		if !a.canStart(now) || seen[a.ID] {
+			continue
+		}
+		seen[a.ID] = true
+		available++
+		if a.Current == nil || !a.Current.Reset.After(now) {
+			continue
+		}
+		reset++
+		if a.Forecast.Class == "short" {
+			continue
+		}
+		runway++
+		if fiveHourCoverage(a.observation, now) == "unknown" {
+			continue
+		}
+		windows++
+		if a.Current.fresh(now) {
+			current++
+		}
+	}
+	switch {
+	case available == 0:
+		return "none_available"
+	case available == 1:
+		return "only_one"
+	case reset < 2:
+		return "missing_reset"
+	case runway < 2:
+		return "short_runway"
+	case windows < 2:
+		return "five_hour_unknown"
+	case current < 2:
+		return "weekly_stale"
+	default:
+		return "missing_pace"
+	}
 }
 
 // Only weekly resets affect this ordering. The existing sufficient class

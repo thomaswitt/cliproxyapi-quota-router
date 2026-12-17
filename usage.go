@@ -220,12 +220,18 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		}
 		applyQuotaWindows(&o, windows, "passive")
 		if o.Current != r.readings[u.AuthID].Current {
-			o.retryStep = 0
-			o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
+			// A weekly header alone says nothing about the five-hour window.
+			// Postpone the full check only if both readings were renewed.
+			if o.FiveHour != r.readings[u.AuthID].FiveHour && o.FiveHour != nil && o.FiveHour.Used != nil {
+				o.retryStep = 0
+				o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
+			}
+			o.advanceNearReserve(r.config.Accounts[u.AuthID], now)
 			r.notifyQuotaWaiters()
 		}
 		r.observeQuota(u.AuthID, r.readings[u.AuthID], o)
 		r.readings[u.AuthID] = o
+		r.noteQuotaState(a, o, now)
 	}
 	if !u.Generate {
 		return
@@ -246,6 +252,9 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		r.usage[u.AuthID] = perAccount
 	}
 	if b, event := perAccount.add(u, at.Unix(), oldest); b != nil {
+		if r.config.saveBindings() {
+			event.retryAfter = r.trends.usage.retryEvidence(a.Provider, u, at)
+		}
 		r.linkSelection(u.SelectionID, selectionReport{provider: a.Provider, account: accountKey(a), model: u.historyModel(), failed: u.Failed, at: now})
 		event.Visit = r.trackSession(b, &event.Totals, a.Provider, u, at)
 		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, event)

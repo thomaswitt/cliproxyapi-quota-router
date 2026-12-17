@@ -596,6 +596,15 @@ def run(source, folder, serve):
                     assert json.loads(result.result())["content"][0]["text"] == "personal"
             assert Provider.hits == ["personal"] * 15
             assert Provider.quota_reads == [("personal", False)]
+
+            def saved_waits():
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    return db.execute(
+                        "SELECT coalesce(sum(events), 0) FROM routing_5m "
+                        "WHERE kind = 'quota_wait' AND detail = 'succeeded'"
+                    ).fetchone()[0]
+
+            eventually(lambda: saved_waits() == 15)
             rule({"limit": 20})
             eventually(lambda: status()["personal.json"]["gate"] == "limit")
             assert_quota_refusal(429, "weekly_quota_limit")

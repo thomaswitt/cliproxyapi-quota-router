@@ -162,13 +162,13 @@ func quotaStateAt(a account, o observation, p rule, now time.Time) quotaState {
 		s.availability = "disabled"
 	case s.weeklyBlock > 0:
 		s.availability = "weekly"
-	case h != nil && h.Reset.After(now) && (h.Rejected || h.Used != nil && *h.Used >= 100):
-		s.availability = "five_hour"
 	case gate == "limit":
 		s.availability = "reserve"
+	case s.rejectedReset > 0:
+		s.availability = "five_hour"
 	case a.Unavailable:
 		s.availability = "unavailable"
-	case o.Current == nil || !o.Current.Reset.After(now):
+	case gate == "unknown" || !o.Current.validForPool(now):
 		s.availability = "unknown"
 	default:
 		s.availability = "available"
