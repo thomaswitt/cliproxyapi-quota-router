@@ -143,6 +143,8 @@ const statisticsTimingSQL = `
 type statisticsReport struct {
 	CacheHealth      []cacheHealthRow  `json:"cache_health"`
 	CacheHealthSince int64             `json:"cache_health_since"`
+	CacheContexts    []cacheContextRow `json:"cache_contexts"`
+	CacheDetailSince int64             `json:"cache_context_since"`
 	QuotaSummary     []quotaSummary    `json:"quota_summary"`
 	PlanLifetimes    []planLifetime    `json:"plan_lifetimes"`
 	PlanEquivalents  []planEquivalent  `json:"plan_equivalents"`

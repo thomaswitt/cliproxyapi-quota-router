@@ -18,10 +18,12 @@ CREATE TABLE IF NOT EXISTS usage_visits (
 CREATE INDEX IF NOT EXISTS usage_visits_time ON usage_visits(started_ns);`
 
 type visitSample struct {
-	session  [32]byte
-	at       time.Time
-	previous string
-	context  string
+	session   [32]byte
+	at        time.Time
+	completed time.Time
+	child     bool
+	previous  string
+	context   string
 }
 
 func (u *usageRecord) visit(completed time.Time) *visitSample {
@@ -32,7 +34,9 @@ func (u *usageRecord) visit(completed time.Time) *visitSample {
 	if at.IsZero() || at.After(completed) {
 		at = completed
 	}
-	return &visitSample{session: sha256.Sum256([]byte(u.Model + "\x00" + u.SessionID)), at: at}
+	parent := strings.TrimSpace(u.ParentSessionID)
+	return &visitSample{session: sha256.Sum256([]byte(u.Model + "\x00" + u.SessionID)), at: at,
+		completed: completed, child: parent != "" && parent != strings.TrimSpace(u.SessionID)}
 }
 
 // The first callback can arrive before inventory resolves its provider.
@@ -92,9 +96,10 @@ func writeVisit(tx *sql.Tx, k usageKey, e *usageEvent, now time.Time) error {
 		return nil
 	}
 	key := v.key(k.provider)
-	var previous string
-	var started int64
-	err := tx.QueryRow("SELECT account, started_ns FROM usage_visits WHERE session_hash=?", key[:]).Scan(&previous, &started)
+	var previous, ttl string
+	var started, finished int64
+	err := tx.QueryRow("SELECT account, started_ns, completed_ns, cache_ttl FROM usage_visits WHERE session_hash=?", key[:]).
+		Scan(&previous, &started, &finished, &ttl)
 	if err != nil && err != sql.ErrNoRows {
 		return err
 	}
@@ -113,10 +118,11 @@ func writeVisit(tx *sql.Tx, k usageKey, e *usageEvent, now time.Time) error {
 					e.SwitchReason = v.context
 				}
 			}
+			e.cacheContext = cacheEvidence(e, ttl, finished)
 		}
 	}
 	t.Tracked = 1
-	_, err = tx.Exec("INSERT OR REPLACE INTO usage_visits(session_hash, account, started_ns) VALUES(?,?,?)",
-		key[:], k.account, v.at.UnixNano())
+	_, err = tx.Exec("INSERT OR REPLACE INTO usage_visits(session_hash, account, started_ns, completed_ns, cache_ttl) VALUES(?,?,?,?,?)",
+		key[:], k.account, v.at.UnixNano(), v.completed.UnixNano(), cacheLifetime(*t))
 	return err
 }

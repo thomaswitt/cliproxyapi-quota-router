@@ -10,6 +10,7 @@ import (
 type usageEvent struct {
 	Visit                                     *visitSample
 	visitGap                                  time.Duration
+	cacheContext                              cacheContext
 	PreviousAccount, SwitchReason, ErrorClass string
 	Totals                                    usageTotals
 	TTFTBin, LatencyBin                       int

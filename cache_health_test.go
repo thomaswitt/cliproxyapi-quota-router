@@ -89,19 +89,20 @@ func TestCacheHealthCohorts(t *testing.T) {
 		{true, false, 1, 0, 99, 0},
 		{true, true, 1, 1, 150, 150},
 	}
-	if got := read(); got.CacheHealthSince != at.Unix() || !reflect.DeepEqual(got.CacheHealth, want) {
+	if got := read(); got.CacheHealthSince != at.Unix() || got.CacheDetailSince != at.Unix() || !reflect.DeepEqual(got.CacheHealth, want) {
 		t.Fatalf("unexpected cohorts %+v since %d", got.CacheHealth, got.CacheHealthSince)
 	}
 	q.Account, q.Provider, q.Model = b.Email, "claude", "real"
-	if got := read(); !reflect.DeepEqual(got.CacheHealth, want[1:3]) {
-		t.Fatal(got.CacheHealth)
+	if got := read(); !reflect.DeepEqual(got.CacheHealth, want[1:3]) || len(got.CacheContexts) != 2 ||
+		got.CacheContexts[0].LongTokens != 99 || got.CacheContexts[1].PreviousTTL != "1h" {
+		t.Fatal(got.CacheHealth, got.CacheContexts)
 	}
 	q.Model = "alias"
-	if got := read(); len(got.CacheHealth) != 0 {
+	if got := read(); len(got.CacheHealth) != 0 || len(got.CacheContexts) != 0 {
 		t.Fatal(got.CacheHealth)
 	}
 	q.Provider, q.Account, q.Model = "codex", "", ""
-	if got := read(); len(got.CacheHealth) != 0 {
+	if got := read(); len(got.CacheHealth) != 0 || len(got.CacheContexts) != 0 {
 		t.Fatal(got.CacheHealth)
 	}
 	q.Provider = ""
@@ -110,8 +111,107 @@ func TestCacheHealthCohorts(t *testing.T) {
 		t.Fatal(got.CacheHealth)
 	}
 	flush(at.Add(storeRetention + 3*time.Hour))
-	if usageValue(t, s, "SELECT count(*) FROM cache_health_5m") != 0 {
+	if usageValue(t, s, "SELECT count(*) FROM cache_health_5m") != 0 || usageValue(t, s, "SELECT count(*) FROM cache_context_5m") != 0 {
 		t.Fatal("expired cache counters retained")
+	}
+}
+
+func TestCacheHealthPreviousTTL(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	at := time.Now().UTC().Truncate(time.Hour)
+	r := testUsageRouter(path, at)
+	send := func(session string, start, duration time.Duration, short, long, written int64) {
+		u := usageRecord{AuthID: "example.json", Generate: true, Model: "opus", SessionID: session,
+			ParentSessionID: "parent", RequestedAt: at.Add(start), Latency: duration}
+		u.Detail.CacheCreationTokens = written
+		u.Detail.CacheCreation5mTokens, u.Detail.CacheCreation1hTokens = &short, &long
+		r.recordUsage(u, u.RequestedAt.Add(duration))
+	}
+	send("one", 0, time.Minute, 30, 0, 30)
+	send("two", 0, 0, 30, 40, 70)
+	send("three", 0, time.Minute, 30, 0, 30)
+	send("four", 0, 0, 30, 0, 50)
+	send("five", 0, 2*time.Minute, 30, 0, 30)
+	if err := s.saveUsage(r.trends.usage.nextBatch(at.Add(2*time.Minute), true), at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	r = testUsageRouter(path, at.Add(2*time.Minute))
+	send("five", time.Minute, 2*time.Minute, 0, 50, 50)
+	send("three", 5*time.Minute, 0, 0, 30, 30)
+	send("one", 6*time.Minute, 0, 0, 100, 100)
+	send("two", 6*time.Minute, 0, 0, 70, 70)
+	send("four", 6*time.Minute, 0, 0, 40, 40)
+	send("one", 12*time.Minute, 0, 80, 0, 80)
+	now := at.Add(13 * time.Minute)
+	if err := s.saveUsage(r.trends.usage.nextBatch(now, true), now); err != nil {
+		t.Fatal(err)
+	}
+	data, err := r.statistics(statisticsRequest(at.Unix(), at.Add(time.Hour).Unix()), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := data.(statisticsReport).CacheContexts
+	want := []cacheContext{
+		{true, true, "5m", "possible_expiry"}, {true, true, "1h", "same_account"},
+		{true, true, "mixed", "same_account"}, {false, true, "5m", "overlap"},
+		{true, true, "unknown", "same_account"}, {true, true, "5m", "same_account"},
+	}
+	if len(got) != len(want) {
+		t.Fatal(got)
+	}
+	for i, w := range want {
+		c := got[i]
+		if c.cacheContext != w || c.Model != "opus" || c.Eligible != 1 || c.Large != 1 || c.LargeTokens != c.ShortTokens+c.LongTokens {
+			t.Errorf("got %+v, want %+v", c, w)
+		}
+	}
+}
+
+func TestCacheHealthContextMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	start := time.Now().UTC().Truncate(time.Hour)
+	r := testUsageRouter(path, start)
+	u := usageRecord{AuthID: "example.json", Model: "opus", SessionID: "private", Generate: true}
+	u.Detail.CacheCreation5mTokens = new(int64(45))
+	flush := func(now time.Time) {
+		u.RequestedAt = now
+		r.recordUsage(u, now)
+		if err := s.saveUsage(r.trends.usage.nextBatch(now, true), now); err != nil {
+			t.Fatal(err)
+		}
+		r.trends.usage.writing = nil
+	}
+	flush(start)
+	flush(start.Add(time.Minute))
+	if _, err := s.db.Exec(`DROP TABLE cache_context_5m;
+		ALTER TABLE usage_runs DROP COLUMN cache_context_tracking;
+		ALTER TABLE usage_visits DROP COLUMN completed_ns;
+		ALTER TABLE usage_visits DROP COLUMN cache_ttl`); err != nil {
+		t.Fatal(err)
+	}
+	read := func() statisticsReport {
+		v, err := r.statistics(statisticsRequest(start.Unix(), start.Add(time.Hour).Unix()), start.Add(time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.(statisticsReport)
+	}
+	r.config.HistoryEnabled = false
+	if old := read(); len(old.CacheHealth) != 1 || old.CacheDetailSince != 0 || len(old.CacheContexts) != 0 {
+		t.Fatal(old.CacheContexts)
+	}
+	if err := initHistorySchema(s.db); err != nil {
+		t.Fatal(err)
+	}
+	next := start.Add(8 * time.Minute)
+	r = testUsageRouter(path, next)
+	flush(next)
+	got := read()
+	if got.CacheDetailSince != next.Unix() || len(got.CacheHealth) != 2 || len(got.CacheContexts) != 1 ||
+		got.CacheContexts[0].PreviousTTL != "unknown" || got.CacheContexts[0].Evidence != "same_account" {
+		t.Fatal(got.CacheContexts)
 	}
 }
 

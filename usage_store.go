@@ -84,12 +84,20 @@ var legacyUsageExtras = map[string]string{
 }
 
 func migrateUsage(tx *sql.Tx) error {
-	var tracking bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='cache_tracking')").Scan(&tracking); err != nil {
-		return err
-	}
-	if !tracking {
-		if _, err := tx.Exec("ALTER TABLE usage_runs ADD COLUMN cache_tracking INTEGER NOT NULL DEFAULT 0"); err != nil {
+	for _, field := range []struct{ table, name, definition string }{
+		{"usage_runs", "cache_tracking", "INTEGER NOT NULL DEFAULT 0"},
+		{"usage_runs", "cache_context_tracking", "INTEGER NOT NULL DEFAULT 0"},
+		{"usage_visits", "completed_ns", "INTEGER NOT NULL DEFAULT 0"},
+		{"usage_visits", "cache_ttl", "TEXT NOT NULL DEFAULT 'unknown'"},
+	} {
+		var exists bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", field.table, field.name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := tx.Exec("ALTER TABLE " + field.table + " ADD COLUMN " + field.name + " " + field.definition); err != nil {
 			return err
 		}
 	}
@@ -133,8 +141,9 @@ var addUsageSQL = func() string {
 
 type usageGroup struct {
 	usageTotals
-	bins  map[int]*timingCounts
-	cache [4]cacheHealthRow
+	bins     map[int]*timingCounts
+	cache    [4]cacheHealthRow
+	contexts map[cacheContext]*cacheContextRow
 }
 
 type timingCounts struct{ ttft, latency int64 }
@@ -184,8 +193,8 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking,cache_tracking)
-		VALUES (?,?,?,?,?,?,1) ON CONFLICT(run) DO UPDATE SET
+	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking,cache_tracking,cache_context_tracking)
+		VALUES (?,?,?,?,?,?,1,1) ON CONFLICT(run) DO UPDATE SET
 		through_ns=excluded.through_ns, sequence=excluded.sequence, dropped=excluded.dropped
 		WHERE usage_runs.sequence < excluded.sequence`,
 		batch.run[:], batch.start.UnixNano(), batch.through.UnixNano(), batch.seq, batch.dropped, batch.restoreTracking)
@@ -214,6 +223,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_health_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM cache_context_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM binding_restores_5m WHERE bucket < ?", historyBucket(before)},
 	} {
 		if _, err := tx.Exec(q.sql, q.cutoff); err != nil {

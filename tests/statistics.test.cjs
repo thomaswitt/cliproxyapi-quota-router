@@ -653,6 +653,43 @@ test("Claude cache health compares matched pause groups and separates no data fr
   assert.equal(elements.statsCacheHealth.hidden, true);
 });
 
+test("Claude write context separates parent links, prior TTL and the current write split", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const data = {
+    enabled: true, available: true, usage: [base], quota: [], timing: [],
+    cache_health_since: now - 3600, cache_context_since: now,
+    cache_health: [{ idle: true, switched: false, eligible: 12, large: 3, written_tokens: 3000, large_tokens: 2500 }],
+    cache_contexts: [
+      { idle: true, model: "opus", child: true, previous_ttl: "5m", evidence: "possible_expiry",
+        eligible: 8, large: 2, large_tokens: 2000, short_tokens: 100, long_tokens: 2200 },
+      { idle: false, model: "sonnet", child: false, previous_ttl: "mixed", evidence: "previous_auth_failure",
+        eligible: 1, large: 1, large_tokens: 500, short_tokens: 0, long_tokens: 0 },
+      { idle: false, model: "opus", child: false, previous_ttl: "unknown", evidence: "unknown",
+        eligible: 3, large: 0, large_tokens: 0, short_tokens: 0, long_tokens: 0 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  const details = () => elements.statsCacheRows.children[1];
+  assert.equal(details().open, false);
+  assert.match(details().children[0].textContent, /80% of large-write tokens on the same account/);
+  const rows = details().children[1].children[1].children;
+  assert.deepEqual(rows[0].children.map(c => c.textContent),
+    ["Same · possible expiry", "opus · Child", "5 to <60 min", "5m", "2 / 8", "2,000", "100 / 2,200"]);
+  assert.deepEqual(rows[1].children.map(c => c.textContent),
+    ["Switch · 401 or 403", "sonnet · No parent", "Under 5 min", "mixed", "1 / 1", "500", "— / —"]);
+  assert.equal(rows[2].children[0].textContent, "Switch · unknown");
+  assert.equal(rows[2].children[4]["data-label"], "Large / follow-ups");
+  details().open = true;
+  await report.refresh();
+  assert.equal(details().open, true);
+  delete data.cache_contexts;
+  await report.refresh();
+  assert.equal(details(), undefined);
+  assert.match(elements.statsCacheNote.textContent, /No write context/);
+});
+
 function equivalentSample(points = 40) {
   return {
     provider: "claude", account: "A", plan: "Max 20x", weight: 20, delta_points: points,

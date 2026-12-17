@@ -408,11 +408,12 @@ const usageReport = (() => {
     }
   }
 
-  function cacheHealth({ usage, edges, cache_health, cache_health_since }) {
+  function cacheHealth({ usage, edges, cache_health, cache_health_since, cache_contexts, cache_context_since }) {
     const section = byId("statsCacheHealth");
     section.hidden = !usage.some(row => row.provider === "claude");
     if (section.hidden) return;
     const note = byId("statsCacheNote"), container = byId("statsCacheRows");
+    const expanded = !!container.children[1]?.open;
     container.replaceChildren();
     if (!cache_health_since) {
       note.textContent = "Cache health tracking was unavailable for this period.";
@@ -449,6 +450,49 @@ const usageReport = (() => {
     }
     stackLabels(table, header, body);
     container.append(table);
+    if (!cache_contexts?.length) {
+      note.textContent = (note.textContent + " No write context recorded for these follow-ups.").trim();
+      return;
+    }
+    if (cache_context_since > edges[0] && cache_context_since !== cache_health_since)
+      note.textContent = (note.textContent + " Write context since " + stamp(cache_context_since) + ".").trim();
+    container.append(cacheContextTable(cache_contexts, expanded));
+  }
+
+  function cacheContextTable(contexts, expanded) {
+    const labels = {
+      same_account: "Same · unexplained", overlap: "Same · overlapping requests",
+      possible_expiry: "Same · possible expiry", previous_auth_failure: "Switch · 401 or 403",
+      previous_rate_limit: "Switch · 429", previous_upstream_error: "Switch · server error",
+      previous_weekly_exhausted: "Switch · weekly limit", previous_five_hour_exhausted: "Switch · 5-hour limit",
+      previous_reserve: "Switch · reserve",
+    };
+    const details = el("details");
+    details.open = expanded;
+    const table = el("table");
+    table.setAttribute("aria-label", "Claude cache write context");
+    const header = table.createTHead().insertRow();
+    for (const name of ["Observation", "Model · session", "Start gap", "Prior TTL", "Large / follow-ups", "Large tokens", "5m / 1h tokens"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    let same = 0, total = 0;
+    for (const c of contexts) {
+      total += c.large_tokens;
+      if (["same_account", "overlap", "possible_expiry"].includes(c.evidence)) same += c.large_tokens;
+      const tr = body.insertRow();
+      const th = el("th", labels[c.evidence] || "Switch · unknown");
+      th.scope = "row";
+      tr.append(th, el("td", c.model + (c.child ? " · Child" : " · No parent")),
+        el("td", c.idle ? "5 to <60 min" : "Under 5 min"), el("td", c.previous_ttl),
+        el("td", fmt(c.large) + " / " + fmt(c.eligible)), el("td", fmt(c.large_tokens)),
+        el("td", (c.short_tokens ? fmt(c.short_tokens) : "—") + " / " + (c.long_tokens ? fmt(c.long_tokens) : "—")));
+    }
+    stackLabels(table, header, body);
+    const share = total ? " · " + pct(100 * same / total) + " of large-write tokens on the same account" : "";
+    details.append(el("summary", "Write context" + share), table,
+      el("small", "Prior TTL uses only the preceding successful request’s writes. Possible expiry requires a 5-minute TTL and at least 5 minutes idle after completion. Switches show the previous account’s observed limit or an error on the same retry chain. The actual cause can differ."),
+      el("small", "Child includes forks. No parent means the host supplied no parent link. The last column counts reported 5-minute and 1-hour writes across all comparable follow-ups. A dash means no positive count was reported."));
+    return details;
   }
 
   function bindings({ bindings, restore_supported }) {

@@ -137,12 +137,16 @@ func TestSwitchContextsRequireSameRetry(t *testing.T) {
 		r.recordUsage(u, u.RequestedAt)
 		u.RequestedAt = at.Add(2 * time.Second)
 		u.AuthID, u.TraceID, u.Failed = "b", test.trace, false
+		u.Detail.CacheCreationTokens = 100
 		r.recordUsage(u, u.RequestedAt)
 		if err := s.saveUsage(r.trends.usage.nextBatch(u.RequestedAt, true), u.RequestedAt); err != nil {
 			t.Fatal(err)
 		}
 		if usageValue(t, s, "SELECT count(*) FROM routing_5m WHERE kind='switch' AND detail=?", test.want) != 1 {
 			t.Fatal("incorrect switch evidence", test)
+		}
+		if usageValue(t, s, "SELECT count(*) FROM cache_context_5m WHERE evidence=? AND large=1 AND large_tokens=100", test.want) != 1 {
+			t.Fatal("wrong cache context for retry", test)
 		}
 	}
 }
