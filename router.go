@@ -713,6 +713,10 @@ func quotaRejection(gate string, exhausted bool, retrySeconds int) any {
 	return map[string]any{"Terminate": true, "TerminateScope": "credential", "StatusCode": status, "ResponseBody": body, "ResponseHeaders": headers}
 }
 func (r *router) overview(now time.Time) any {
+	return r.overviewWithWorkweek(now, nil)
+}
+
+func (r *router) overviewWithWorkweek(now time.Time, workweek *time.Location) any {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	rows := make([]row, 0, len(r.inventory))
@@ -756,6 +760,7 @@ func (r *router) overview(now time.Time) any {
 	if status == "" && r.config.Enabled && r.hostProxy == nil {
 		status = "Waiting for host proxy settings"
 	}
+	plans := r.trends.capacity(rows, now, workweek)
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
 		"settings": map[string]bool{
@@ -770,8 +775,8 @@ func (r *router) overview(now time.Time) any {
 		"binding_restores":            maps.Clone(r.restore.matches),
 		"binding_restore_load_failed": r.restore.failed,
 		"affinity_preferences":        maps.Clone(r.preferences),
-		"forecast":                    summarizeForecast(rows, r.trends.storage, now),
-		"capacity":                    r.trends.capacity(rows, now),
+		"forecast":                    summarizeForecast(rows, r.trends.storage, now, plans),
+		"capacity":                    plans,
 		"usage_history_dropped":       r.trends.usage.dropped,
 		"history_by_provider":         providerHistory,
 		"history_by_model":            models,

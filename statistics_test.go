@@ -107,9 +107,10 @@ func TestStatisticsFilters(t *testing.T) {
 
 func TestStatisticsAccountStateAndRoutingFilters(t *testing.T) {
 	s := statisticsReport{
-		Accounts:     map[string]string{},
-		QuotaSummary: []quotaSummary{{Account: "A", Provider: "claude"}, {Account: "B", Provider: "codex"}},
-		Quota:        []map[string]any{{"account": "A"}, {"account": "B"}},
+		Accounts:      map[string]string{},
+		QuotaSummary:  []quotaSummary{{Account: "A", Provider: "claude"}, {Account: "B", Provider: "codex"}},
+		PlanLifetimes: []planLifetime{{Account: "A", Provider: "claude"}, {Account: "B", Provider: "codex"}, {Account: "Archive", Provider: "claude"}},
+		Quota:         []map[string]any{{"account": "A"}, {"account": "B"}},
 		Routing: []map[string]any{
 			{"account": "A", "model": "m", "provider": "claude"},
 			{"account": "B", "previous": "A", "model": "m", "provider": "claude"},
@@ -119,6 +120,9 @@ func TestStatisticsAccountStateAndRoutingFilters(t *testing.T) {
 	}
 	q := statisticsQuery{Provider: "claude", Account: "A", Model: "m"}
 	_, _, err := s.filter(q, map[string]string{"a": "A", "b": "B"}, nil)
+	if len(s.PlanLifetimes) != 1 || s.PlanLifetimes[0].Account != "A" || s.Accounts["Archive"] != "claude" {
+		t.Fatal(s.PlanLifetimes, s.Accounts)
+	}
 	if err != nil || len(s.Quota) != 1 || len(s.QuotaSummary) != 1 || len(s.Routing) != 1 || s.Routing[0]["account"] != "A" || s.Accounts["A"] != "claude" {
 		t.Fatal(err, s)
 	}

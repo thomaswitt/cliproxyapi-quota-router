@@ -10,7 +10,7 @@ import (
 )
 
 // A pool observation is recorded independently of the browser. The mix
-// digest prevents comparisons across plan, membership or reserve changes.
+// digest prevents comparisons across plan, membership, priority or reserve changes.
 const forecastSchema = `
 CREATE TABLE IF NOT EXISTS pool_forecasts (
  hour INTEGER NOT NULL, provider TEXT NOT NULL, at INTEGER NOT NULL,
@@ -66,12 +66,11 @@ next:
 				continue next
 			}
 		}
-		if p, ok := projectPool(provider, group, now); ok && (p.rate > 0 || p.observed >= 600) {
+		if p, ok := projectPool(provider, group, now); ok && p.observed >= 600 {
 			if plan := planCapacity(&h, group, now); plan != nil {
 				p.plan = plan
 				p.observed = int64(plan.ObservedHours * 3600)
 				p.rate = plan.DemandPerDay / 24
-				p.empty = time.Time{}
 				if len(plan.Gaps) > 0 {
 					p.empty = plan.Gaps[0].Start
 				}
@@ -82,16 +81,15 @@ next:
 	return out
 }
 
+// A balance without a shared demand profile can still score an earlier
+// prediction. Leave rate and empty unset until the simulation supplies them.
 func projectPool(provider string, members []row, now time.Time) (poolReading, bool) {
 	p := poolReading{provider: provider, accounts: len(members), at: now}
 	hash := sha256.New()
 	var total float64
 	for _, m := range members {
-		w := m.Current
+		w := m.poolBalance(now)
 		if w == nil {
-			w = m.Forecast.PoolSample
-		}
-		if w == nil || w.At.After(now) || now.Sub(w.At) > poolSampleTTL || !w.Reset.After(now) {
 			return poolReading{}, false
 		}
 		weight := float64(m.Plan.Weight)
@@ -102,13 +100,15 @@ func projectPool(provider string, members []row, now time.Time) (poolReading, bo
 			return poolReading{}, false
 		}
 		limit := 100.0
-		if m.Policy.Limit != nil && !m.Override {
+		if m.Policy.Limit != nil {
 			limit = *m.Policy.Limit
 		}
-		fmt.Fprintf(hash, "%s/%s/%d/%g;", accountKey(m.account), m.Plan.Name, m.Plan.Weight, limit)
+		fmt.Fprintf(hash, "%s/%s/%d/%d/%g/%t;", accountKey(m.account), m.Plan.Name, m.Plan.Weight, m.Priority, limit, m.Override)
+		if m.Override {
+			limit = 100
+		}
 		total += weight
 		p.remaining += weight * max(0, limit-w.Used)
-		p.rate += weight * m.Forecast.PoolRate
 		p.observed = max(p.observed, m.Forecast.PoolSeconds)
 		p.oldest = max(p.oldest, int64(now.Sub(w.At)/time.Second))
 		if p.reset.IsZero() || w.Reset.Before(p.reset) {
@@ -120,12 +120,6 @@ func projectPool(provider string, members []row, now time.Time) (poolReading, bo
 	}
 	copy(p.mix[:], hash.Sum(nil))
 	p.remaining /= total
-	p.rate /= total
-	if p.remaining == 0 {
-		p.empty = now
-	} else if p.rate > 0 && p.remaining < p.rate*p.reset.Sub(now).Hours() {
-		p.empty = now.Add(time.Duration(p.remaining / p.rate * float64(time.Hour)))
-	}
 	return p, true
 }
 

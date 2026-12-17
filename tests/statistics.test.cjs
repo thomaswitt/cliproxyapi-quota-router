@@ -33,6 +33,124 @@ function setup(fetch) {
   return { ui, elements };
 }
 
+function planFixture(now) {
+  const at = hours => new Date(now + hours * 3600000).toISOString();
+  const start = at(0), reset = at(48);
+  const accounts = [["Max 20x", 20], ["Team", 5]].map(([name, weight], i) => ({
+    provider: "claude", priority: 1, hostRequests: true, id: name, plan: { name, weight },
+    sample: { used: 40, at: start, reset }, policy: { limit: 80 }, forecast: { pool_key: "k" + i },
+  }));
+  const window = { limit: 80, next_limit: 80, priority: 1, reset, remaining: 40 };
+  const plan = {
+    start, end: at(168), remaining: 40, demand_per_day: 24, unmet: 80 + 1e-12,
+    workweek: { demand_per_day: 120 / 7, unmet: 9, gaps: [{ start: at(39), end: at(48), unmet: 9 }] },
+    gaps: [{ start: at(39), end: at(48), unmet: 9 }, { start: at(97), end: at(168), unmet: 71 }],
+    windows: { k0: { ...window, weight: 20 }, k1: { ...window, weight: 5 } },
+    points: [{ at: start }], resets: [{ at: reset }],
+  };
+  return { accounts, plan };
+}
+
+test("full backup plans cover all gaps together, with existing reserves and window-weighted history", () => {
+  const { ui } = setup();
+  const now = Date.now();
+  const { accounts, plan } = planFixture(now);
+  const history = [
+    { plan: "Max 20x", weight: 20, windows: 1, total_seconds: 3600 },
+    { plan: "Max 20x", weight: 20, windows: 2, total_seconds: 18000 },
+    { plan: "Team", weight: 20, windows: 1, total_seconds: 7200 },
+  ];
+  accounts.push({ disabled: true, plan: { name: "Pro", weight: 1 } }, { policy: { limit: 0 } });
+  const result = () => ui.statisticsPlans(history, accounts, plan, now).plans;
+  const [max, retired, team] = result();
+  assert.equal(result().length, 3);
+  assert.equal(max.seconds / max.windows, 7200);
+  assert.equal(max.daily.hours, 80);
+  assert.equal(max.daily.extra, 1);
+  assert.equal(max.workweek.hours, 112);
+  assert.equal(max.workweek.extra, 1);
+  assert.equal(retired.daily, undefined);
+  assert.equal(retired.workweek, undefined);
+  assert.equal(team.daily.hours, 20);
+  assert.equal(team.daily.extra, 4);
+  assert.equal(team.workweek.hours, 28);
+  assert.equal(team.workweek.extra, 1);
+  plan.unmet = 80.001;
+  assert.equal(result()[0].daily.extra, 2);
+  assert.equal(result()[2].daily.extra, 5);
+  plan.workweek.unmet = 0;
+  plan.workweek.gaps = [];
+  assert.equal(result()[0].workweek.extra, 0);
+  assert.equal(result()[0].daily.extra, 2);
+  plan.unmet = 0;
+  plan.gaps = [];
+  assert.equal(result()[0].daily.extra, 0);
+  accounts[0].weekly = { ...accounts[0].sample, used: 44 };
+  assert.equal(result()[0].daily, undefined);
+  assert.equal(result()[0].workweek, undefined);
+});
+
+test("a single plan uses its raw tier, and stale or unidentified pools get no sizing", () => {
+  const { ui } = setup();
+  const now = Date.now();
+  const { accounts, plan } = planFixture(now);
+  accounts.pop();
+  delete plan.windows.k1;
+  plan.windows.k0.weight = 1;
+  const estimate = (at = now) => ui.statisticsPlans([], accounts, plan, at).plans[0];
+  delete plan.workweek;
+  assert.equal(estimate().daily.hours, 100);
+  assert.equal(estimate().daily.extra, 1);
+  assert.equal(estimate().workweek, undefined);
+  assert.equal(estimate(now + 300000).daily, undefined);
+  accounts[0].requiresSignIn = true;
+  assert.equal(estimate().daily, undefined);
+  accounts[0].requiresSignIn = false;
+  accounts[0].hostRequests = false;
+  assert.equal(estimate().daily, undefined);
+  accounts[0].plan = { name: "Max", weight: 0 };
+  assert.equal(estimate(), undefined);
+});
+
+test("Statistics refreshes the same live forecast, retaining measured plan life if the live read fails", async () => {
+  const { accounts, plan } = planFixture(Date.now());
+  const history = [{ provider: "claude", plan: "Max 20x", weight: 20, windows: 1, total_seconds: 5400 }];
+  let outage = false;
+  let statusURL;
+  const { ui, elements } = setup(async url => {
+    if (url.endsWith("/statistics")) return { ok: true, json: () => ({
+      enabled: true, available: true, usage: [], quota: [], plan_lifetimes: history,
+    }) };
+    if (outage) throw new Error("offline");
+    if (url.includes("/status")) statusURL = url;
+    const data = url.endsWith("/credentials") ? { files: [{ id: "Max 20x", success: 1 }] } :
+      { accounts, capacity: { claude: plan } };
+    return { ok: true, json: () => data };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  const rows = () => elements.statsPlanRows.children[1].children[1].children;
+  assert.ok(statusURL.endsWith("/status?workweek=" + encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)));
+  assert.equal(elements.statsPlans.hidden, false);
+  assert.equal(rows()[0].children[1].textContent, "1.5 h");
+  assert.equal(rows()[0].children[2].textContent, "112.0 h");
+  assert.equal(rows()[0].children[3].children[0].textContent, "+1");
+  assert.equal(rows()[0].children[4].textContent, "80.0 h");
+  assert.equal(rows()[1].children[0].textContent, "Team 5x");
+  assert.equal(rows()[1].children[1].textContent, "—");
+  assert.equal(rows()[1].children[3].children[0].textContent, "+1");
+  assert.equal(rows()[1].children[5].children[0].textContent, "+4");
+  const gaps = elements.statsPlanRows.children[1].children[2].children[0].children;
+  assert.equal(gaps[1].textContent, "1 gap · 9.0 h");
+  assert.equal(gaps[2].textContent, "2 gaps · 80.0 h");
+  outage = true;
+  await report.refresh();
+  assert.equal(elements.statsContent.hidden, false);
+  assert.equal(elements.statsPlanBasis.hidden, true);
+  assert.equal(rows()[0].children[1].textContent, "1.5 h");
+  assert.equal(rows()[0].children[3].children[0].textContent, "—");
+});
+
 test("hourly and daily slots follow local days across both clock changes", () => {
   const tz = process.env.TZ;
   try {

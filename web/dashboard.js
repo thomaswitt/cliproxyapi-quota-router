@@ -491,90 +491,122 @@ function weeklyLimit(a) {
   return a.override ? 100 : a.policy?.limit ?? 100;
 }
 
+// A measured 100% remains conclusive until reset. A rejection alone does not.
+function validPoolReading(w, now) {
+  const at = Date.parse(w?.at), reset = Date.parse(w?.reset);
+  const used = w?.rejected ? 100 : w?.used;
+  const spent = w?.used === 100 && reset - at <= (7 * 1440 + 1) * minute;
+  return at <= now && reset > now && (spent || now - at <= 75 * minute) &&
+    Number.isFinite(used) && used >= 0 && used <= 100;
+}
+
+function weeklyReading(a, now) {
+  const w = a.weekly ?? a.sample;
+  const stored = a.forecast?.pool_sample;
+  if (!a.sample && !a.weekly_absent_at && !w?.rejected && validPoolReading(stored, now) &&
+      (!w || Date.parse(stored.at) > Date.parse(w.at))) return stored;
+  return w;
+}
+
+function quotaWarning(a, now) {
+  if (a.error !== "Quota service returned HTTP 401") return a.error;
+  if (a.requiresSignIn) return "Sign in again · HTTP 401";
+  if (Date.parse(a.access_token_expires_at) <= now) {
+    const retry = Date.parse(a.next_refresh_after);
+    return "OAuth expired · HTTP 401" + (retry > now ? " · retry " + date(retry) : "");
+  }
+  return a.error;
+}
+
+function poolMember(a) {
+  return !a.disabled && (a.policy?.limit !== 0 || a.override);
+}
+
 function weeklyPool(accounts, now, display = {}, plan) {
   display.capacity = undefined;
-  const members = accounts.filter((a) => !a.disabled && (a.policy?.limit !== 0 || a.override));
+  display.issue = "";
+  display.tone = "";
+  display.saved = [];
+  const members = accounts.filter(poolMember);
   if (!members.length) return "";
-  let capacity = 0, remaining = 0, rate = 0, covered = 0, nextReset = Infinity, saved = 0;
+  const matched = new Set();
+  const saved = [];
+  let capacity = 0, remaining = 0, nextReset = Infinity;
   for (const a of members) {
-    let w = a.weekly ?? a.sample;
-    const stored = a.forecast?.pool_sample;
-    if (!a.sample && !a.weekly_absent_at && stored && !w?.rejected &&
-        (!w || Date.parse(stored.at) > Date.parse(w.at))) {
-      w = stored;
-      saved++;
-    }
-    const at = Date.parse(w?.at), reset = Date.parse(w?.reset);
-    const used = w?.rejected ? 100 : w?.used;
-    if (a.requiresSignIn || !(at <= now && now - at <= 75 * minute && reset > now) || !Number.isFinite(used))
+    const w = weeklyReading(a, now);
+    if (a.requiresSignIn || !validPoolReading(w, now)) {
+      const reason = quotaWarning(a, now) || (a.requiresSignIn ? "Sign-in required" : "");
+      if (reason) display.issue = label(a) + " · " + reason;
       return "";
+    }
+    if (w === a.forecast?.pool_sample) saved.push(a);
+    const reset = Date.parse(w.reset), used = w.rejected ? 100 : w.used;
     // A newer host reading can already describe a different week.
     if (a.sample && (Math.abs(reset - Date.parse(a.sample.reset)) > 1000 || used < a.sample.used - 1e-10))
       return "";
     const weight = members.length === 1 ? 1 : a.plan?.weight;
-    if (!weight) return "";
+    if (!weight) {
+      display.issue = label(a) + " · unknown plan size";
+      return "";
+    }
     const limit = weeklyLimit(a);
+    const available = Math.max(0, limit - used);
     capacity += weight * 100;
-    remaining += weight * Math.max(0, limit - used);
-    rate += weight * (a.forecast?.pool_rate ?? 0);
-    covered = Math.max(covered, a.forecast?.pool_seconds ?? 0);
+    remaining += weight * available;
     nextReset = Math.min(nextReset, reset);
+    // Two accounts can change in opposite directions between the management
+    // reads, leaving the pool total unchanged but invalidating both cutoffs.
+    const key = a.forecast?.pool_key;
+    const win = plan?.windows?.[key];
+    if (key && win && win.weight === weight && win.priority === a.priority && win.limit === limit &&
+        win.next_limit === (a.policy?.limit ?? 100) &&
+        (!win.next_limit_at || (Date.parse(win.next_limit_at) >= Date.parse(win.reset) &&
+          Date.parse(win.next_limit_at) <= Date.parse(plan.end))) &&
+        Math.abs(win.remaining - available) < 1e-8 && Math.abs(Date.parse(win.reset) - reset) <= 1000 &&
+        (!available || !win.limit_at || (Date.parse(win.limit_at) > now && Date.parse(win.limit_at) <= Date.parse(win.reset))))
+      matched.add(key);
   }
   const usable = Math.round(1000 * remaining / capacity) / 10;
   display.tone = remainingTone(usable);
-  // The host can report a newer balance or reset between the two management reads.
   const age = now - Date.parse(plan?.start);
-  if (age >= -minute && age < 5 * minute && Date.parse(plan.end) > now && plan.points?.length &&
+  if (matched.size === members.length && Object.keys(plan.windows).length === members.length &&
+      age >= -minute && age < 5 * minute && Date.parse(plan.end) > now && plan.points?.length &&
       Math.abs(plan.remaining - 100 * remaining / capacity) < 1e-8 &&
       (plan.resets.length ? Math.abs(Date.parse(plan.resets[0].at) - nextReset) <= 1000 : nextReset > Date.parse(plan.end)) &&
       !plan.gaps.some((gap) => Date.parse(gap.end) <= now)) {
     display.capacity = plan;
-    covered = plan.observed_hours * 3600;
   }
-  const source = saved ? " · " + saved + " saved " + (saved === 1 ? "reading" : "readings") : "";
+  display.saved = saved;
   if (remaining === 0) {
     const recovery = display.capacity ? plan.resets.find(r => r.added > 0)?.at : nextReset;
-    return "No usable weekly quota" + (recovery ? " until " + date(recovery) : " in the next 7 days") + source;
+    return "No usable weekly quota" + (recovery ? " until " + date(recovery) : " in the next 7 days");
   }
   const balance = "~" + pct(usable) + " of weekly quota usable";
+  if (!display.capacity)
+    return balance + (plan ? " · awaiting updated forecast" : " · gathering shared readings");
+  const covered = plan.observed_hours * 3600;
   const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
-  if (display.capacity) {
-    const gap = plan.gaps[0];
-    if (!gap) return balance + " · enough for 7 days" + history + source;
-    const start = Date.parse(gap.start);
-    display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
-    return balance + " · estimated to run out " + date(start) + history + source;
-  }
-  if (!rate) return balance + " · no recent usage trend" + history + source;
-  const until = now + remaining / rate * 60 * minute;
-  if (until < nextReset) display.tone = until < now + 60 * minute ? "metric-bad" : "metric-warn";
-  return balance + (until >= nextReset
-    ? " · enough until the next reset"
-    : " · estimated to run out " + date(until)) + history + source;
+  const gap = plan.gaps[0];
+  if (!gap) return balance + " · enough for 7 days" + history;
+  const start = Date.parse(gap.start);
+  display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
+  return balance + " · estimated to run out " + date(start) + history;
 }
 
 function poolForecast(pool, accounts, now, display = {}, plan) {
-  if (pool.complete && accounts.some(staleEstimate))
-    return "Awaiting an updated forecast";
-  const combine = !pool.complete || (!pool.empty_at && pool.accounts > 1);
-  const weekly = (combine || plan) && weeklyPool(accounts, now, display, plan);
-  // Keep actual outages and earlier five-hour limits ahead of the weekly model.
-  const startAt = Date.parse(pool.empty_at);
-  const firstGap = display.capacity?.gaps[0];
-  const priorLimit = startAt <= now || (pool.five_hour_gap && (!firstGap || startAt <= Date.parse(firstGap.start)));
-  if (weekly && (combine || (display.capacity && !priorLimit))) return weekly;
-  if (!pool.complete)
-    return `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
-  if (!pool.empty_at) {
-    display.tone = "metric-good";
-    return "No quota gap projected";
+  const weekly = weeklyPool(accounts, now, display, plan);
+  display.warning = "";
+  const start = Date.parse(pool.empty_at), end = Date.parse(pool.until);
+  if ((!plan || display.capacity) && pool.complete && pool.five_hour_gap &&
+      end > now && start < end && !accounts.some(staleEstimate))
+    display.warning = "5-hour limits may interrupt service " + (start <= now ? "now" : "from " + date(start)) + " until " + date(end);
+  if (weekly) return weekly;
+  if (display.issue) {
+    display.tone = "metric-warn";
+    return "Weekly forecast unavailable · " + display.issue;
   }
-  const start = Date.parse(pool.empty_at);
-  const end = Date.parse(pool.until);
-  if (end <= now) return "Awaiting an updated forecast";
-  display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
-  return "Projected quota gap " + (start <= now ? "now" : "from " + date(start)) +
-    (end > start ? " until " + date(end) : "");
+  return pool.complete ? "Awaiting updated weekly readings"
+    : `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
 }
 
 function capacityChart(plan) {
@@ -619,7 +651,7 @@ function capacityChart(plan) {
 
 function capacityPanel(provider, plan) {
   const section = el("section");
-  const mode = plan.mode === "hourly" ? "time-of-day demand" : "average demand";
+  const mode = plan.mode === "hourly" ? "rolling 24-hour profile" : "average demand";
   section.append(el("h3", `${provider} · ${mode}`));
   const rates = el("div", undefined, "capacityRates");
   for (const [title, value, tone] of [
@@ -748,11 +780,12 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
       : "";
     refresh.textContent = settings.auto_refresh === false
       ? "Hourly checks are off. Refresh manually or use readings from traffic."
-      : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts. Missing readings trigger a check at startup.";
+      : "Checks run every 45–75 minutes for all enabled Claude and Codex accounts. Missing readings trigger a check at startup. Temporary failures retry after about 30 seconds, then at longer intervals.";
   }
   const pools = byId("forecastPools");
+  const savedRows = [];
   const badges = new Map();
-  const plans = [];
+  const plans = new Map();
   pools.replaceChildren();
   for (const name of ["claude", "codex"]) {
     const pool = forecast?.providers?.[name];
@@ -762,11 +795,18 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     const providerName = name === "claude" ? "Claude" : "Codex";
     const display = {};
     const text = poolForecast(pool, accounts, now, display, capacity?.[name]);
-    if (display.capacity) plans.push([providerName, display.capacity]);
+    for (const a of display.saved) {
+      const w = a.forecast.pool_sample;
+      const balance = w.used === 100 ? "Exhausted until " + date(w.reset)
+        : pct(100 - w.used) + " left before reserves";
+      savedRows.push(el("small", `${providerName} · ${label(a)} · Measured ${date(w.at)} · ${balance}`));
+    }
+    if (display.capacity) plans.set(name, display.capacity);
     line.append(
       el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
       el("span", text, display.tone),
     );
+    if (display.warning) line.append(el("small", display.warning, "warn"));
     if (settings?.[name + "_routing"]) {
       const first = preferredAccount(accounts, now);
       if (first) {
@@ -778,9 +818,10 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     pools.append(line);
   }
   const details = byId("capacity");
-  details.hidden = !plans.length;
+  details.hidden = !plans.size;
   details.ontoggle = () => {
-    if (details.open) byId("capacityPlans").replaceChildren(...plans.map(([provider, plan]) => capacityPanel(provider, plan)));
+    if (details.open) byId("capacityPlans").replaceChildren(...Array.from(plans, ([provider, plan]) =>
+      capacityPanel(provider === "claude" ? "Claude" : "Codex", plan)));
   };
   details.ontoggle();
   const storage = byId("forecastStorage");
@@ -794,29 +835,28 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
   if (dropped)
     storage.textContent = [storage.textContent, "Usage records skipped during this run: " + number.format(dropped)].filter(Boolean).join(" ");
   storage.hidden = !storage.textContent;
+  const count = savedRows.length;
+  byId("savedBalances").hidden = !count;
+  byId("savedBalancesTitle").textContent = count === 1
+    ? "Forecast uses a saved balance for 1 account"
+    : `Forecast uses saved balances for ${count} accounts`;
+  byId("savedBalancesRows").replaceChildren(...savedRows);
   byId("forecast").hidden = !pools.childElementCount;
-  byId("forecastDetails").hidden = !settings && !storage.textContent;
-  return badges;
+  byId("forecastDetails").hidden = !settings && !storage.textContent && !count;
+  return { badges, plans };
 }
 
-function estimateText(estimate, reserve, now) {
-  const limit = Date.parse(estimate.limit_at);
-  const rate = estimate.rate > 0 && estimate.rate < 0.01 ? "<0.01" : number.format(estimate.rate);
-  const pace = rate + " pts/h";
-  if (Number.isFinite(limit)) {
-    const when = limit > now ? "in " + timeUntil(limit, now) : "now";
-    return `Est. ${reserve ? "reserve" : "limit"} ${when} · ${pace}`;
-  }
-  const left = estimate.unused == null ? "Reset first" : `Est. ${pct(estimate.unused)} unused at reset`;
-  return left + " · " + pace;
+function paceText(rate) {
+  return (rate > 0 && rate < 0.01 ? "<0.01" : number.format(rate)) + " pts/h";
 }
 
-function quotaWindow(account, kind, now, horizon, expanded = false) {
+function quotaWindow(account, kind, now, horizon, expanded = false, projection) {
   const weekly = kind === "weekly";
-  const sample = account[kind];
-  const source = account[kind + "_source"];
-  const fresh = account[kind + "_fresh"] && !(weekly && account.gate === "unknown");
-  const estimate = account[kind + "_estimate"];
+  const sample = weekly ? weeklyReading(account, now) : account[kind];
+  const saved = sample && sample === account.forecast?.pool_sample;
+  const source = saved ? "saved" : account[kind + "_source"];
+  const fresh = !saved && account[kind + "_fresh"] && !(weekly && account.gate === "unknown");
+  const estimate = weekly ? projection : fresh && account.five_hour_estimate;
   const reserve = weekly && account.policy.limit != null ? complement(account.policy.limit) : null;
   const checked = Date.parse(account[kind + "_absent_at"]);
   const expandable = sample || checked > 0;
@@ -860,18 +900,27 @@ function quotaWindow(account, kind, now, horizon, expanded = false) {
     }
     head.append(meter);
   }
-  const origin = source === "passive" ? " · from traffic" : source === "automatic" ? " · automatic" : "";
+  const origin = saved ? " · saved reading" : source === "passive" ? " · from traffic" : source === "automatic" ? " · automatic" : "";
   head.append(el("small", "Resets " + date(reset) + " · in " + timeUntil(reset, now), "reset"));
   cell.append(el("small", (fresh ? "Updated " : "Measured ") + date(sample.at) + origin));
-  if (fresh && estimate && !estimate.reached) {
+  if (estimate && (weekly ? estimate.remaining > 0 : !estimate.reached)) {
     const limit = Date.parse(estimate.limit_at);
-    const soon = account.forecast?.at_risk && limit < now + horizon * minute;
+    const soon = limit < now + horizon * minute;
     if (soon) head.className += " atRisk";
-    const note = el("small", estimateText(estimate, reserve && !account.override, now), soon ? "warn" : "");
-    note.title = "Pace in percentage points per hour" +
+    const when = limit > now ? "in " + timeUntil(limit, now) : "now";
+    const threshold = reserve && !account.override ? "reserve" : "limit";
+    const text = Number.isFinite(limit) ? `Est. ${threshold} ${when}`
+      : estimate.unused == null ? "Reset first" : `Est. ${pct(estimate.unused)} unused at reset`;
+    const note = el("small", weekly ? text : text + " · " + paceText(estimate.rate), soon ? "warn" : "");
+    note.title = (weekly ? "Weekly pool projection" : "Pace in percentage points per hour") +
       (limit > now ? " · Estimated cutoff " + date(limit) : "");
+    if (weekly && fresh && account.weekly_estimate?.rate)
+      note.title += " · Recent account pace " + paceText(account.weekly_estimate.rate);
     cell.append(note);
   }
+  if (weekly && estimate?.next_limit > 0 && estimate.next_limit_at)
+    cell.append(el("small", "After reset · estimated " + (estimate.next_limit < 100 ? "reserve" : "limit") +
+      " at " + date(estimate.next_limit_at)));
   return cell;
 }
 
@@ -998,7 +1047,7 @@ function draw() {
   refresh.disabled = !visible.some((a) => canRefreshQuota(a, now));
   const routes = displayRoutes(rows, now, snapshot.settings, provider);
   drawConnectionLights(routes);
-  const badges = drawForecast(snapshot.forecast, visible, now, snapshot.settings,
+  const { badges, plans } = drawForecast(snapshot.forecast, visible, now, snapshot.settings,
     snapshot.usage_history_dropped, snapshot.affinity_preferences, snapshot.binding_restores, snapshot.capacity);
   const activeByModel =
     provider === "all"
@@ -1055,9 +1104,10 @@ function draw() {
     const windows = el("div", undefined, "quotaPair");
     windows.append(
       quotaWindow(a, "five_hour", now, snapshot.forecast?.horizon_minutes, expanded("five_hour")),
-      quotaWindow(a, "weekly", now, snapshot.forecast?.horizon_minutes, expanded("weekly")),
+      quotaWindow(a, "weekly", now, snapshot.forecast?.horizon_minutes, expanded("weekly"),
+        plans.get(a.provider)?.windows[a.forecast?.pool_key]),
     );
-    if (a.error) windows.append(el("small", a.error, "warn"));
+    if (a.error) windows.append(el("small", quotaWarning(a, now), "warn"));
     const controls = el("div", undefined, "reserveControls");
     const change = button(
       a.policy.limit == null ? "Set reserve" : "Reserve " + pct(complement(a.policy.limit)),
@@ -1096,101 +1146,157 @@ function draw() {
       : row?.querySelectorAll("button, summary")[focusIndex];
     target?.focus({ preventScroll: true });
   }
-  drawTimeline(routes.map((r) => r.account), now);
+  drawTimeline(routes.map((r) => r.account), now, plans);
 }
-function drawTimeline(orderedAccounts, now) {
-  const day = 86400000,
-    today = new Date(now),
-    start = new Date(today);
-  start.setHours(0, 0, 0, 0);
-  const todayIndex = (start.getDay() + 6) % 7;
-  start.setDate(start.getDate() - todayIndex);
-  const end = new Date(start);
-  end.setDate(end.getDate() + 14);
-  const x = (t) =>
-    Math.max(0, Math.min(100, ((t - start) / (end - start)) * 100));
-  const fragment = document.createDocumentFragment(),
-    header = el("div", undefined, "timelineRow"),
-    dates = el("div", undefined, "dates");
-  header.append(el("small", "Connection"), dates);
-  for (let i = 0; i < 14; i++) {
-    const d = new Date(start);
-    d.setDate(start.getDate() + i);
-    const dayLabel = localDay(d);
-    const tick = el("time", dayLabel);
-    tick.dateTime = dayLabel;
-    tick.title = dayLabel;
-    if (i === todayIndex) tick.setAttribute("aria-current", "date");
-    if ((i - todayIndex) % 3 !== 0) tick.className = "minor";
-    if (i === todayIndex + 7) tick.className = "minor nextWeek";
+
+// Seven rolling days, with local midnights positioned on the actual time axis.
+function coverageScale(now, end) {
+  const x = t => Math.max(0, Math.min(100, 100 * (t - now) / (end - now)));
+  const dates = el("div", undefined, "dates");
+  dates.append(el("time", "Now"));
+  const grid = [];
+  const d = new Date(now);
+  d.setHours(24, 0, 0, 0);
+  for (; +d < end; d.setDate(d.getDate() + 1)) {
+    const pos = x(+d);
+    grid.push(pos);
+    if (pos < 8 || pos > 86 || localDay(d) === localDay(new Date(end))) continue;
+    const tick = el("time", localDay(d));
+    tick.style.left = pos + "%";
     dates.append(tick);
   }
-  fragment.append(header);
-  for (const a of orderedAccounts) {
-    const line = el("div", undefined, "timelineRow"),
-      lane = el("div", undefined, "lane");
-    const name = el("small", label(a), "timelineName");
-    line.append(name, lane);
-    function segment(begin, finish, tag, description, cls) {
-      const l = x(begin),
-        r = x(finish);
-      if (!(l < r)) return;
-      const seg = el(tag, undefined, cls);
-      seg.style.left = l + "%";
-      seg.style.width = r - l + "%";
-      seg.title = description;
-      seg.setAttribute("aria-label", description);
-      lane.append(seg);
+  const last = el("time", localDay(new Date(end)), "axisEnd");
+  last.title = "Forecast ends " + date(end);
+  dates.append(last);
+  function lane() {
+    const bar = el("div", undefined, "lane");
+    for (const pos of grid) {
+      const line = el("span", undefined, "dayTick");
+      line.style.left = pos + "%";
+      bar.append(line);
     }
-    const w = a.weekly, reset = Date.parse(w?.reset);
-    if (reset > now && Date.parse(w.at) <= now) {
-      if (a.previous) {
-        const old = +new Date(a.previous.reset);
-        segment(
-          old - 7 * day,
-          Math.min(old, reset - 7 * day),
-          "i",
-          "Last reading: " + pct(100 - a.previous.used) + " left",
-          "past",
-        );
-      }
-      function balance(text, reason, cls) {
-        const status = el("b", text, cls);
-        status.title = reason + " · Reset " + date(reset);
-        name.append(status);
-      }
-      const left = weeklyLimit(a) - w.used;
-      if (w.rejected || w.used >= 100) {
-        balance("0%", "Weekly quota exhausted", "weeklyExhausted");
-      } else if (left <= 0 || a.gate === "limit") {
-        balance("Reserve", "Weekly reserve reached", "warn");
-      } else if (a.disabled || a.requiresSignIn || a.gate === "unknown" || w.used == null) {
-        balance("—", "No usable reading");
-      } else {
-        balance(left < 0.01 ? "<0.01%" : pct(left), "Last measured " + date(w.at));
-        segment(reset - 7 * day, now, "i", "Elapsed in this window", "past");
-        const estimate = a.weekly_estimate;
-        const until = estimate?.unused != null ? reset : Math.min(reset, Date.parse(estimate?.limit_at));
-        if (freshReading(w, now) && Number.isFinite(until)) {
-          segment(now, until, "i", "Estimated weekly quota until " + date(until), "projected");
-        } else {
-          segment(now, reset, "i", "No usage trend · Reset " + date(reset), "unestimated");
-        }
-      }
-      segment(reset, reset + 7 * day, "b", "Next window from " + date(reset));
-    }
-    const marker = el("em");
-    marker.style.left = x(today) + "%";
-    lane.append(marker);
-    fragment.append(line);
+    return bar;
   }
-  fragment.append(
-    el(
-      "small",
-      "Usable after reserves · Green from now to estimated limit · Dotted if unknown · Dashed after reset",
-    ),
-  );
-  byId("timeline").replaceChildren(fragment);
+  function segment(bar, begin, finish, cls, description, text) {
+    const left = x(begin), width = x(finish) - left;
+    if (!(width > 0)) return;
+    const part = el("i", undefined, cls);
+    if (text) part.append(el("span", text));
+    part.style.left = left + "%";
+    part.style.width = width + "%";
+    part.title = description;
+    part.setAttribute("role", "img");
+    part.setAttribute("aria-label", description);
+    bar.append(part);
+  }
+  return { now, end, x, dates, lane, segment };
+}
+
+function coverageGaps(group, plan, axis) {
+  const { now, end, lane, segment } = axis;
+  const line = el("div", undefined, "timelineRow poolRow");
+  const bar = lane();
+  const accounts = Object.values(plan.windows);
+  const count = accounts.filter(w => w.remaining > 0).length;
+  line.append(el("b", count + " of " + accounts.length + " usable now"), bar);
+  group.append(line);
+  const list = el("ol", undefined, "gapList");
+  let from = now;
+  for (const gap of plan.gaps) {
+    const start = Math.max(now, Date.parse(gap.start)), stop = Date.parse(gap.end);
+    if (stop <= start) continue;
+    segment(bar, from, start, "projected", "Usable weekly quota until " + date(start));
+    const mins = Math.floor(stop / minute) - Math.floor(start / minute);
+    const elapsed = mins >= 60 ? Math.floor(mins / 60) + "h " + twoDigits(mins % 60) + "m"
+      : mins > 0 ? mins + "m" : "<1m";
+    const duration = stop >= end && mins > 0 ? "≥" + elapsed : elapsed;
+    const range = (start === now ? "Now" : date(start)) + " → " +
+      (stop >= end ? "forecast end" : date(stop));
+    segment(bar, start, stop, "poolGap", "Pool gap · " + range, duration);
+    const item = el("li");
+    item.append(el("b", duration), el("span", range));
+    list.append(item);
+    from = stop;
+  }
+  segment(bar, from, end, "projected", "Usable weekly quota through " + date(end));
+  return list;
+}
+
+function accountCoverage(a, plan, axis) {
+  const { now, end, x, lane, segment } = axis;
+  const line = el("div", undefined, "timelineRow");
+  const name = el("small", label(a), "timelineName");
+  const bar = lane();
+  line.append(name, bar);
+  const w = weeklyReading(a, now);
+  const win = plan?.windows[a.forecast?.pool_key];
+  const sample = Date.parse(w?.at) <= now && Date.parse(w.reset) > now;
+  const reset = Date.parse(win?.reset ?? (sample ? w.reset : a.weekly_blocked_until));
+  const empty = sample ? w.rejected || w.used >= 100 : reset > now;
+  const left = sample && w.used != null ? weeklyLimit(a) - w.used : null;
+  let status = "—";
+  if (a.disabled || (a.policy?.limit === 0 && !a.override)) status = "Paused";
+  else if (empty) status = "0%";
+  else if (a.gate === "limit" || (left != null && left <= 0)) status = "Reserve";
+  else if (!a.requiresSignIn && left > 0 && validPoolReading(w, now)) status = left < 0.01 ? "<0.01%" : pct(left);
+  const balance = el("b", status);
+  if (sample) balance.title = (w === a.forecast?.pool_sample ? "Saved reading " : "Measured ") + date(w.at);
+  name.append(balance);
+  if (!win) {
+    if (status !== "Paused") {
+      const blocked = empty || status === "Reserve";
+      if (blocked && reset > now)
+        segment(bar, now, reset, "depleted", "No usable weekly quota until " + date(reset));
+      segment(bar, blocked && reset > now ? reset : now, end, "unestimated", "No pool projection");
+    }
+  } else {
+    const cut = win.limit_at ? Date.parse(win.limit_at) : reset;
+    let detail = "Estimated weekly quota until " + date(Math.min(cut, end));
+    if (a.weekly_estimate?.rate) detail += " · Recent account pace " + paceText(a.weekly_estimate.rate);
+    if (win.remaining > 0) segment(bar, now, cut, "projected", detail);
+    segment(bar, cut, reset, "depleted", "No usable weekly quota from " + date(cut) + " until " + date(reset));
+    if (reset < end && win.next_limit > 0) {
+      const next = win.next_limit_at ? Date.parse(win.next_limit_at) : end;
+      segment(bar, reset, next, "projected", "Usable after reset " + date(reset) + " until " + date(next));
+      segment(bar, next, end, "depleted", "Weekly quota projected to run out " + date(next));
+    }
+  }
+  if (reset > now && reset < end && status !== "Paused") {
+    const tick = el("span", undefined, "resetTick");
+    tick.style.left = x(reset) + "%";
+    tick.title = "Weekly reset " + date(reset);
+    tick.setAttribute("role", "img");
+    tick.setAttribute("aria-label", tick.title);
+    bar.append(tick);
+  }
+  return line;
+}
+
+function drawTimeline(orderedAccounts, now, plans = new Map()) {
+  const groups = [];
+  for (const provider of ["claude", "codex"]) {
+    const accounts = orderedAccounts.filter(a => a.provider === provider);
+    if (!accounts.length) continue;
+    const plan = plans.get(provider);
+    const axis = coverageScale(now, plan ? Date.parse(plan.end) : now + 7 * 86400000);
+    const group = el("section", undefined, "coverageGroup");
+    const header = el("div", undefined, "timelineRow coverageScale");
+    const name = el("h3", provider === "claude" ? "Claude pool" : "Codex pool");
+    if (plan) {
+      const n = plan.gaps.length;
+      name.append(el("span", n ? n + (n === 1 ? " gap" : " gaps") : "No gaps", n ? "metric-bad" : "metric-good"));
+    } else {
+      name.append(el("span", accounts.some(hasModelTraffic) ? "No projection" : "No usage yet"));
+    }
+    header.append(name, axis.dates);
+    group.append(header);
+    const gaps = plan && coverageGaps(group, plan, axis);
+    for (const a of accounts) group.append(accountCoverage(a, plan, axis));
+    if (gaps?.childElementCount) group.append(gaps);
+    groups.push(group);
+  }
+  byId("windows").hidden = !groups.length;
+  byId("timeline").replaceChildren(...groups);
 }
 
 // The host retains response headers across plugin reloads, including model-specific 429s.
@@ -1282,33 +1388,41 @@ function mergeQuotaWindows(account, file, now) {
     five_hour_estimate: fiveHour.estimate, weekly_estimate: weekly.estimate,
   };
 }
+async function readDashboard(signal, workweekZone) {
+  const [status, credentials] = await Promise.all([
+    request(api + "/status" + (workweekZone ? "?workweek=" + encodeURIComponent(workweekZone) : ""), { signal }),
+    request("/v8/management/credentials", { signal }),
+  ]);
+  const data = await status.json(),
+    native = await credentials.json();
+  const byAuth = new Map((native.files || []).map((f) => [f.id, f]));
+  const now = Date.now();
+  const accounts = data.accounts.map((a) => {
+    const f = byAuth.get(a.id);
+    return {
+      ...a,
+      ...mergeQuotaWindows(a, f, now),
+      plan: a.provider === "claude" ? (f?.organization_type || f?.rate_limit_tier ? claudePlan(f) : a.plan) : undefined,
+      hostRequests: f?.success > 0 || f?.failed > 0,
+      cooldowns: f?.cooldowns,
+      requiresSignIn: f?.requires_sign_in,
+      access_token_expires_at: f?.access_token_expires_at,
+      next_refresh_after: f?.next_refresh_after,
+      unavailable: f?.unavailable ?? a.unavailable,
+      disabled: f?.disabled ?? a.disabled,
+      next_retry_after: f?.next_retry_after ?? a.next_retry_after,
+    };
+  });
+  return { data, accounts };
+}
+
 async function load(afterSave = false) {
   if (!key || loading || (writing && !afterSave)) return;
   const read = loading = Symbol();
   try {
-    const [status, credentials] = await Promise.all([
-      request(api + "/status"),
-      request("/v8/management/credentials"),
-    ]);
-    const data = await status.json(),
-      native = await credentials.json();
+    const { data, accounts } = await readDashboard();
     if (read !== loading) return;
-    const byAuth = new Map((native.files || []).map((f) => [f.id, f]));
-    const now = Date.now();
-    rows = data.accounts.map((a) => {
-      const f = byAuth.get(a.id);
-      return {
-        ...a,
-        ...mergeQuotaWindows(a, f, now),
-        plan: a.provider === "claude" ? (f?.organization_type || f?.rate_limit_tier ? claudePlan(f) : a.plan) : undefined,
-        hostRequests: f?.success > 0 || f?.failed > 0,
-        cooldowns: f?.cooldowns,
-        requiresSignIn: f?.requires_sign_in,
-        unavailable: f?.unavailable ?? a.unavailable,
-        disabled: f?.disabled ?? a.disabled,
-        next_retry_after: f?.next_retry_after ?? a.next_retry_after,
-      };
-    });
+    rows = accounts;
     snapshot = data;
     byId("dashboard").hidden = false;
     byId("refresh").hidden = false;

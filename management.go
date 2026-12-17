@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
+	_ "time/tzdata"
 )
 
 //go:embed web/*
@@ -43,6 +45,7 @@ func (r *router) management(raw []byte) (any, error) {
 	var q struct {
 		Path, Method string
 		Body         []byte
+		Query        url.Values
 	}
 	if err := decode(raw, &q); err != nil {
 		return nil, err
@@ -60,7 +63,13 @@ func (r *router) management(raw []byte) (any, error) {
 			return webResponse(200, asset[1], b), err
 		}
 		if q.Path == "/v0/management"+management+"/status" {
-			b, err := json.Marshal(r.overview(time.Now()))
+			// Only Statistics requests the extra scenario. An unrecognized
+			// browser time zone leaves the ordinary forecast available.
+			var workweek *time.Location
+			if zone := q.Query.Get("workweek"); zone != "" && zone != "Local" && len(zone) <= 80 {
+				workweek, _ = time.LoadLocation(zone)
+			}
+			b, err := json.Marshal(r.overviewWithWorkweek(time.Now(), workweek))
 			return webResponse(200, "application/json", b), err
 		}
 	}

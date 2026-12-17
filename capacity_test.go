@@ -30,6 +30,11 @@ func TestCapacityStaggeredWeeklyResets(t *testing.T) {
 	if len(p.Gaps) != 1 || !p.Gaps[0].Start.Equal(now.Add(88*time.Hour)) || !p.Gaps[0].End.Equal(p.End) || p.Gaps[0].Unmet != 80 {
 		t.Fatal(p.Gaps)
 	}
+	first, last := p.Windows[accountKey(a.account)], p.Windows[accountKey(b.account)]
+	if first.Limit != 100 || first.NextLimit != 80 || !first.LimitAt.IsZero() ||
+		!first.NextLimitAt.Equal(now.Add(68*time.Hour)) || !last.NextLimitAt.Equal(p.Gaps[0].Start) {
+		t.Fatalf("reserve release outlived the first reset or incorrect renewed cutoffs: %+v %+v", first, last)
+	}
 	if len(p.Points) != 169 || p.Points[2].Remaining != 84 || p.Points[4].Remaining != 84 || p.Points[168].Remaining != 0 {
 		t.Fatal(p.Points)
 	}
@@ -42,9 +47,52 @@ func TestCapacityStaggeredWeeklyResets(t *testing.T) {
 	}
 }
 
+func TestCapacityPriorityHandoffSharesPoolDeadline(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 7, 0, 0, time.UTC)
+	a := capacityFixture(now, "active", 78.75, 5, 3*time.Hour)
+	b := capacityFixture(now, "idle", 79.375, 20, 2*time.Hour)
+	a.Priority, b.Priority = 5, 1
+	a.Policy.Limit, b.Policy.Limit = ptr(80), ptr(80)
+	a.Forecast.PoolRate, b.Forecast.PoolRate = 5, 0
+
+	// At one pool point per hour, A supplies 0.25 and B takes over for 0.5.
+	// Both run out within the same clock hour despite B's idle history.
+	p := planCapacity(nil, []row{b, a}, now)
+	if p == nil || p.Remaining != 0.75 || len(p.Windows) != 2 || len(p.Gaps) == 0 {
+		t.Fatalf("missing pool projection %+v", p)
+	}
+	first, last := p.Windows[accountKey(a.account)], p.Windows[accountKey(b.account)]
+	if first.Remaining != 1.25 || first.Weight != 5 || first.Priority != 5 || first.Limit != 80 ||
+		!first.Reset.Equal(a.Current.Reset) || !first.LimitAt.Equal(now.Add(15*time.Minute)) {
+		t.Fatalf("wrong first cutoff %+v", first)
+	}
+	if last.Remaining != 0.625 || !last.LimitAt.Equal(now.Add(45*time.Minute)) ||
+		!last.LimitAt.Equal(p.Gaps[0].Start) || !p.Gaps[0].End.Equal(b.Current.Reset) || p.Points[1].Remaining != 0 {
+		t.Fatalf("final window %+v disagrees with gap %+v", last, p.Gaps[0])
+	}
+}
+
+func TestCapacityReplenishedPriorityResumesBeforeBackupReset(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	a := capacityFixture(now, "preferred", 80, 20, 30*time.Minute)
+	b := capacityFixture(now, "backup", 98, 20, 2*time.Hour)
+	a.Priority, b.Priority = 5, 1
+	a.Policy.Limit = ptr(80)
+	p := planCapacity(nil, []row{a, b}, now)
+	if p == nil || len(p.Resets) != 2 || len(p.Windows) != 2 {
+		t.Fatalf("missing resets %+v", p)
+	}
+	// B supplies only the first 30 minutes. Half its pool point expires unused.
+	if !p.Windows[accountKey(a.account)].LimitAt.Equal(now) || !p.Windows[accountKey(b.account)].LimitAt.IsZero() ||
+		p.Resets[0].Added != 40 || p.Resets[1].Unused != 0.5 || p.Resets[1].Remaining != 88.5 {
+		t.Fatalf("windows %+v resets %+v", p.Windows, p.Resets)
+	}
+}
+
 func TestCapacityGapsEndAtResetAndUseCurrentReserveOnly(t *testing.T) {
 	now := time.Date(2026, 12, 16, 11, 15, 0, 0, time.UTC)
 	a, b := capacityFixture(now, "a", 99.5, 1, 90*time.Minute), capacityFixture(now, "b", 100, 1, 90*time.Minute)
+	a.Priority = 1
 	p := planCapacity(nil, []row{a, b}, now)
 	if p == nil || len(p.Gaps) != 2 || len(p.Resets) != 1 || p.Resets[0].Added != 100 || p.Unused != 0 {
 		t.Fatalf("%+v", p)
@@ -53,12 +101,35 @@ func TestCapacityGapsEndAtResetAndUseCurrentReserveOnly(t *testing.T) {
 		!p.Gaps[1].Start.Equal(now.Add(101*time.Hour+30*time.Minute)) || p.Points[2].Remaining != 99.5 {
 		t.Fatal(p.Gaps)
 	}
+	first, last := p.Windows[accountKey(a.account)], p.Windows[accountKey(b.account)]
+	if !first.LimitAt.Equal(p.Gaps[0].Start) || !last.LimitAt.Equal(now) ||
+		!first.NextLimitAt.Equal(first.Reset.Add(50*time.Hour)) || !last.NextLimitAt.Equal(p.Gaps[1].Start) {
+		t.Fatalf("incorrect depletion before or after simultaneous resets: %+v %+v", first, last)
+	}
 	a.Current.Used = 70
 	a.Policy.Limit = ptr(80)
 	a.Forecast.PoolRate = 0.1
 	p = planCapacity(nil, []row{a}, now)
 	if p == nil || p.Remaining != 10 || len(p.Gaps) != 0 || math.Abs(p.Unused-9.85) > 1e-8 || p.Resets[0].Added != 80 {
 		t.Fatalf("%+v", p)
+	}
+	if w := p.Windows[accountKey(a.account)]; w.NextLimit != 80 || !w.NextLimitAt.IsZero() {
+		t.Fatal("renewed balance should last through the horizon", w)
+	}
+}
+
+func TestCapacityNoRenewalAfterOneWeekRelease(t *testing.T) {
+	now := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	a := capacityFixture(now, "one-week", 99, 1, 2*time.Hour)
+	a.Policy.Limit, a.Override = ptr(0), true
+	p := planCapacity(nil, []row{a}, now)
+	if p == nil || len(p.Gaps) != 1 || !p.Gaps[0].Start.Equal(now.Add(time.Hour)) || !p.Gaps[0].End.Equal(p.End) {
+		t.Fatal("zero allowance should not interrupt the gap", p)
+	}
+	w := p.Windows[accountKey(a.account)]
+	body, err := json.Marshal(w)
+	if err != nil || !strings.Contains(string(body), `"next_limit":0`) || strings.Contains(string(body), `"next_limit_at"`) {
+		t.Fatal("zero allowance must be explicit without a second cutoff", string(body), err)
 	}
 }
 
@@ -83,6 +154,92 @@ func TestCapacityProfileLearnsQuietHours(t *testing.T) {
 	rows[0].FiveHour = &sessionSample{Rejected: true, Reset: now.Add(time.Hour), At: now}
 	if !reflect.DeepEqual(p, planCapacity(&h, rows, now)) {
 		t.Fatal("five-hour gate changed weekly trajectory")
+	}
+}
+
+func TestCapacityQuietNightDoesNotDiluteFollowingDays(t *testing.T) {
+	now := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	a := capacityFixture(now, "a", 12, 1, week)
+	h := newQuotaHistory()
+	// One workday between two nights. Averaging all 36 hours predicts
+	// just 8 points per day even though each 24-hour cycle spends 12.
+	used := 0.0
+	for at := now.Add(-36 * time.Hour); !at.After(now); at = at.Add(time.Hour) {
+		h.add(quotaPoint{accountKey(a.account), "weekly", at, a.Current.Reset, used})
+		if at.Hour() >= 8 && at.Hour() < 20 {
+			used++
+		}
+	}
+	rows := []row{a}
+	h.setPoolRates(rows, now)
+	p := planCapacity(&h, rows, now)
+	if p == nil || p.Mode != "hourly" || p.DemandPerDay != 12 || len(p.Gaps) > 0 {
+		t.Fatal("night skewed the daily projection", p)
+	}
+	for day := 0; day < 7; day++ {
+		start := p.Points[24*day].Remaining
+		mid := p.Points[24*day+12].Remaining
+		if math.Abs(start-(88-float64(day)*12)) > 1e-8 || start-mid <= 6 {
+			t.Fatalf("day %d: start %.3f, after busy hours %.3f", day, start, mid)
+		}
+	}
+	if math.Abs(p.Resets[0].Unused-4) > 1e-8 {
+		t.Fatal(p.Resets)
+	}
+}
+
+func TestCapacityProfileUsesPartialHoursAndFillsHoles(t *testing.T) {
+	var d demandProfile
+	for i := range d.elapsed {
+		d.elapsed[i], d.spent[i] = time.Hour, 1
+	}
+	d.elapsed[1], d.spent[1] = 2*time.Hour, 0
+	d.elapsed[2], d.spent[2] = 0, 0
+	d.elapsed[3], d.spent[3] = 30*time.Minute, 1
+	d.elapsed[4], d.spent[4] = 90*time.Minute, 1.5
+	p := &capacityPlan{}
+	hourly := d.rates(p)
+	if p.Mode != "hourly" || !(hourly[1] < hourly[2] && hourly[2] < hourly[3]) {
+		t.Fatalf("expected quiet < missing < busy after a full cycle, got %s %v", p.Mode, hourly)
+	}
+	var sum float64
+	for _, rate := range hourly {
+		sum += rate
+	}
+	if math.Abs(sum-p.DemandPerDay) > 1e-8 {
+		t.Fatal("hourly consumption disagrees with reported daily demand")
+	}
+}
+
+func TestCapacityCoverageCountsFullHoursAcrossBuckets(t *testing.T) {
+	var d demandProfile
+	start := time.Date(2026, 12, 17, 7, 50, 0, 0, time.UTC)
+	for i := 0; i < 288; i++ {
+		at := start.Add(time.Duration(i) * 5 * time.Minute)
+		d.observe(at, at.Add(5*time.Minute), 1)
+	}
+	p := &capacityPlan{}
+	d.rates(p)
+	if p.ObservedHours != 24 || p.Mode != "hourly" {
+		t.Fatal("five-minute buckets lost a full day of coverage", p)
+	}
+}
+
+func TestCapacityKnownEmptyWeekKeepsPeersObservable(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	a := capacityFixture(now, "empty", 100, 1, 24*time.Hour)
+	b := capacityFixture(now, "active", 3, 1, 24*time.Hour)
+	h := newQuotaHistory()
+	for i := 0; i <= 3; i++ {
+		at := now.Add(time.Duration(i-3) * time.Hour)
+		if i == 0 || i == 3 {
+			h.add(quotaPoint{accountKey(a.account), "weekly", at, a.Current.Reset, 100})
+		}
+		h.add(quotaPoint{accountKey(b.account), "weekly", at, b.Current.Reset, float64(i)})
+	}
+	p := planCapacity(&h, []row{a, b}, now)
+	if p == nil || p.ObservedHours != 3 || p.DemandPerDay != 12 {
+		t.Fatal("a confirmed empty account masked usage on its peer", p)
 	}
 }
 
@@ -271,6 +428,22 @@ func TestCapacityConservesBalances(t *testing.T) {
 		for _, point := range p.Points {
 			if point.Remaining < 0 || point.Remaining > 100+1e-8 {
 				t.Fatal(point)
+			}
+			// A gap in the pool must agree with the union of the account
+			// bars, including the second allowance after each reset.
+			covered := false
+			for _, w := range p.Windows {
+				left, cutoff := w.Remaining, w.LimitAt
+				if !point.At.Before(w.Reset) {
+					left, cutoff = w.NextLimit, w.NextLimitAt
+				}
+				if left > 0 && (cutoff.IsZero() || point.At.Before(cutoff)) {
+					covered = true
+					break
+				}
+			}
+			if covered != (point.Remaining > 1e-8) {
+				t.Fatalf("case %d: account coverage disagrees with pool at %v", i, point)
 			}
 		}
 	}

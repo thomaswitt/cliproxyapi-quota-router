@@ -62,6 +62,70 @@ func TestHourlyPoolHistoryAndAccuracy(t *testing.T) {
 		t.Fatal("history did not expire")
 	}
 }
+
+func TestPoolHistoryUsesOnlySharedCapacityPlan(t *testing.T) {
+	start := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	now := start.Add(7 * time.Hour)
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	r := testUsageRouter(path, now)
+	r.inventoryReady = true
+	a := r.inventory["example.json"]
+	b := account{ID: "other", Provider: a.Provider}
+	r.inventory[b.ID] = b
+	reset := start.Add(72 * time.Hour)
+	for _, m := range r.inventory {
+		used := 70.0
+		for at := start.Add(-48 * time.Hour); !at.After(start); at = at.Add(time.Hour) {
+			r.trends.add(quotaPoint{accountKey(m), "weekly", at, reset, used})
+			if at.Hour() >= 8 && at.Hour() < 20 {
+				used++
+			}
+		}
+		r.readings[m.ID] = observation{Plan: quotaPlan{Weight: 20}, Current: &sample{Used: used, At: start, Reset: reset}}
+	}
+	plan := r.overview(start).(map[string]any)["capacity"].(map[string]*capacityPlan)["claude"]
+	readings := r.poolReadings(start)
+	if plan == nil || plan.Mode != "hourly" || len(plan.Gaps) == 0 || len(readings) != 1 ||
+		!readings[0].empty.Equal(plan.Gaps[0].Start) || readings[0].empty.Equal(start.Add(12*time.Hour)) {
+		t.Fatal("snapshot must match the dashboard's daily profile", readings)
+	}
+	if err := s.savePools(readings, now); err != nil {
+		t.Fatal(err)
+	}
+	if usageValue(t, s, "SELECT empty_at FROM pool_forecasts") != plan.Gaps[0].Start.Unix() {
+		t.Fatal("persisted depletion differs from the dashboard")
+	}
+
+	// Both balances are known but only one account has measured intervals.
+	// The observation can score the earlier prediction without creating one.
+	at := start.Add(6 * time.Hour)
+	delete(r.trends.series, seriesKey{accountKey(b), "weekly"})
+	for _, m := range r.inventory {
+		r.readings[m.ID] = observation{Plan: quotaPlan{Weight: 20}, Current: &sample{Used: 96, At: at, Reset: reset}}
+	}
+	r.enqueueUsage(a, "opus", "id", at, at, usageEvent{Totals: usageTotals{Success: 1}})
+	if err := s.saveUsage(r.trends.usage.nextBatch(now, false), now); err != nil {
+		t.Fatal(err)
+	}
+	readings = r.poolReadings(at)
+	if len(readings) != 1 || readings[0].plan != nil || readings[0].remaining != 4 || readings[0].rate != 0 || !readings[0].empty.IsZero() {
+		t.Fatal("missing shared observations must not produce a linear estimate", readings)
+	}
+	if err := s.savePools(readings, now); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.statistics(statisticsRequest(start.Unix(), now.Unix()), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := out.(statisticsReport)
+	if len(report.PoolHistory) != 1 || report.PoolHistory[0].At != at.Unix() || report.PoolHistory[0].Empty != 0 ||
+		len(report.ForecastScores) != 1 || report.ForecastScores[0].Hours != 6 || report.ForecastScores[0].Mode != "hourly" {
+		t.Fatal(report.PoolHistory, report.ForecastScores)
+	}
+}
+
 func TestCapacityScoresBeyondResetsAndLegacyReadOnlyHistory(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Hour)
 	start := now.Add(-13 * time.Hour)
@@ -71,6 +135,7 @@ func TestCapacityScoresBeyondResetsAndLegacyReadOnlyHistory(t *testing.T) {
 	members := []row{capacityFixture(start, "A", 90, 1, 2*time.Hour), capacityFixture(start, "B", 90, 1, 6*time.Hour)}
 	p, _ := projectPool("claude", members, start)
 	p.plan = planCapacity(nil, members, start)
+	p.rate = p.plan.DemandPerDay / 24
 	p.plan.Mode = "hourly"
 	// 10 points at first, 8 before the first reset, 55 after the first renewal.
 	if p.plan.Points[12].Remaining != 94 || p.plan.Resets[0].Remaining != 55 {
@@ -127,8 +192,12 @@ func TestPoolProjectionWeightsAndStaleAccounts(t *testing.T) {
 	n.Plan = quotaPlan{"Max 5x", 5}
 	n.Override = true
 	p, ok := projectPool("claude", []row{m, n}, now)
-	if !ok || p.remaining != 64 || p.rate != 1 || !p.empty.IsZero() {
+	if !ok || p.remaining != 64 || p.rate != 0 || !p.empty.IsZero() {
 		t.Fatalf("weighted reserve %+v", p)
+	}
+	n.Priority++
+	if changed, ok := projectPool("claude", []row{m, n}, now); !ok || changed.mix == p.mix {
+		t.Fatal("priority change was ignored")
 	}
 	n.Plan = quotaPlan{}
 	if _, ok := projectPool("claude", []row{m, n}, now); ok {

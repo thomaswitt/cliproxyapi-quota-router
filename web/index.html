@@ -74,8 +74,8 @@
               <summary>7-day capacity</summary>
               <div id="capacityPlans"></div>
               <small>
-                Weekly quota only. The projection spends the earliest expiring quota first.
-                Model restrictions and five-hour limits can interrupt service sooner.
+                The projection spends usable weekly quota in priority order, moving demand to the next account at each limit or reserve.
+                Session bindings, model restrictions and five-hour limits can change actual usage.
               </small>
             </details>
           </section>
@@ -83,7 +83,14 @@
           <h2 class="sectionHead">Connections</h2>
           <div id="accounts"></div>
           <section id="windows" aria-labelledby="windowTitle">
-            <h2 id="windowTitle">Quota windows <span>14 days</span></h2>
+            <div class="coverageHead">
+              <h2 id="windowTitle">Weekly quota coverage <span>Next 7 days</span></h2>
+              <div class="coverageKey">
+                <span class="usableKey">Usable</span>
+                <span class="gapKey">Pool gap</span>
+                <span class="resetKey">Weekly reset</span>
+              </div>
+            </div>
             <div id="timeline"></div>
           </section>
           <section id="forecastDetails" aria-labelledby="forecastSettingsTitle" hidden>
@@ -102,10 +109,16 @@
             <small>SQLite history keeps quota readings and five-minute usage totals by account and model for 90 days.</small>
             <small>
               Pool estimates use up to seven days of observed usage, including quiet periods, and subtract reserves.
-              The projection models time of day after 36 hours of readings covering every hour of the day.
+              After 24 observed hours, the projection repeats a daily cycle based on average usage at each hour.
+              Missing hours use the overall average.
               Claude plan tiers approximate relative capacity.
             </small>
             <small id="forecastStorage"></small>
+            <details id="savedBalances" hidden>
+              <summary id="savedBalancesTitle"></summary>
+              <small>Until a new reading arrives, the forecast uses the last known weekly balance for up to 75 minutes. Confirmed empty balances count as zero until reset.</small>
+              <div id="savedBalancesRows" class="num"></div>
+            </details>
           </section>
         </div>
         <div id="statisticsPanel" role="tabpanel" aria-labelledby="tab-statistics" tabindex="0" hidden>
@@ -189,6 +202,17 @@
                 <div id="statsRouteRows" class="statsScroll"></div>
               </details>
               <small id="statsRouteNote"></small>
+            </section>
+            <section id="statsPlans" class="statsChart" hidden>
+              <h3>Weekly plan lifetime</h3>
+              <div id="statsPlanRows" class="statsScroll"></div>
+              <small id="statsPlanBasis" hidden>Both forecasts cover the next 7 days. The 5-day week pauses usage on weekends. Extra plans are alternatives, each starting full with no reserve.</small>
+              <details>
+                <summary>How to read these estimates</summary>
+                <small><b>Avg. to 100%</b> measures hours from the weekly reset to the first reading at 100%, including idle time. It counts only weeks with a lower reading in the preceding 90 minutes. The count follows the selected dates and accounts. A dash means no qualifying data.</small>
+                <small><b>At pool pace</b> shows hours per full plan at each schedule’s average demand across 168 hours. Both use the same hourly profile. The 5-day average includes two idle days, so it can exceed the uninterrupted runtime on a workday.</small>
+                <small><b>Extra plans</b> cover the forecast demand during gaps across all accounts and models. The calculation includes existing reserves and resets and rounds up once across all gaps. Tier sizes are approximate. Five-hour limits are separate.</small>
+              </details>
             </section>
             <section id="statsQuota">
               <h3>Weekly quota remaining</h3>

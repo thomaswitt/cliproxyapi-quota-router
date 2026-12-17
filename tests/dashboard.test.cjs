@@ -127,26 +127,43 @@ function connection(id, priority, fields = {}) {
   return { ...account, id, priority, active: {}, policy: {}, ...fields };
 }
 
-function timeline(weekly, fields = {}, when = now) {
-  const { ui, elements } = createDashboard();
-  ui.drawTimeline([connection("test", 1, { weekly, ...fields })], when);
-  const [name, lane] = elements.timeline.children[0].children[1].children;
-  const segments = lane.children.slice(0, -1);
-  return { balance: name.children[0], segments, marker: lane.children.at(-1),
+function timeline(weekly, fields = {}, when = now, projection) {
+  const { ui } = createDashboard();
+  const row = connection("test", 1, { weekly, forecast: { pool_key: "member" }, ...fields });
+  const plan = projection && { windows: { member: projection } };
+  const [name, lane] = ui.accountCoverage(row, plan, ui.coverageScale(when, when + 7 * 86400000)).children;
+  const segments = lane.children.filter(s => !["dayTick", "resetTick"].includes(s.className));
+  return { balance: name.children[0], segments, marker: lane.children.find(s => s.className === "resetTick"),
     projection: segments.find((s) => s.className === "projected") };
 }
 
-test("exhausted weeks have a gap until reset, even for an old reading or a rejection without usage", () => {
+test("known exhaustion marks the reset without assuming a usable week without a projection", () => {
   for (const w of [{ used: 100 }, { used: null, rejected: true }, { used: 96, rejected: true }]) {
     const row = timeline({ at, reset, ...w }, { weekly_estimate: { unused: 4 } }, now + 600_000);
-    assert.equal(row.balance.className, "weeklyExhausted");
     assert.equal(row.balance.textContent, "0%");
-    assert.equal(row.segments.length, 1);
-    assert.match(row.segments[0].title, /Next window/);
-    assert.ok(parseFloat(row.segments[0].style.left) > parseFloat(row.marker.style.left));
+    assert.equal(row.segments.length, 2);
+    assert.equal(row.segments[0].className, "depleted");
+    assert.equal(row.segments[0].style.left, "0%");
+    assert.equal(row.segments[1].className, "unestimated");
+    assert.equal(row.segments[1].style.left, row.marker.style.left);
   }
-  assert.equal(timeline({ at, reset, used: 100 }, {}, Date.parse(reset)).segments.length, 0);
-  assert.equal(timeline({ at, reset: "invalid", used: 20 }).segments.length, 0);
+  assert.equal(timeline(null, { weekly_blocked_until: reset }).marker.title, "Weekly reset " + ui.date(reset));
+  assert.equal(timeline({ at, reset, used: 100 }, {}, Date.parse(reset)).marker, undefined);
+  assert.equal(timeline({ at, reset: "invalid", used: 20 }).marker, undefined);
+});
+
+test("the next usable segment begins at reset and ends at the simulated second cutoff", () => {
+  const weekly = { at, reset, used: 100 };
+  const cutoff = new Date(now + 12 * 3600000).toISOString();
+  const window = { reset, remaining: 0, limit_at: at, next_limit: 80, next_limit_at: cutoff };
+  const row = timeline(weekly, {}, now, window);
+  assert.equal(row.projection.style.left, row.marker.style.left);
+  assert.ok(row.projection.title.includes(ui.date(reset)) && row.projection.title.endsWith(ui.date(cutoff)));
+  assert.ok(Math.abs(parseFloat(row.projection.style.width) - 100 * 9 / 168) < 1e-8);
+  assert.equal(row.segments.at(-1).className, "depleted");
+  assert.equal(timeline(weekly, {}, now, { ...window, next_limit: 0, next_limit_at: undefined }).projection, undefined);
+  const survives = timeline(weekly, {}, now, { ...window, next_limit_at: undefined }).projection;
+  assert.equal(parseFloat(survives.style.width) + parseFloat(survives.style.left), 100);
 });
 
 test("a weekly projection starts now and stops at the estimate or reset, respecting reserves", () => {
@@ -154,19 +171,22 @@ test("a weekly projection starts now and stops at the estimate or reset, respect
   const fields = { policy: { limit: 80 }, weekly_estimate: { unused: 0 } };
   const reserved = timeline(weekly, fields);
   assert.equal(reserved.balance.textContent, "Reserve");
-  assert.equal(reserved.segments.length, 1);
-  const granted = timeline(weekly, { ...fields, override: true });
+  assert.equal(reserved.segments[0].className, "depleted");
+  const granted = timeline(weekly, { ...fields, override: true }, now, { reset, remaining: 20 });
   assert.equal(granted.balance.textContent, "20%");
-  assert.equal(granted.projection.style.left, granted.marker.style.left);
-  const early = timeline({ ...weekly, used: 77 }, { ...fields,
-    weekly_estimate: { limit_at: "2026-12-10T13:00:00Z" }, five_hour: { used: 100, reset, at } });
+  assert.equal(granted.projection.style.left, "0%");
+  const early = timeline({ ...weekly, used: 77 }, { ...fields, five_hour: { used: 100, reset, at } },
+    now, { reset, remaining: 3, limit_at: "2026-12-10T13:00:00Z" });
   assert.equal(early.balance.textContent, "3%");
   assert.ok(Math.abs(parseFloat(early.projection.style.width) * 3 - parseFloat(granted.projection.style.width)) < 1e-8);
+  const red = early.segments.find((s) => s.className === "depleted");
+  assert.ok(Math.abs(parseFloat(red.style.width) - parseFloat(early.projection.style.width) * 2) < 1e-8);
 });
 
 test("unmatched or stale estimates never imply green coverage until reset", () => {
   const weekly = { at, reset, used: 12 };
   for (const row of [timeline(weekly, { forecast: { weekly: { unused: 50 } } }),
+    timeline(weekly, { weekly_estimate: { unused: 50 } }),
     timeline(weekly, { weekly_estimate: { unused: 50 } }, now + 300_000)]) {
     assert.equal(row.projection, undefined);
     assert.ok(row.segments.some((s) => s.className === "unestimated"));
@@ -499,25 +519,32 @@ test("a new release needs a reading under five minutes old, but an existing one 
   assert.equal(restore.disabled, false);
 });
 
-test("an imminent limit warns without changing priority or reserving overridden quota", () => {
+test("weekly card warnings follow shared cutoffs and show the recent individual pace only on hover", () => {
   const sample = { at, reset, used: 78 };
   const weekly = { at, reset, rate: 4, limit_at: "2026-12-10T12:30:00Z" };
   const a = connection("first", 10, { sample, policy: { limit: 80 }, forecast: { weekly, at_risk: true } });
   Object.assign(a, ui.mergeQuotaWindows(a, {}, now));
-  const forecast = () => ui.quotaWindow(a, "weekly", now, 60).children.at(-1);
-  assert.equal(forecast().textContent, "Est. reserve in 30m · 4 pts/h");
+  const projection = { remaining: 2, limit_at: "2026-12-10T12:15:00Z" };
+  const forecast = () => ui.quotaWindow(a, "weekly", now, 60, true, projection).children.at(-1);
+  assert.equal(forecast().textContent, "Est. reserve in 15m");
+  assert.match(forecast().title, /Recent account pace 4 pts\/h/);
   assert.equal(forecast().className, "warn");
+  assert.doesNotMatch(ui.quotaWindow(a, "weekly", now, 60).children.at(-1).textContent, /Est\./);
   assert.equal(ui.routeOrder([connection("second", 1), a], now)[0].account.id, "first");
   a.override = true;
   assert.match(forecast().textContent, /Est. limit/);
-  a.weekly_estimate = { ...weekly, limit_at: new Date(now + 60 * 60_000).toISOString() };
+  projection.limit_at = new Date(now + 60 * 60_000).toISOString();
   assert.notEqual(forecast().className, "warn");
-  a.weekly_estimate = { at, reset, rate: 1.5, unused: 17.5 };
-  assert.equal(forecast().textContent, "Est. 17.5% unused at reset · 1.5 pts/h");
+  delete projection.limit_at;
+  assert.equal(forecast().textContent, "Reset first");
   assert.notEqual(forecast().className, "warn");
+  a.five_hour = sample;
+  a.five_hour_fresh = true;
+  a.five_hour_estimate = { at, reset, rate: 1.5, unused: 17.5 };
+  assert.equal(ui.quotaWindow(a, "five_hour", now, 60).children.at(-1).textContent, "Est. 17.5% unused at reset · 1.5 pts/h");
 });
 
-test("the dashboard combines native plan tiers and measured rates without extra requests", async () => {
+test("the dashboard combines native plan tiers without extrapolating from individual rates", async () => {
   const at = new Date().toISOString();
   const reset = new Date(Date.now() + 72 * 3_600_000).toISOString();
   const accounts = [
@@ -544,11 +571,7 @@ test("the dashboard combines native plan tiers and measured rates without extra 
   assert.equal(rows[2].plan.weight, 5);
   const when = Date.parse(at);
   const pool = { accounts: 3, estimated: 1, complete: false };
-  // (20*20 + 78*20 + 50*5) / (5*20 + 2*5) hours.
-  const end = when + 2210 / 110 * 3_600_000;
-  assert.equal(ui.poolForecast(pool, rows, when),
-    "~49.1% of weekly quota usable · estimated to run out " +
-    ui.date(end));
+  assert.equal(ui.poolForecast(pool, rows, when), "~49.1% of weekly quota usable · gathering shared readings");
   rows[1].override = true;
   assert.match(ui.weeklyPool(rows, when), /^~58%/);
   rows[1].override = false;
@@ -564,16 +587,14 @@ test("weekly pool respects resets, paused accounts, rejections and actual quota 
   const a = connection("one", 1, { plan, sample: { used: 60, at, reset }, forecast: { pool_rate: 1 } });
   const b = connection("two", 2, { plan, weekly: { used: 10, rejected: true, at, reset } });
   const rows = [a, b, connection("paused", 1, { policy: { limit: 0 } }), connection("off", 1, { disabled: true })];
-  assert.equal(ui.weeklyPool(rows, now), "~20% of weekly quota usable · enough until the next reset");
-  a.forecast.pool_seconds = 4_200;
-  assert.match(ui.weeklyPool(rows, now), /1h 10m observed$/);
+  assert.equal(ui.weeklyPool(rows, now), "~20% of weekly quota usable · gathering shared readings");
   a.forecast.pool_seconds = 604_800;
-  assert.match(ui.weeklyPool(rows, now), /7d observed$/);
-  assert.match(ui.poolForecast({ complete: true, empty_at: at, until: reset }, rows, now), /Projected quota gap now/);
+  assert.doesNotMatch(ui.weeklyPool(rows, now), /observed/);
+  assert.match(ui.poolForecast({ complete: true, empty_at: at, until: reset }, rows, now), /gathering shared readings/);
   b.weekly.used = null;
   assert.match(ui.weeklyPool(rows, now), /^~20%/);
   a.forecast.pool_rate = 0;
-  assert.match(ui.weeklyPool(rows, now), /no recent usage trend/);
+  assert.match(ui.weeklyPool(rows, now), /gathering shared readings/);
   a.weekly = { used: 61, at, reset: new Date(Date.parse(reset) + 60_000).toISOString() };
   assert.equal(ui.weeklyPool(rows, now), "");
   a.weekly = { used: 2, at, reset };
@@ -587,6 +608,7 @@ function projection() {
   const hour = (n) => new Date(now + n * 3_600_000).toISOString();
   return {
     start: at, end: hour(168), mode: "hourly", observed_hours: 50, remaining: 20,
+    windows: { member: { reset, remaining: 20, limit: 100, next_limit: 100, priority: 1, weight: 1 } },
     demand_per_day: 21, sustainable_per_day: 14.29, unmet: 27, unused: 7,
     gaps: [{ start: hour(138), end: hour(168), unmet: 27 }],
     resets: [{ at: reset, unused: 7, added: 100, remaining: 100 }],
@@ -595,9 +617,9 @@ function projection() {
   };
 }
 
-test("the simulation looks past resets and yields to known interruptions or newer readings", () => {
+test("the simulation looks past resets and keeps five-hour warnings separate from the weekly ETA", () => {
   const plan = projection();
-  const a = connection("one", 1, { sample: { used: 80, at, reset }, forecast: { pool_rate: 10 } });
+  const a = connection("one", 1, { sample: { used: 80, at, reset }, forecast: { pool_key: "member", pool_rate: 10 } });
   const pool = { accounts: 1, complete: false };
   const display = {};
   const projected = () => ui.poolForecast(pool, [a], now, display, plan);
@@ -608,24 +630,91 @@ test("the simulation looks past resets and yields to known interruptions or newe
   assert.match(projected(), /enough for 7 days/);
   const shortTerm = { ...pool, complete: true, empty_at: plan.points[1].at, until: reset };
   assert.match(ui.poolForecast(shortTerm, [a], now, {}, plan), /enough for 7 days/);
-  assert.doesNotMatch(ui.poolForecast({ ...shortTerm, five_hour_gap: true }, [a], now, {}, plan), /enough for 7 days/);
-  const empty = { ...plan, remaining: 0, resets: [{at: reset, added: 0}, {at: plan.points[6].at, added: 50}] };
+  assert.match(ui.poolForecast({ ...shortTerm, five_hour_gap: true }, [a], now, display, plan), /enough for 7 days/);
+  assert.match(display.warning, /5-hour limits/);
+  const empty = { ...plan, remaining: 0, windows: { member: { ...plan.windows.member, remaining: 0, limit_at: at } },
+    resets: [{at: reset, added: 0}, {at: plan.points[6].at, added: 50}] };
   assert.match(ui.weeklyPool([{...a, sample: {...a.sample, used: 100}}], now, {}, empty), new RegExp(ui.date(plan.points[6].at)));
   assert.match(ui.poolForecast({ ...pool, complete: true, empty_at: at, until: reset }, [a], now, {}, plan),
-    /^Projected quota gap now/);
+    /enough for 7 days/);
   a.weekly = { ...a.sample, used: 90 };
   assert.doesNotMatch(ui.poolForecast(pool, [a], now, {}, plan), /enough for 7 days/);
+  ui.poolForecast({ ...shortTerm, five_hour_gap: true }, [a], now, display, plan);
+  assert.equal(display.warning, "");
   delete a.weekly;
   assert.doesNotMatch(ui.poolForecast(pool, [a], now + 5 * 60_000, {}, plan), /enough for 7 days/);
   a.sample.reset = plan.end;
   assert.doesNotMatch(ui.poolForecast(pool, [a], now, {}, plan), /enough for 7 days/);
 });
 
+test("the last spendable bar ends at the pool gap after handover and disappears on a stale or missing plan", () => {
+  const { ui, elements } = createDashboard();
+  const plan = projection();
+  const first = plan.points[1].at, last = plan.points[2].at;
+  const a = connection("a", 5, { hostRequests: true, plan: { weight: 20 }, policy: { limit: 80 },
+    weekly: { used: 70, at, reset }, forecast: { pool_key: "primary" } });
+  const b = connection("b", 1, { plan: { weight: 20 }, policy: { limit: 80 },
+    forecast: { pool_key: "fallback", pool_sample: { used: 50, at, reset } }, weekly_estimate: { unused: 15 } });
+  const rows = [b, a];
+  const pool = { accounts: 2, complete: false, estimated: 1 };
+  plan.windows = {
+    primary: { reset, remaining: 10, limit: 80, next_limit: 80, priority: 5, weight: 20, limit_at: first },
+    fallback: { reset, remaining: 30, limit: 80, next_limit: 80, priority: 1, weight: 20, limit_at: last },
+  };
+  plan.gaps = [{ start: last, end: reset, unmet: 1 }];
+  const render = (claude) => {
+    const { plans } = ui.drawForecast({ providers: { claude: pool } }, rows, now,
+      settings, 0, {}, {}, { claude });
+    ui.drawTimeline(rows, now, plans);
+    const lines = elements.timeline.children[0].children;
+    return {
+      bars: lines.filter(line => line.className === "timelineRow").map(line => line.children[1].children),
+      poolRow: lines.find(line => line.className.includes("poolRow")),
+      headline: elements.forecastPools.children[0].children[1].textContent,
+      card: ui.quotaWindow(b, "weekly", now, 60, true, plans.get("claude")?.windows.fallback),
+    };
+  };
+  const fresh = render(plan);
+  assert.ok(fresh.headline.includes("estimated to run out " + ui.date(last)));
+  assert.doesNotMatch(fresh.headline, /saved/);
+  const poolGap = fresh.poolRow.children[1].children.find(s => s.className === "poolGap");
+  assert.ok(poolGap.title.includes(ui.date(last)));
+  assert.ok(fresh.card.children.at(-1).title.includes(ui.date(last)));
+  assert.match(fresh.card.children[1].textContent, /saved reading/);
+  for (const [i, cutoff] of [last, first].entries()) {
+    const green = fresh.bars[i].find((s) => s.className === "projected");
+    const red = fresh.bars[i].find((s) => s.className === "depleted");
+    assert.ok(green.title.endsWith(ui.date(cutoff)));
+    assert.ok(red.title.includes(ui.date(cutoff)) && red.title.endsWith(ui.date(reset)));
+    assert.ok(Math.abs(parseFloat(green.style.left) + parseFloat(green.style.width) - parseFloat(red.style.left)) < 1e-8);
+  }
+  const noEstimate = (plan) => {
+    const { bars, headline, card, poolRow } = render(plan);
+    assert.equal(poolRow, undefined);
+    assert.equal(bars.length, 2);
+    assert.equal(elements.capacity.hidden, true);
+    assert.doesNotMatch(headline, /estimated to run out|enough for/);
+    assert.doesNotMatch(card.children.at(-1).textContent, /Est\.|Reset first/);
+    for (const bar of bars) {
+      assert.ok(bar.some((s) => s.className === "unestimated"));
+      assert.ok(bar.every((s) => s.className !== "projected"));
+    }
+  };
+  noEstimate(undefined);
+  for (const patch of [{ priority: 1 }, { weight: 5 }, { limit: 99 }, { reset: first }, { limit_at: at },
+    { next_limit: 90 }, { next_limit_at: first }])
+    noEstimate({ ...plan, windows: { ...plan.windows, primary: { ...plan.windows.primary, ...patch } } });
+  noEstimate({ ...plan, windows: { ...plan.windows, extra: plan.windows.primary } });
+  a.weekly.used = 50;
+  b.forecast.pool_sample.used = 70;
+  noEstimate(plan); // Same aggregate balance, different spendable windows.
+});
+
 test("capacity details stay open during polling and follow active provider filters", () => {
   const { ui, elements } = createDashboard();
   const plan = projection();
   const pool = { accounts: 1, complete: true };
-  const a = connection("a", 1, { hostRequests: true, sample: { used: 80, at, reset } });
+  const a = connection("a", 1, { hostRequests: true, sample: { used: 80, at, reset }, forecast: { pool_key: "member" } });
   const b = { ...a, provider: "codex", hostRequests: false };
   const render = (rows) => ui.drawForecast({ providers: { claude: pool, codex: pool } }, rows, now,
     settings, 0, {}, {}, { claude: plan, codex: { ...plan, mode: "average" } });
@@ -636,7 +725,7 @@ test("capacity details stay open during polling and follow active provider filte
   toggle.ontoggle();
   assert.equal(elements.capacityPlans.childElementCount, 1);
   const panel = elements.capacityPlans.children[0];
-  assert.match(panel.children[0].textContent, /Claude · time-of-day/);
+  assert.match(panel.children[0].textContent, /Claude · rolling 24-hour profile/);
   assert.equal(panel.children[1].children[0].children[1].className, "metric-warn");
   const svg = panel.children[2].children[1];
   assert.match(svg["aria-label"], /from 20% now to 0%/);
@@ -656,8 +745,40 @@ test("capacity details stay open during polling and follow active provider filte
   assert.match(elements.capacityPlans.children[0].children[0].textContent, /Codex · average/);
 });
 
+test("pool coverage separates providers and lists both a resolved and open-ended gap", () => {
+  const { ui, elements } = createDashboard();
+  const a = connection("pip", 9, { sample: { used: 100, at, reset }, forecast: { pool_key: "member" } });
+  const b = connection("idle", 1, { provider: "codex", sample: { used: 20, at, reset } });
+  const plan = projection();
+  const next = plan.points[150].at;
+  const win = plan.windows.member;
+  Object.assign(win, { remaining: 0, priority: 9, limit_at: at, next_limit_at: next });
+  plan.gaps = [{ start: at, end: reset }, { start: next, end: plan.end }];
+  ui.drawTimeline([a, b], now, new Map([["claude", plan]]));
+  const [claude, codex] = elements.timeline.children;
+  const [header, pool, account, list] = claude.children;
+  assert.equal(header.children[0].children[0].textContent, "2 gaps");
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[0].children[1].textContent, "Now → " + ui.date(reset));
+  assert.equal(list.children[1].children[0].textContent, "≥18h 00m");
+  assert.equal(list.children[1].children[1].textContent, ui.date(next) + " → forecast end");
+  const green = row => row.children[1].children.find(s => s.className === "projected");
+  assert.deepEqual(green(pool).style, green(account).style);
+  assert.equal(green(codex.children[1]), undefined);
+  assert.equal(codex.children[0].children[0].children[0].textContent, "No usage yet");
+  assert.ok(ui.quotaWindow(a, "weekly", now, 60, true, win).children.at(-1).textContent.includes(ui.date(next)));
+  plan.gaps = [];
+  win.remaining = 20;
+  delete win.limit_at;
+  delete win.next_limit_at;
+  ui.drawTimeline([a], now, new Map([["claude", plan]]));
+  assert.equal(elements.timeline.children.length, 1);
+  assert.equal(elements.timeline.children[0].children[0].children[0].children[0].textContent, "No gaps");
+  assert.equal(green(elements.timeline.children[0].children[1]).style.width, "100%");
+});
+
 test("provider forecasts show coverage, gap times and storage fallback on the selected tab", () => {
-  const claude = { complete: true, accounts: 2, estimated: 2, empty_at: at, until: reset };
+  const claude = { complete: true, accounts: 2, estimated: 2, empty_at: at, until: reset, five_hour_gap: true };
   const codex = { complete: false, accounts: 3, estimated: 1 };
   const forecast = { storage: "unavailable", providers: { claude, codex } };
   const other = { provider: "codex", usage: { success: 1 } };
@@ -665,7 +786,7 @@ test("provider forecasts show coverage, gap times and storage fallback on the se
   assert.equal(elements.forecast.hidden, false);
   const lines = elements.forecastPools.children;
   assert.equal(lines.length, 2);
-  assert.match(lines[0].children[1].textContent, /Projected quota gap now until \d{4}-\d{2}-\d{2} \d\d:\d\d/);
+  assert.match(lines[0].children[2].textContent, /5-hour limits may interrupt service now until \d{4}-\d{2}-\d{2} \d\d:\d\d/);
   assert.equal(lines[1].children[1].textContent, "Partial forecast · 1 of 3 accounts");
   assert.match(elements.forecastStorage.textContent, /storage unavailable/i);
   ui.drawForecast({ ...forecast, storage: "sqlite" }, [other], now);
@@ -758,21 +879,21 @@ test("the preferred badge explains the routing preview on the correct card witho
     connection("other", 1, { provider: "codex", forecast: { rank: 1 }, usage: { failed: 1 } }),
   ];
   const forecast = { providers: { claude: { accounts: 3, complete: true }, codex: { accounts: 1, complete: true } } };
-  let badges = ui.drawForecast(forecast, rows, now, settings);
+  let badges = ui.drawForecast(forecast, rows, now, settings).badges;
   assert.match(elements.routingHint.textContent, /Forecast only/);
   const lines = elements.forecastPools.children;
   assert.deepEqual(lines.map((line) => line.children.length), [2, 2]);
   assert.equal(lines[0].children[0].textContent, "Claude pool (3 accounts)");
-  assert.equal(lines[0].children[1].textContent, "No quota gap projected");
+  assert.equal(lines[0].children[1].textContent, "Awaiting updated weekly readings");
   assert.equal(badges.size, 1);
   assert.equal(badges.get("serving").textContent, "Preferred");
   assert.equal(badges.get("serving")["data-hint"], "New Claude sessions would prefer serving if the model is available.");
   assert.equal(ui.routeOrder(rows, now).find((r) => !r.count && !r.blocked).account.id, "normal");
-  badges = ui.drawForecast(forecast, rows, now, { ...settings, routing_supported: true, codex_routing: true });
+  badges = ui.drawForecast(forecast, rows, now, { ...settings, routing_supported: true, codex_routing: true }).badges;
   assert.doesNotMatch(elements.routingHint.textContent, /Forecast only/);
   assert.match(badges.get("other")["data-hint"], /New Codex sessions prefer other/);
   rows[2].forecast.weekly = { at, reset };
-  assert.equal(ui.drawForecast(forecast, rows, now, settings).size, 0);
+  assert.equal(ui.drawForecast(forecast, rows, now, settings).badges.size, 0);
   assert.equal(lines[0].children.length, 2);
   ui.drawForecast(forecast, [], now, settings);
   assert.equal(elements.forecast.hidden, true);
@@ -843,6 +964,7 @@ test("switches preserve other config and ignore double clicks and stale polls", 
   assert.equal(elements.history_enabled["aria-checked"], "true");
   assert.equal(elements.auto_refresh["aria-checked"], "true");
   assert.match(elements.refreshHint.textContent, /all enabled Claude and Codex accounts/);
+  assert.match(elements.refreshHint.textContent, /retry after about 30 seconds/);
   let release;
   state.delay = new Promise((resolve) => { release = resolve; });
   const poll = ui.load();
@@ -897,6 +1019,46 @@ test("usage breakdown distinguishes measured zero counts from absent telemetry",
   ]);
 });
 
+test("expired logins explain a quota 401 and the host retry without guessing at other failures", async () => {
+  const a = connection("work", 5, { error: "Quota service returned HTTP 401" });
+  const native = { id: a.id, access_token_expires_at: at, next_refresh_after: reset };
+  const { ui } = createDashboard(async (path) =>
+    Response.json(path.endsWith("/status") ? { accounts: [a] } : { files: [native] }));
+  vm.runInContext('key = "fixture"; draw = () => {}', ui);
+  await ui.load();
+  const row = vm.runInContext("rows[0]", ui);
+  assert.equal(ui.quotaWarning(row, now), "OAuth expired · HTTP 401 · retry " + ui.date(reset));
+  assert.match(ui.poolForecast({ complete: false, accounts: 1, estimated: 0 }, [row], now),
+    /^Weekly forecast unavailable · work · OAuth expired · HTTP 401/);
+  assert.equal(ui.quotaWarning(row, now - 1), a.error);
+  assert.equal(ui.quotaWarning({ ...row, requiresSignIn: true }, now), "Sign in again · HTTP 401");
+  assert.equal(ui.quotaWarning({ ...row, error: "Network error" }, now), "Network error");
+  assert.equal(ui.quotaWarning({ ...row, error: "" }, now), "");
+});
+
+test("an exhausted account retains its pool weight through reset even when renewal fails", () => {
+  const old = new Date(now - 90 * 60_000).toISOString();
+  const a = connection("work", 5, { plan: { weight: 20 }, policy: { limit: 80 }, sample: { used: 57, at, reset } });
+  const empty = { at: old, reset, used: 100 };
+  const b = connection("team", 10, { plan: { weight: 5 }, weekly: empty, error: "Quota service returned HTTP 401" });
+  const pool = { accounts: 2, complete: false, estimated: 0 };
+  assert.match(ui.poolForecast(pool, [a, b], now), /^~18.4% of weekly quota usable/);
+  b.weekly = null;
+  b.forecast = { pool_sample: empty };
+  const display = {};
+  assert.match(ui.poolForecast(pool, [a, b], now, display), /^~18.4% of weekly quota usable/);
+  assert.deepEqual(Array.from(display.saved), [b]);
+  b.weekly_absent_at = at;
+  assert.equal(ui.weeklyPool([a, b], now), "");
+  delete b.weekly_absent_at;
+  b.weekly = { at: old, used: 99, reset, rejected: true };
+  assert.equal(ui.weeklyPool([a, b], now), "");
+  b.weekly = { ...empty, reset: at };
+  assert.equal(ui.weeklyPool([a, b], now), "");
+  b.weekly = { ...empty, reset: new Date(now + 7 * 86400000).toISOString() };
+  assert.equal(ui.weeklyPool([a, b], now), "");
+});
+
 test("weekly fallback uses a recent saved reading only for the pool", () => {
   const members = Array.from({ length: 6 }, (_, index) =>
     connection("member-" + index, index, {
@@ -907,23 +1069,59 @@ test("weekly fallback uses a recent saved reading only for the pool", () => {
   const partial = { complete: false, estimated: 1, accounts: 6 };
   const display = {};
   const summary = ui.poolForecast(partial, members, now, display);
-  assert.match(summary, /^~50% .*3 saved readings$/);
+  assert.match(summary, /^~50% of weekly quota usable/);
+  assert.doesNotMatch(summary, /saved/);
+  assert.deepEqual(Array.from(display.saved), members.slice(3));
   assert.equal(display.tone, "metric-good");
   const a = members[5];
   assert.equal(a.sample, null);
   assert.equal(ui.freshReading(a.sample, now), false);
   a.weekly = { used: 100, at: new Date(now - 1000).toISOString(), reset, rejected: true };
-  assert.match(ui.weeklyPool(members, now), /^~41.7% .*2 saved readings$/);
+  assert.match(ui.weeklyPool(members, now, display), /^~41.7% /);
+  assert.equal(display.saved.length, 2);
   a.weekly = { ...a.weekly, rejected: false };
-  assert.match(ui.weeklyPool(members, now), /^~50% .*3 saved readings$/);
+  assert.match(ui.weeklyPool(members, now, display), /^~50% /);
+  assert.equal(display.saved.length, 3);
   a.weekly = null;
   a.weekly_absent_at = at;
   assert.equal(ui.weeklyPool(members, now), "");
   delete a.weekly_absent_at;
   a.forecast.pool_sample.at = new Date(now - 75 * 60000).toISOString();
-  assert.match(ui.weeklyPool(members, now), /3 saved readings$/);
-  assert.equal(ui.weeklyPool(members, now + 1), "");
+  assert.match(ui.weeklyPool(members, now, display), /^~50% /);
+  assert.equal(display.saved.length, 3);
+  assert.equal(ui.weeklyPool(members, now + 1, display), "");
+  assert.equal(display.saved.length, 0);
   assert.equal(ui.weeklyPool(members, Date.parse(reset)), "");
+});
+
+test("saved weekly balances are disclosed only in the footer and follow the visible accounts", () => {
+  const { ui, elements } = createDashboard();
+  const old = new Date(now - 90 * 60_000).toISOString();
+  const a = connection("team", 1, { hostRequests: true, forecast: { pool_sample: { used: 100, at: old, reset } } });
+  const b = connection("personal", 2, { provider: "codex", hostRequests: true,
+    policy: { limit: 80 }, forecast: { pool_sample: { used: 25, at, reset } } });
+  const pool = { accounts: 1, complete: false };
+  const draw = (rows) => ui.drawForecast({ providers: { claude: pool, codex: pool } }, rows, now, settings);
+  draw([a, b]);
+  const { savedBalances, savedBalancesRows, savedBalancesTitle, forecastPools } = elements;
+  assert.equal(savedBalances.hidden, false);
+  assert.match(savedBalancesTitle.textContent, /2 accounts$/);
+  assert.equal(savedBalancesRows.childElementCount, 2);
+  assert.equal(savedBalancesRows.children[0].textContent,
+    "Claude · team · Measured " + ui.date(old) + " · Exhausted until " + ui.date(reset));
+  assert.equal(savedBalancesRows.children[1].textContent,
+    "Codex · personal · Measured " + ui.date(at) + " · 75% left before reserves");
+  for (const p of forecastPools.children) assert.doesNotMatch(p.children[1].textContent, /saved/);
+  savedBalances.open = true;
+  draw([a, b]);
+  assert.equal(savedBalances.open, true);
+  draw([b]);
+  assert.match(savedBalancesTitle.textContent, /1 account$/);
+  assert.equal(savedBalancesRows.childElementCount, 1);
+  assert.match(savedBalancesRows.children[0].textContent, /Codex · personal/);
+  draw([{ ...b, sample: { used: 25, at, reset } }]);
+  assert.equal(savedBalances.hidden, true);
+  assert.equal(savedBalancesRows.childElementCount, 0);
 });
 
 test("traffic lights distinguish spendable balance and the rate of adverse events", () => {

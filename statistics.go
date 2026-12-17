@@ -142,6 +142,7 @@ const statisticsTimingSQL = `
 
 type statisticsReport struct {
 	QuotaSummary     []quotaSummary    `json:"quota_summary"`
+	PlanLifetimes    []planLifetime    `json:"plan_lifetimes"`
 	PoolHistory      []forecastSample  `json:"pool_history"`
 	ForecastScores   []forecastScore   `json:"forecast_scores"`
 	Routing          []map[string]any  `json:"routing"`
@@ -309,6 +310,9 @@ func (s *statisticsReport) filter(q statisticsQuery, labels, providers map[strin
 	for _, row := range s.QuotaSummary {
 		s.Accounts[row.Account] = row.Provider
 	}
+	for _, row := range s.PlanLifetimes {
+		s.Accounts[row.Account] = row.Provider
+	}
 	seen := map[string]bool{}
 	for key, label := range labels {
 		if seen[label] {
@@ -341,6 +345,9 @@ func (s *statisticsReport) filter(q statisticsQuery, labels, providers map[strin
 	s.Quota = slices.DeleteFunc(s.Quota, omit)
 	s.FiveHour = slices.DeleteFunc(s.FiveHour, omit)
 	s.QuotaSummary = slices.DeleteFunc(s.QuotaSummary, func(r quotaSummary) bool {
+		return q.Account != "" && q.Account != r.Account || q.Provider != "" && q.Provider != r.Provider
+	})
+	s.PlanLifetimes = slices.DeleteFunc(s.PlanLifetimes, func(r planLifetime) bool {
 		return q.Account != "" && q.Account != r.Account || q.Provider != "" && q.Provider != r.Provider
 	})
 	s.Routing = slices.DeleteFunc(s.Routing, func(r map[string]any) bool {
@@ -425,6 +432,10 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	report.Available = true
 	report.QuotaSummary, err = readQuotaSummary(ctx, tx, labels, edges)
+	if err != nil {
+		return nil, err
+	}
+	report.PlanLifetimes, err = readPlanLifetimes(ctx, tx, labels, edges)
 	if err != nil {
 		return nil, err
 	}

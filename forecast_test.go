@@ -356,21 +356,31 @@ func TestProviderGapRequiresOverlapAndCoverage(t *testing.T) {
 	c.Forecast.Weekly = nil
 	hidden := connection("claude", 1, 2)
 	hidden.Disabled = true
-	s := summarizeForecast([]row{a, b, c, hidden}, "memory", now)
+	a.Forecast.PoolKey, b.Forecast.PoolKey = "a", "b"
+	plans := map[string]*capacityPlan{"claude": {
+		Windows: map[string]*capacityWindow{
+			"a": {LimitAt: now.Add(12 * time.Minute), Reset: a.Forecast.Weekly.Reset, Remaining: 1},
+			"b": {LimitAt: now.Add(25 * time.Minute), Reset: b.Forecast.Weekly.Reset, Remaining: 2},
+		},
+		Gaps: []capacityGap{{Start: now.Add(25 * time.Minute), End: now.Add(40 * time.Minute)}},
+	}}
+	s := summarizeForecast([]row{a, b, c, hidden}, "memory", now, plans)
 	p := s.Providers["claude"]
-	if p.Accounts != 2 || !p.Complete || p.FiveHourGap || !p.EmptyAt.Equal(now.Add(10*time.Minute)) || !p.Until.Equal(now.Add(40*time.Minute)) || s.Providers["codex"].Complete {
+	if p.Accounts != 2 || !p.Complete || p.FiveHourGap || !p.EmptyAt.Equal(now.Add(25*time.Minute)) || !p.Until.Equal(now.Add(40*time.Minute)) || s.Providers["codex"].Complete {
 		t.Fatalf("wrong provider forecast %+v", p)
 	}
-	for _, other := range []row{connection("claude", 40, 50), {account: account{Provider: "claude"}}} {
-		p := summarizeForecast([]row{a, other}, "memory", now).Providers["claude"]
+	for _, other := range []row{b, connection("claude", 40, 50), {account: account{Provider: "claude"}}} {
+		p := summarizeForecast([]row{a, other}, "memory", now, nil).Providers["claude"]
 		if !p.EmptyAt.IsZero() || !p.Until.IsZero() {
 			t.Fatal("false gap", p)
 		}
 	}
-	a.Forecast.FiveHour = &windowForecast{LimitAt: now, Reset: now.Add(70 * time.Minute)}
-	if !summarizeForecast([]row{a, b}, "memory", now).Providers["claude"].FiveHourGap {
+	b.Forecast.FiveHour = &windowForecast{LimitAt: now, Reset: now.Add(70 * time.Minute)}
+	p = summarizeForecast([]row{a, b}, "memory", now, plans).Providers["claude"]
+	if !p.FiveHourGap || !p.EmptyAt.Equal(now.Add(12*time.Minute)) {
 		t.Fatal("five-hour interruption lost")
 	}
+	a.Forecast.FiveHour = b.Forecast.FiveHour
 	a.Forecast.Weekly.LimitAt = now
 	_, until, ok := projectedBlock(a, now)
 	if !ok || !until.Equal(a.Forecast.FiveHour.Reset) {
@@ -495,6 +505,84 @@ func TestPoolSavedBalanceBounds(t *testing.T) {
 			h.setPoolRates(rows, now)
 			if (rows[0].Forecast.PoolSample != nil) != tc.wantBalance || rows[0].Current != nil {
 				t.Fatal(rows[0])
+			}
+		})
+	}
+}
+
+func TestPoolExhaustionUntilReset(t *testing.T) {
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	path := filepath.Join(t.TempDir(), "history.db")
+	r := testUsageRouter(path, now)
+	live := r.inventory["example.json"]
+	empty := account{ID: "exhausted", Provider: "claude"}
+	r.inventory[empty.ID] = empty
+	end := now.Add(12 * time.Hour)
+	spent := sample{Used: 100, At: now.Add(-3 * time.Hour), Reset: end}
+	reset := now.Add(24 * time.Hour)
+	points := []quotaPoint{{accountKey(empty), "weekly", spent.At, spent.Reset, spent.Used}}
+	for i := 2; i >= 0; i-- {
+		points = append(points, quotaPoint{accountKey(live), "weekly", now.Add(-time.Duration(i) * 30 * time.Minute), reset, float64(20 - i)})
+	}
+	if err := testHistoryStore(t, path).save(points, now); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := r.writeHistory(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	r.inventoryReady = true
+	r.config.Accounts = map[string]rule{live.ID: {Limit: ptr(80)}, empty.ID: {Limit: ptr(80)}}
+	r.readings[live.ID] = observation{Plan: quotaPlan{Weight: 20}, Current: &sample{Used: 20, Reset: reset, At: now}}
+	for _, current := range []*sample{nil, &spent} {
+		r.readings[empty.ID] = observation{Plan: quotaPlan{Weight: 5}, Current: current, Error: "Quota service returned HTTP 401"}
+		view := r.overview(now).(map[string]any)
+		for _, a := range view["accounts"].([]row) {
+			if a.ID == empty.ID {
+				if a.Current != current || a.Forecast.Weekly != nil || a.canStart(now) {
+					t.Fatal("pool sample changed live forecast or admission", a)
+				}
+				if current == nil && (a.Forecast.PoolSample == nil || *a.Forecast.PoolSample != spent) {
+					t.Error("original saved measurement lost", a.Forecast.PoolSample)
+				}
+			}
+		}
+		p := view["capacity"].(map[string]*capacityPlan)["claude"]
+		if p == nil || p.Remaining != 48 || p.ObservedHours != 1 || !p.Resets[0].At.Equal(end) || p.Resets[0].Added != 16 {
+			t.Error("missing weighted projection or reset", p)
+		}
+		history := r.poolReadings(now)
+		if len(history) != 1 || history[0].remaining != 48 || history[0].oldest != 10800 || history[0].plan == nil {
+			t.Error("missing historical forecast or wrong sample age", history)
+		}
+	}
+}
+
+func TestPoolExhaustionIsNotAPositiveBalance(t *testing.T) {
+	now := time.Now().UTC()
+	a := capacityFixture(now, "a", 100, 1, time.Hour)
+	a.Current.At = now.Add(-2 * time.Hour)
+	a.Forecast.PoolSample, a.Current = a.Current, nil
+	for _, tc := range []struct {
+		name   string
+		change func(*row)
+	}{
+		{"reset", func(a *row) { a.Forecast.PoolSample.Reset = now }},
+		{"invalid reset", func(a *row) { a.Forecast.PoolSample.Reset = now.Add(week) }},
+		{"future", func(a *row) { a.Forecast.PoolSample.At = now.Add(time.Second) }},
+		{"over limit", func(a *row) { a.Forecast.PoolSample.Used = 101 }},
+		{"near limit", func(a *row) { a.Forecast.PoolSample.Used = 99.99 }},
+		{"absent", func(a *row) { a.WeeklyAbsentAt = now }},
+		{"newer stale reading", func(a *row) { a.Current = &sample{Used: 99, At: now.Add(-90 * time.Minute), Reset: now.Add(time.Hour)} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := a
+			w := *r.Forecast.PoolSample
+			r.Forecast.PoolSample = &w
+			tc.change(&r)
+			if _, ok := projectPool("claude", []row{r}, now); ok || planCapacity(nil, []row{r}, now) != nil {
+				t.Fatal("invalid sample used", r)
 			}
 		})
 	}

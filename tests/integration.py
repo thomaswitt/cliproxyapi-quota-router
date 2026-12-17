@@ -912,6 +912,17 @@ def run(source, folder, serve):
             assert sum(item["added"] for item in plan["resets"]) == 60
             assert abs(plan["sustainable_per_day"] - 60 / 7) < 1e-8
             assert plan["unmet"] > 0 and plan["gaps"]
+            assert "workweek" not in plan
+            comparison = json.loads(api(MANAGEMENT + "/status?workweek=Asia%2FKolkata")[0])["capacity"]["claude"]
+            weekdays = comparison["workweek"]
+            assert abs(weekdays["demand_per_day"] - comparison["demand_per_day"] * 5 / 7) < 1e-8
+            assert abs(sum(gap["unmet"] for gap in weekdays["gaps"]) - weekdays["unmet"]) < 1e-8
+            snapshot = overview()
+            plan = snapshot["capacity"]["claude"]
+            keys = {a["forecast"]["pool_key"] for a in snapshot["accounts"] if a["provider"] == "claude"}
+            assert set(plan["windows"]) == keys
+            assert all("next_limit" in window for window in plan["windows"].values())
+            assert snapshot["forecast"]["providers"]["claude"]["empty_at"] == plan["gaps"][0]["start"]
         assert sorted(after_click[len(before_restart) :]) == sorted(
             [("engineering", True), ("personal", False), ("team", False)]
         )

@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"sort"
 	"time"
 )
@@ -9,19 +10,42 @@ import (
 // All quantities are percentage points of the full weighted weekly pool.
 // Five-hour limits, model restrictions and actual binding order are separate.
 type capacityPlan struct {
-	Start             time.Time       `json:"start"`
-	End               time.Time       `json:"end"`
-	Mode              string          `json:"mode"`
-	ObservedHours     float64         `json:"observed_hours"`
-	Remaining         float64         `json:"remaining"`
-	DemandPerDay      float64         `json:"demand_per_day"`
-	SustainablePerDay float64         `json:"sustainable_per_day"`
-	Unmet             float64         `json:"unmet"`
-	Unused            float64         `json:"unused"`
-	Points            []capacityPoint `json:"points"`
-	Gaps              []capacityGap   `json:"gaps"`
-	Resets            []capacityReset `json:"resets"`
+	Start             time.Time                  `json:"start"`
+	End               time.Time                  `json:"end"`
+	Mode              string                     `json:"mode"`
+	ObservedHours     float64                    `json:"observed_hours"`
+	Remaining         float64                    `json:"remaining"`
+	DemandPerDay      float64                    `json:"demand_per_day"`
+	SustainablePerDay float64                    `json:"sustainable_per_day"`
+	Unmet             float64                    `json:"unmet"`
+	Unused            float64                    `json:"unused"`
+	Points            []capacityPoint            `json:"points"`
+	Gaps              []capacityGap              `json:"gaps"`
+	Resets            []capacityReset            `json:"resets"`
+	Windows           map[string]*capacityWindow `json:"windows"`
+	Workweek          *capacityScenario          `json:"workweek,omitempty"`
 }
+
+// Average demand per calendar day and uncovered demand over the same 168h.
+type capacityScenario struct {
+	DemandPerDay float64       `json:"demand_per_day"`
+	Unmet        float64       `json:"unmet"`
+	Gaps         []capacityGap `json:"gaps"`
+}
+
+// Each account resets at most once in the seven-day projection. Limits are
+// unweighted account points. A temporary reserve release expires at Reset.
+type capacityWindow struct {
+	Reset       time.Time `json:"reset"`
+	LimitAt     time.Time `json:"limit_at,omitzero"`
+	NextLimitAt time.Time `json:"next_limit_at,omitzero"`
+	Remaining   float64   `json:"remaining"`
+	Limit       float64   `json:"limit"`
+	NextLimit   float64   `json:"next_limit"`
+	Weight      int       `json:"weight"`
+	Priority    int       `json:"priority"`
+}
+
 type capacityPoint struct {
 	At        time.Time `json:"at"`
 	Remaining float64   `json:"remaining"`
@@ -40,16 +64,19 @@ type capacityReset struct {
 
 type capacityMember struct {
 	key                               string
+	priority                          int
 	reset                             time.Time
 	weight, used, limit, currentLimit float64
 	trend                             float64
 	seconds                           int64
+	left                              float64
 }
 
 // Use a different demand curve only after observing both busy and quiet hours.
 // The profile is indexed by UTC hour so it is independent of host timezone.
 type demandProfile struct {
-	hours, spent [24]float64
+	elapsed [24]time.Duration
+	spent   [24]float64
 }
 
 func (d *demandProfile) observe(from, to time.Time, pace float64) {
@@ -59,37 +86,52 @@ func (d *demandProfile) observe(from, to time.Time, pace float64) {
 			boundary = to
 		}
 		hour := from.UTC().Hour()
-		dt := boundary.Sub(from).Hours()
-		d.hours[hour] += dt
-		d.spent[hour] += pace * dt
+		dt := boundary.Sub(from)
+		d.elapsed[hour] += dt
+		d.spent[hour] += pace * dt.Hours()
 		from = boundary
 	}
 }
 
 func (d *demandProfile) rates(p *capacityPlan) [24]float64 {
-	var total float64
-	complete := true
-	for i, n := range d.hours {
-		p.ObservedHours += n
+	var total, covered, daily float64
+	var observed time.Duration
+	for i, dt := range d.elapsed {
+		observed += dt
+		n := dt.Hours()
 		total += d.spent[i]
-		complete = complete && n >= 1
+		// Two nights and one workday should predict one of each. Count a
+		// clock hour at most once here, but use every day to learn its pace.
+		covered += min(n, 1)
+		daily += d.spent[i] / max(n, 1)
 	}
 	var hourly [24]float64
-	if p.ObservedHours < 1.0/6 || total <= 1e-8 {
+	p.ObservedHours = observed.Hours()
+	if observed < 10*time.Minute || total <= 1e-8 {
 		return hourly
 	}
 	p.Mode = "average"
 	avg := total / p.ObservedHours
-	if complete && p.ObservedHours >= 36 {
+	if observed >= 24*time.Hour {
 		p.Mode = "hourly"
+		avg = daily / covered
 	}
 	for i := range hourly {
 		hourly[i] = avg
 		if p.Mode == "hourly" {
 			// Shrink the estimate toward the mean until multiple days are available.
-			hourly[i] = (d.spent[i] + avg) / (d.hours[i] + 1)
+			hourly[i] = (d.spent[i] + avg) / (d.elapsed[i].Hours() + 1)
 		}
 		p.DemandPerDay += hourly[i]
+	}
+	// Smoothing hours with unequal coverage can bias the daily total.
+	// Preserve the average 24-hour consumption even after a quiet night.
+	if p.Mode == "hourly" {
+		scale := 24 * avg / p.DemandPerDay
+		for i := range hourly {
+			hourly[i] *= scale
+		}
+		p.DemandPerDay = 24 * avg
 	}
 	return hourly
 }
@@ -167,9 +209,9 @@ func observedDemand(h *quotaHistory, members []capacityMember, now time.Time) de
 		var rate float64
 		for _, m := range members {
 			rate += m.trend * m.weight
-			d.hours[0] = max(d.hours[0], float64(m.seconds)/3600)
+			d.elapsed[0] = max(d.elapsed[0], time.Duration(m.seconds)*time.Second)
 		}
-		d.spent[0] = rate * d.hours[0]
+		d.spent[0] = rate * d.elapsed[0].Hours()
 		return d
 	}
 	series := make([][]quotaPoint, len(members))
@@ -190,6 +232,15 @@ next:
 				rates[i] = rates[i][1:]
 			}
 			series[i] = s
+			// A terminal 100% reading fixes spend at zero until reset. Other
+			// accounts still need real intervals to establish pool demand.
+			if len(s) == 1 && s[0].Used == 100 && m.used == 100 && s[0].Reset.Equal(m.reset) {
+				if s[0].At.After(at) {
+					at = s[0].At
+					continue next
+				}
+				continue
+			}
 			if len(s) < 2 || s[1].At.After(now) {
 				return d
 			}
@@ -199,7 +250,7 @@ next:
 				continue next
 			}
 			dt := y.At.Sub(x.At)
-			if dt > poolMaxGap || !sameTrend(x, y) {
+			if !sameTrend(x, y) || dt > poolMaxGap && !(x.Used == 100 && y.Used == 100) {
 				at = y.At
 				continue next
 			}
@@ -233,10 +284,10 @@ func poolGroups(rows []row) map[string][]row {
 	return groups
 }
 
-func (h *quotaHistory) capacity(rows []row, now time.Time) map[string]*capacityPlan {
+func (h *quotaHistory) capacity(rows []row, now time.Time, workweek *time.Location) map[string]*capacityPlan {
 	plans := make(map[string]*capacityPlan)
 	for provider, group := range poolGroups(rows) {
-		if p := planCapacity(h, group, now); p != nil {
+		if p := planCapacityWithWorkweek(h, group, now, workweek); p != nil {
 			plans[provider] = p
 		}
 	}
@@ -244,6 +295,10 @@ func (h *quotaHistory) capacity(rows []row, now time.Time) map[string]*capacityP
 }
 
 func planCapacity(h *quotaHistory, rows []row, now time.Time) *capacityPlan {
+	return planCapacityWithWorkweek(h, rows, now, nil)
+}
+
+func planCapacityWithWorkweek(h *quotaHistory, rows []row, now time.Time, workweek *time.Location) *capacityPlan {
 	now = now.UTC()
 	var members []capacityMember
 	var weight float64
@@ -251,19 +306,15 @@ func planCapacity(h *quotaHistory, rows []row, now time.Time) *capacityPlan {
 		if !a.inPool() {
 			continue
 		}
-		w := a.Current
-		if w == nil && a.WeeklyAbsentAt.IsZero() {
-			w = a.Forecast.PoolSample
-		}
-		if w == nil || w.At.After(now) || now.Sub(w.At) > poolSampleTTL || !w.Reset.After(now) ||
-			!(w.Used >= 0 && w.Used <= 100) {
+		w := a.poolBalance(now)
+		if w == nil {
 			return nil
 		}
 		limit := 100.0
 		if a.Policy.Limit != nil {
 			limit = *a.Policy.Limit
 		}
-		m := capacityMember{key: accountKey(a.account), reset: w.Reset.UTC(), weight: float64(a.Plan.Weight),
+		m := capacityMember{key: accountKey(a.account), priority: a.Priority, reset: w.Reset.UTC(), weight: float64(a.Plan.Weight),
 			used: w.Used, limit: limit, currentLimit: limit, trend: a.Forecast.PoolRate, seconds: a.Forecast.PoolSeconds}
 		if a.Override {
 			m.currentLimit = 100
@@ -285,14 +336,22 @@ func planCapacity(h *quotaHistory, rows []row, now time.Time) *capacityPlan {
 		return a.reset.Before(b.reset)
 	})
 	p := &capacityPlan{Start: now, End: now.Add(week), Gaps: []capacityGap{}, Resets: []capacityReset{}}
+	p.Windows = make(map[string]*capacityWindow, len(members))
 	var trend float64
 	for i := range members {
 		m := &members[i]
 		if m.weight <= 0 {
 			return nil
 		}
+		w := &capacityWindow{Reset: m.reset, Remaining: max(0, m.currentLimit-m.used),
+			Limit: m.currentLimit, NextLimit: m.limit, Weight: int(m.weight), Priority: m.priority}
+		if w.Remaining == 0 {
+			w.LimitAt = now
+		}
+		p.Windows[m.key] = w
 		m.weight /= weight
-		p.Remaining += m.balance()
+		m.left = m.weight * w.Remaining
+		p.Remaining += m.left
 		p.SustainablePerDay += m.weight * m.limit / 7
 		trend += m.weight * m.trend
 	}
@@ -305,17 +364,39 @@ func planCapacity(h *quotaHistory, rows []row, now time.Time) *capacityPlan {
 	if p.DemandPerDay <= 0 {
 		return nil
 	}
-	p.project(members, hourly)
+	if workweek != nil {
+		// Run both schedules from identical balances. The comparison never
+		// writes to the main projection's windows or changes forecast history.
+		alt := capacityPlan{Start: p.Start, End: p.End, Remaining: p.Remaining, Gaps: []capacityGap{}}
+		total := alt.project(slices.Clone(members), hourly, workweek)
+		p.Workweek = &capacityScenario{DemandPerDay: total / 7, Unmet: alt.Unmet, Gaps: alt.Gaps}
+	}
+	p.project(members, hourly, nil)
 	return p
 }
 
-func (m capacityMember) balance() float64 { return m.weight * max(0, m.currentLimit-m.used) }
-
-// Spend the soonest-expiring balance first. The next window of each account
-// lasts beyond the horizon, so renewed capacity is always spent last.
-func (p *capacityPlan) project(members []capacityMember, hourly [24]float64) {
+// The reset queue is chronological. Spending follows priority, breaking ties
+// by the next expiry. A renewed account can serve again immediately.
+func (p *capacityPlan) project(members []capacityMember, hourly [24]float64, workweek *time.Location) float64 {
+	order := make([]*capacityMember, len(members))
+	for i := range members {
+		order[i] = &members[i]
+	}
+	rank := func(at time.Time) {
+		sort.SliceStable(order, func(i, j int) bool {
+			a, b := order[i], order[j]
+			if a.priority != b.priority {
+				return a.priority > b.priority
+			}
+			if a.reset.After(at) != b.reset.After(at) {
+				return a.reset.After(at)
+			}
+			return a.reset.Before(b.reset)
+		})
+	}
+	rank(p.Start)
+	var demand float64
 	left := p.Remaining
-	var spent float64
 	p.Points = make([]capacityPoint, 1, 169)
 	p.Points[0] = capacityPoint{p.Start, left}
 	tick := p.Start.Add(time.Hour)
@@ -328,29 +409,30 @@ func (p *capacityPlan) project(members []capacityMember, hourly [24]float64) {
 			until = members[0].reset
 		}
 		pace := hourly[at.Hour()]
-		demand := pace * until.Sub(at).Hours()
-		if shortage := demand - left; shortage > 1e-9 {
-			start := at.Add(time.Duration(left / pace * float64(time.Hour)))
-			n := len(p.Gaps)
-			if n > 0 && p.Gaps[n-1].End.Equal(start) {
-				p.Gaps[n-1].End = until
-				p.Gaps[n-1].Unmet += shortage
-			} else {
-				p.Gaps = append(p.Gaps, capacityGap{start, until, shortage})
+		if workweek != nil {
+			// A local midnight can fall inside a UTC hour. Resets on days
+			// without demand still replenish quota and end temporary overrides.
+			local := at.In(workweek)
+			next := time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, workweek)
+			if next.After(at) && next.Before(until) {
+				until = next.UTC()
 			}
-			p.Unmet += shortage
+			if local.Weekday() == time.Saturday || local.Weekday() == time.Sunday {
+				pace = 0
+			}
 		}
-		spent += min(left, demand)
-		left = max(0, left-demand)
+		demand += pace * until.Sub(at).Hours()
+		left = p.spend(order, at, until, pace)
 		if len(members) > 0 && members[0].reset.Equal(until) {
 			reset := capacityReset{At: until}
 			for len(members) > 0 && members[0].reset.Equal(until) {
-				m := members[0]
-				reset.Unused += max(0, m.balance()-spent)
-				spent = max(0, spent-m.balance())
-				reset.Added += m.weight * m.limit
+				m := &members[0]
+				reset.Unused += m.left
+				m.left = m.weight * m.limit
+				reset.Added += m.left
 				members = members[1:]
 			}
+			rank(until)
 			left = max(0, left-reset.Unused) + reset.Added
 			reset.Remaining = left
 			p.Unused += reset.Unused
@@ -362,4 +444,46 @@ func (p *capacityPlan) project(members []capacityMember, hourly [24]float64) {
 		}
 		at = until
 	}
+	return demand
+}
+
+// A single interval may exhaust several members. The last handoff and the
+// start of a pool gap use exactly the same timestamp, even inside a minute.
+func (p *capacityPlan) spend(order []*capacityMember, at, until time.Time, pace float64) float64 {
+	demand := pace * until.Sub(at).Hours()
+	need, cutoff := demand, at
+	var left float64
+	for _, m := range order {
+		if need > 0 && m.left > 0 {
+			used := min(need, m.left)
+			need -= used
+			m.left -= used
+			if m.left <= 1e-10 {
+				m.left = 0
+				cutoff = until
+				if need > 1e-10 {
+					cutoff = at.Add(time.Duration(math.Round((demand - need) / pace * float64(time.Hour))))
+				}
+				if w := p.Windows[m.key]; w != nil {
+					if m.reset.After(at) {
+						w.LimitAt = cutoff
+					} else {
+						w.NextLimitAt = cutoff
+					}
+				}
+			}
+		}
+		left += m.left
+	}
+	if need > 1e-10 {
+		n := len(p.Gaps)
+		if n > 0 && p.Gaps[n-1].End.Equal(cutoff) {
+			p.Gaps[n-1].End = until
+			p.Gaps[n-1].Unmet += need
+		} else {
+			p.Gaps = append(p.Gaps, capacityGap{cutoff, until, need})
+		}
+		p.Unmet += need
+	}
+	return left
 }

@@ -19,6 +19,7 @@ type windowForecast struct {
 }
 
 type accountForecast struct {
+	PoolKey     string          `json:"pool_key,omitempty"`
 	Weekly      *windowForecast `json:"weekly,omitempty"`
 	FiveHour    *windowForecast `json:"five_hour,omitempty"`
 	PoolSample  *sample         `json:"pool_sample,omitempty"`
@@ -33,9 +34,27 @@ func (a row) inPool() bool {
 	return !a.Disabled && (a.Policy.Limit == nil || *a.Policy.Limit > 0 || a.Override)
 }
 
+// A confirmed empty week cannot contribute any more quota before reset.
+// Keep its original age and plan weight without extending a positive balance.
+func (w *sample) validForPool(now time.Time) bool {
+	return w != nil && !w.At.After(now) && w.Reset.After(now) && w.Used >= 0 && w.Used <= 100 &&
+		(now.Sub(w.At) <= poolSampleTTL || w.Used == 100 && w.Reset.Sub(w.At) <= week+time.Minute)
+}
+
+func (a *row) poolBalance(now time.Time) *sample {
+	w := a.Current
+	if w == nil && a.WeeklyAbsentAt.IsZero() {
+		w = a.Forecast.PoolSample
+	}
+	if !w.validForPool(now) {
+		return nil
+	}
+	return w
+}
+
 // Each account contributes percentage points per hour over the same observed
 // time. A handoff between accounts must not look like two hours of parallel use.
-// The dashboard has the plan tiers needed to combine these contributions.
+// The capacity simulation combines the participating tiers.
 func (h *quotaHistory) setPoolRates(rows []row, now time.Time) {
 	type interval struct{ start, end time.Time }
 	type pool struct {
@@ -47,18 +66,21 @@ func (h *quotaHistory) setPoolRates(rows []row, now time.Time) {
 	since := now.Add(-week)
 	for i := range rows {
 		a := &rows[i]
+		a.Forecast.PoolKey = ""
 		a.Forecast.PoolSample, a.Forecast.PoolRate, a.Forecast.PoolSeconds = nil, 0, 0
 		if !a.inPool() {
 			continue
 		}
-		s := h.series[seriesKey{accountKey(a.account), "weekly"}]
+		a.Forecast.PoolKey = accountKey(a.account)
+		s := h.series[seriesKey{a.Forecast.PoolKey, "weekly"}]
 		w := a.Current
 		if w == nil && a.WeeklyAbsentAt.IsZero() && len(s) > 0 {
 			// A restart can leave quiet accounts waiting for a quota check.
 			// Keep the last balance separate from live readings and reserve gates.
 			last := s[len(s)-1]
-			if now.Sub(last.At) <= poolSampleTTL {
-				w = &sample{Used: last.Used, At: last.At, Reset: last.Reset}
+			saved := &sample{Used: last.Used, At: last.At, Reset: last.Reset}
+			if saved.validForPool(now) {
+				w = saved
 			}
 		}
 		if w == nil || !w.Reset.After(now) || w.At.After(now) || !w.At.After(since) {
@@ -327,9 +349,9 @@ func projectedBlock(a row, now time.Time) (time.Time, time.Time, bool) {
 	return start, end, known || (w != nil && w.Reached) || (h != nil && h.Reached)
 }
 
-// The intersection of per-account blocked periods needs no assumptions about
-// relative plan sizes. Never average raw percentages from unlike subscriptions.
-func summarizeForecast(rows []row, storage string, now time.Time) forecastSummary {
+// A five-hour interruption can precede the shared plan's first weekly gap.
+// The short-term weekly estimates used for routing never predict pool outages.
+func summarizeForecast(rows []row, storage string, now time.Time, plans map[string]*capacityPlan) forecastSummary {
 	summary := forecastSummary{storage, int(riskHorizon.Minutes()), map[string]*providerForecast{}}
 	for _, a := range rows {
 		if !a.inPool() {
@@ -341,6 +363,14 @@ func summarizeForecast(rows []row, storage string, now time.Time) forecastSummar
 			summary.Providers[a.Provider] = p
 		}
 		p.Accounts++
+		if w := a.Forecast.Weekly; w != nil && !w.Reached {
+			a.Forecast.Weekly = &windowForecast{Reset: w.Reset}
+		}
+		if plan := plans[a.Provider]; plan != nil {
+			if w := plan.Windows[a.Forecast.PoolKey]; w != nil {
+				a.Forecast.Weekly = &windowForecast{LimitAt: w.LimitAt, Reset: w.Reset, Reached: w.Remaining == 0}
+			}
+		}
 		start, end, known := projectedBlock(a, now)
 		if fh := a.Forecast.FiveHour; fh != nil && !start.IsZero() && fh.LimitAt.Equal(start) {
 			p.FiveHourGap = true
@@ -357,10 +387,17 @@ func summarizeForecast(rows []row, storage string, now time.Time) forecastSummar
 			p.Until = end
 		}
 	}
-	for _, p := range summary.Providers {
-		if !p.Complete || p.EmptyAt.IsZero() || !p.EmptyAt.Before(p.Until) {
+	for provider, p := range summary.Providers {
+		if !p.Complete || !p.FiveHourGap || p.EmptyAt.IsZero() || !p.EmptyAt.Before(p.Until) {
 			p.EmptyAt, p.Until = time.Time{}, time.Time{}
 			p.FiveHourGap = false
+		}
+		if plan := plans[provider]; plan != nil {
+			p.Estimated, p.Complete = p.Accounts, true
+			if len(plan.Gaps) > 0 && (!p.FiveHourGap || !p.EmptyAt.Before(plan.Gaps[0].Start)) {
+				p.EmptyAt, p.Until = plan.Gaps[0].Start, plan.Gaps[0].End
+				p.FiveHourGap = false
+			}
 		}
 	}
 	return summary

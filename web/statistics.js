@@ -126,6 +126,48 @@ function statisticsCoverage(edges, windows, now) {
   });
 }
 
+// A backup only serves unmet demand. It starts full and won't renew within
+// the seven-day horizon, so add all deficits before rounding to whole plans.
+function statisticsPlans(history, accounts, projection, now) {
+  const tiers = new Map();
+  function tier(name, weight) {
+    const key = name + "/" + weight;
+    if (!tiers.has(key)) tiers.set(key, { name, weight, windows: 0, seconds: 0, count: 0 });
+    return tiers.get(key);
+  }
+  for (const row of history) {
+    const t = tier(row.plan, row.weight);
+    t.windows += row.windows;
+    t.seconds += row.total_seconds;
+  }
+  const members = accounts.filter(poolMember);
+  let weight = 0;
+  for (const { plan } of members) {
+    if (!plan?.name || !(plan.weight > 0)) continue;
+    tier(plan.name, plan.weight).count++;
+    weight += plan.weight;
+  }
+  const display = {};
+  if (accounts.some(hasModelTraffic) && members.every(a => a.plan?.name && a.plan.weight > 0))
+    weeklyPool(accounts, now, display, projection);
+  const p = display.capacity;
+  const plans = [...tiers.values()].sort((a, b) => b.weight - a.weight || a.name.localeCompare(b.name));
+  if (!p || !(p.demand_per_day > 0) || !(p.unmet >= 0)) return { plans };
+  const workweek = p.workweek;
+  for (const t of plans) {
+    if (!t.count) continue;
+    // Both demand and unmet quota are in points of the original full pool.
+    const points = 100 * t.weight / weight;
+    const estimate = scenario => ({
+      hours: 24 * points / scenario.demand_per_day,
+      extra: scenario.unmet > 0 ? Math.max(1, Math.ceil(scenario.unmet / points - 1e-10)) : 0,
+    });
+    t.daily = estimate(p);
+    if (workweek?.demand_per_day > 0 && workweek.unmet >= 0) t.workweek = estimate(workweek);
+  }
+  return { plans, projection: p };
+}
+
 const usageReport = (() => {
   const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
   const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -436,6 +478,81 @@ const usageReport = (() => {
     byId("statsAvailabilityRows").replaceChildren(table);
   }
 
+  function planLifetime({ plan_lifetimes = [], filters, accounts }, live) {
+    const section = byId("statsPlans");
+    const list = byId("statsPlanRows");
+    const basis = byId("statsPlanBasis");
+    basis.hidden = true;
+    list.replaceChildren();
+    const hours = n => n < 0.1 ? "<0.1 h" : n.toFixed(1) + " h";
+    for (const provider of ["claude", "codex"]) {
+      if (filters.provider && filters.provider !== provider ||
+          filters.account && accounts?.[filters.account] !== provider) continue;
+      const { plans, projection } = statisticsPlans(
+        plan_lifetimes.filter(r => r.provider === provider),
+        live?.accounts.filter(a => a.provider === provider) ?? [],
+        live?.data.capacity?.[provider], Date.now());
+      if (!plans.length) continue;
+      const header = el("div", undefined, "planHeading");
+      header.append(el("strong", provider === "claude" ? "Claude" : "Codex"));
+      if (projection) {
+        basis.hidden = false;
+        header.append(el("small", date(projection.start) + " → " + date(projection.end)));
+      } else header.append(el("small", "Weekly forecast unavailable"));
+      const table = el("table");
+      const head = table.createTHead();
+      const labels = head.insertRow(), metrics = head.insertRow();
+      for (const name of ["Plan", "Avg. to 100%"]) {
+        const label = el("th", name);
+        label.rowSpan = 2;
+        labels.append(label);
+      }
+      for (const [days, schedule] of [["5 days", "Mon–Fri"], ["7 days", "Mon–Sun"]]) {
+        const label = el("th", days, "planSchedule");
+        label.colSpan = 2;
+        label.append(el("small", schedule));
+        labels.append(label);
+        metrics.append(el("th", "At pool pace"), el("th", "Extra plans"));
+      }
+      const body = table.createTBody();
+      for (const t of plans) {
+        const tr = body.insertRow();
+        const name = t.name === "Team" ? "Team " + t.weight + "x" : t.name;
+        const observed = t.windows ? hours(t.seconds / t.windows / 3600) : "—";
+        const avg = el("td", observed);
+        if (t.windows) avg.append(el("small", " (n=" + fmt(t.windows) + ")"));
+        tr.append(el("th", name), avg);
+        for (const scenario of [t.workweek, t.daily]) {
+          const pace = !scenario ? "—" : scenario.hours >= 168 ? "≥168 h" : hours(scenario.hours);
+          const extra = el("td");
+          extra.append(!scenario ? el("span", "—") : scenario.extra ?
+            el("strong", "+" + fmt(scenario.extra), "metric-warn") : el("strong", "0", "metric-good"));
+          tr.append(el("td", pace), extra);
+        }
+      }
+      if (projection) {
+        const row = table.createTFoot().insertRow();
+        const title = el("th", "Pool gaps");
+        title.colSpan = 2;
+        row.append(title);
+        for (const gaps of [projection.workweek?.gaps, projection.gaps]) {
+          const cell = el("td", "—");
+          cell.colSpan = 2;
+          if (gaps) {
+            const duration = gaps.reduce((sum, g) => sum + (Date.parse(g.end) - Date.parse(g.start)), 0);
+            cell.textContent = gaps.length ? gaps.length + (gaps.length === 1 ? " gap · " : " gaps · ") + hours(duration / 3600000) : "None";
+            cell.className = gaps.length ? "metric-warn" : "metric-good";
+          }
+          row.append(cell);
+        }
+      }
+      list.append(header, table);
+      if (!plans.some(t => t.windows))
+        list.append(el("small", "No measured time to 100% for these dates and accounts."));
+    }
+    section.hidden = !list.children.length;
+  }
+
   function forecasts({ pool_history, forecast_scores }) {
     byId("statsForecast").hidden = !pool_history?.length;
     if (!pool_history?.length) return;
@@ -548,7 +665,7 @@ const usageReport = (() => {
     node.hidden = !text;
   }
 
-  function render() {
+  function render(live) {
     const { enabled, available, usage, from, through, edges, coverageBySlot, run_dropped } = report;
     const info = [];
     if (!enabled) info.push("SQLite history is paused.");
@@ -572,6 +689,7 @@ const usageReport = (() => {
     bindings(report);
     bindingEvents(report);
     routing(report);
+    planLifetime(report, live);
     availability(report);
     forecasts(report);
     quota("statsQuota", report.quota);
@@ -633,9 +751,20 @@ const usageReport = (() => {
       });
       const data = await res.json();
       if (pending !== read) return;
+      // Overview polling pauses on this tab. Reuse its host-validated live
+      // projection, independently of the selected history period.
+      let live;
+      if (data.available && data.plan_lifetimes) {
+        try {
+          live = await readDashboard(read.signal, Intl.DateTimeFormat().resolvedOptions().timeZone);
+        } catch (e) {
+          if (!key) throw e; // A missing projection must not hide SQLite history.
+        }
+        if (pending !== read) return;
+      }
       const coverageBySlot = statisticsCoverage(edges, data.coverage ?? [], Math.floor(Date.now() / 1000));
       report = { ...data, edges, hourly, filters: { ...filters }, coverageBySlot, sum: usageTotals(data.usage) };
-      render();
+      render(live);
     } catch (e) {
       if (pending !== read) return;
       byId("statsContent").hidden = true;
