@@ -11,7 +11,7 @@ plugins:
       # Set to false to stop saving quota readings, usage and session bindings.
       history_enabled: true
       # history_path: "~/.local/share/cliproxyapi/weekly-quota-router/history.db"
-      # Check missing readings on startup and idle accounts every 45–75 minutes.
+      # Check on startup if missing, then every 45–75 minutes or sooner near a reserve.
       auto_refresh: true
       # Optional. Name a proxy key by its CLIProxyAPI caller scope (see README).
       # Normal requests keep the standard limit, including on the same key.
