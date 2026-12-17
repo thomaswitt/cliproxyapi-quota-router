@@ -107,6 +107,15 @@ func initHistorySchema(db *sql.DB) error {
 	if err := migrateUsage(tx); err != nil {
 		return err
 	}
+	var hasGapEnd bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('pool_forecasts') WHERE name='gap_end')").Scan(&hasGapEnd); err != nil {
+		return err
+	}
+	if !hasGapEnd {
+		if _, err := tx.Exec("ALTER TABLE pool_forecasts ADD COLUMN gap_end INTEGER"); err != nil {
+			return err
+		}
+	}
 	for name, definition := range map[string]string{"restored_ns": "INTEGER", "native": "TEXT"} {
 		var exists bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_bindings') WHERE name=?)", name).Scan(&exists); err != nil {

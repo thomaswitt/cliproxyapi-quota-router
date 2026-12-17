@@ -910,14 +910,61 @@ const usageReport = (() => {
     byId("statsAdaptiveRows").append(table);
   }
 
-  function forecasts({ pool_history, forecast_scores, adaptive_scores }) {
+  function outageAccuracy(item, score, expanded) {
+    const elapsed = seconds => {
+      if (seconds === 0) return "0m";
+      if (seconds < 60) return "<1m";
+      const minutes = Math.round(seconds / 60);
+      return minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
+    };
+    const details = el("details"), summary = el("summary", "First weekly gap · ");
+    details.id = "outage-" + score.provider;
+    details.open = expanded.has(details.id);
+    const n = score.warned + score.missed;
+    if (score.warned)
+      summary.append(el("span", elapsed(score.mae_seconds) + " mean timing error · " + elapsed(score.lead_seconds) + " mean warning · "));
+    if (n || score.false_alarms) {
+      summary.append(el("span", fmt(score.warned) + " of " + fmt(n) + " warned", n && !score.missed ? "metric-good" : ""),
+        el("span", " · " + fmt(score.missed) + " missed", score.missed ? "metric-bad" : ""),
+        el("span", " · " + fmt(score.false_alarms) + (score.false_alarms === 1 ? " false alarm" : " false alarms"), score.false_alarms ? "metric-warn" : ""));
+    } else summary.append(el("span", "Waiting for a confirmed gap or a full warning window"));
+    details.append(summary);
+    if (score.warned) details.append(el("small", fmt(score.optimistic) + " too optimistic (later than actual) · " +
+      fmt(score.pessimistic) + " too pessimistic (earlier) · " + fmt(score.warned - score.optimistic - score.pessimistic) + " on time"));
+    if (score.recent?.length) {
+      const table = el("table"), header = table.createTHead().insertRow(), body = table.createTBody();
+      table.setAttribute("aria-label", "Latest weekly gap warnings and outcomes");
+      for (const name of ["Outcome", "First warning", "Predicted start", "Observed start", "Warning time", "Predicted length", "Observed length"])
+        header.append(el("th", name));
+      for (const e of score.recent) {
+        const label = !e.start ? "False alarm" : !e.warning ? "Missed" : e.projected === e.start ? "On time" :
+          elapsed(Math.abs(e.projected - e.start)) + (e.projected > e.start ? " late" : " early");
+        body.insertRow().append(el("th", label, !e.start ? "metric-warn" : !e.warning ? "metric-bad" : ""),
+          ...[e.warning, e.projected, e.start].map(t => el("td", t ? stamp(t) : "—")),
+          el("td", e.warning && e.start ? elapsed(e.start - e.warning) : "—"),
+          el("td", e.gap_end > e.projected ? elapsed(e.gap_end - e.projected) : "—"),
+          el("td", e.through > e.start ? (e.recovered ? "" : "≥ ") + elapsed(e.through - e.start) : "—"));
+      }
+      stackLabels(table, header, body);
+      const scroll = el("div", undefined, "statsScroll");
+      scroll.append(table);
+      details.append(scroll);
+    }
+    details.append(el("small", "First hourly warning of a gap within 24h, counted once per observed gap. " +
+      "All eligible accounts must hit their weekly limit or reserve. Five-hour limits alone do not count. " +
+      "A miss requires a prior forecast. False alarms require 24h of continuous availability and count once per 24h. " +
+      "Pool changes and missing coverage end comparisons. Latest 10 outcomes shown. ≥ means recovery was not observed."));
+    item.append(details);
+  }
+
+  function forecasts({ pool_history, forecast_scores, adaptive_scores, outage_scores }) {
     byId("statsAdaptive").hidden = true;
     byId("statsAdaptiveRows").replaceChildren();
-    byId("statsForecast").hidden = !pool_history?.length;
-    if (!pool_history?.length) return;
     const list = byId("statsForecastRows");
+    const expanded = new Set([...list.children].flatMap(row => [...row.children].filter(c => c.open).map(c => c.id)));
     list.replaceChildren();
-    for (const sample of pool_history) {
+    const outages = new Map((outage_scores || []).map(s => [s.provider, s]));
+    for (const sample of pool_history || []) {
       const scores = (forecast_scores || []).filter(r => r.provider === sample.provider);
       const latest = stamp(sample.at) + " · " + pct(sample.remaining) + " usable";
       const horizon = s => (s.mode ? s.mode + " · " : "") + s.hours + "h";
@@ -932,8 +979,18 @@ const usageReport = (() => {
           (covered ? " · 24h adaptive share " + adaptiveShare(sample.adaptive_coverage) : "")));
       const pairs = (adaptive_scores || []).filter(r => r.provider === sample.provider && r.samples > 0);
       if (covered || pairs.length) adaptiveComparison(item, provider, pairs);
+      if (outages.has(sample.provider)) outageAccuracy(item, outages.get(sample.provider), expanded);
+      outages.delete(sample.provider);
       list.append(item);
     }
+    for (const score of outages.values()) {
+      if (!score.recent?.length) continue;
+      const item = el("div");
+      item.append(el("strong", score.provider === "claude" ? "Claude" : "Codex"));
+      outageAccuracy(item, score, expanded);
+      list.append(item);
+    }
+    byId("statsForecast").hidden = !list.children.length;
   }
 
   function quota(id, quota = []) {

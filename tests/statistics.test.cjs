@@ -583,6 +583,45 @@ test("pool accuracy shows only measured horizons and hides unavailable history",
   assert.equal(elements.statsForecast.hidden, true);
 });
 
+test("first weekly gap accuracy separates warning time, timing error and incomplete duration", async () => {
+  const start = 1797412800, warning = start - 5400;
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], pool_history: [],
+    outage_scores: [{
+      provider: "claude", warned: 1, missed: 1, false_alarms: 1, optimistic: 1, pessimistic: 0,
+      mae_seconds: 1800, lead_seconds: 5400, recent: [
+        { warning, projected: start + 1800, gap_end: start + 7200, start, through: start + 3600 },
+        { start, through: start + 30, recovered: true },
+        { warning, projected: start },
+      ],
+    }],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsForecast.hidden, false);
+  const detail = elements.statsForecastRows.children[0].children.at(-1);
+  const [summary, accuracy, scroll] = detail.children;
+  assert.match(summary.children[0].textContent, /30m mean timing error · 1h 30m mean warning/);
+  assert.equal(summary.children[2].className, "metric-bad");
+  assert.match(accuracy.textContent, /1 too optimistic/);
+  const rows = scroll.children[0].children[1].children;
+  assert.deepEqual(rows[0].children.map(c => c.textContent), [
+    "30m late", ui.date(warning * 1000), ui.date((start + 1800) * 1000), ui.date(start * 1000), "1h 30m", "1h 30m", "≥ 1h",
+  ]);
+  assert.equal(rows[1].children[0].textContent, "Missed");
+  assert.equal(rows[1].children.at(-1).textContent, "<1m");
+  assert.equal(rows[2].children[0].textContent, "False alarm");
+  assert.equal(rows[2].children.at(-1).textContent, "—");
+  assert.equal(rows[0].children[3]["data-label"], "Observed start");
+  detail.open = true;
+  await report.refresh();
+  assert.equal(elements.statsForecastRows.children[0].children.at(-1).open, true);
+  data.outage_scores = null;
+  await report.refresh();
+  assert.equal(elements.statsForecast.hidden, true);
+});
+
 test("adaptive scores distinguish full fallback, waiting for pairs and missing history", async () => {
   const sample = { provider: "claude", at: 1797412800, remaining: 70, adaptive_coverage: 0 };
   const data = { enabled: true, available: true, usage: [], quota: [], pool_history: [sample], adaptive_scores: null };

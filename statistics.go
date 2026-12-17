@@ -150,6 +150,7 @@ type statisticsReport struct {
 	PlanEquivalents  []planEquivalent  `json:"plan_equivalents"`
 	PoolHistory      []forecastSample  `json:"pool_history"`
 	ForecastScores   []forecastScore   `json:"forecast_scores"`
+	OutageScores     []outageScore     `json:"outage_scores"`
 	AdaptiveScores   []adaptiveScore   `json:"adaptive_scores"`
 	Routing          []map[string]any  `json:"routing"`
 	RoutingSince     int64             `json:"routing_since"`

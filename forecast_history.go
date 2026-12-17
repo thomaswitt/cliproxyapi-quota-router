@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS pool_forecasts (
  hour INTEGER NOT NULL, provider TEXT NOT NULL, at INTEGER NOT NULL,
  version TEXT NOT NULL, mix BLOB NOT NULL, accounts INTEGER NOT NULL,
  observed_seconds INTEGER NOT NULL, remaining REAL NOT NULL, rate REAL NOT NULL,
- next_reset INTEGER NOT NULL, empty_at INTEGER, oldest_age INTEGER NOT NULL,
+ next_reset INTEGER NOT NULL, empty_at INTEGER, oldest_age INTEGER NOT NULL, gap_end INTEGER,
  PRIMARY KEY(hour,provider)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS capacity_forecasts (
@@ -145,15 +145,19 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 		return err
 	}
 	for _, p := range readings {
-		var empty any
+		var empty, gapEnd any
 		if !p.empty.IsZero() {
 			empty = p.empty.Unix()
+			// A gap reaching the seven-day horizon has no known end.
+			if p.plan != nil && len(p.plan.Gaps) > 0 && p.plan.Gaps[0].End.Before(p.plan.End) {
+				gapEnd = p.plan.Gaps[0].End.Unix()
+			}
 		}
 		result, err := tx.Exec(`INSERT INTO pool_forecasts
-   (hour,provider,at,version,mix,accounts,observed_seconds,remaining,rate,next_reset,empty_at,oldest_age)
-   SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE ? > 0 OR EXISTS (SELECT 1 FROM usage_5m WHERE provider=?)
+   (hour,provider,at,version,mix,accounts,observed_seconds,remaining,rate,next_reset,empty_at,oldest_age,gap_end)
+   SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE ? > 0 OR EXISTS (SELECT 1 FROM usage_5m WHERE provider=?)
    ON CONFLICT(hour,provider) DO NOTHING`,
-			p.at.Unix()/3600, p.provider, p.at.Unix(), pluginVersion, p.mix[:], p.accounts, p.observed, p.remaining, p.rate, p.reset.Unix(), empty, p.oldest, p.rate, p.provider)
+			p.at.Unix()/3600, p.provider, p.at.Unix(), pluginVersion, p.mix[:], p.accounts, p.observed, p.remaining, p.rate, p.reset.Unix(), empty, p.oldest, gapEnd, p.rate, p.provider)
 		if err != nil {
 			return err
 		}
@@ -266,6 +270,9 @@ func (s *statisticsReport) readForecasts(ctx context.Context, tx *sql.Tx, edges 
 		s.ForecastScores = append(s.ForecastScores, f)
 	}
 	if err := scores.Err(); err != nil || !exists {
+		return err
+	}
+	if err := s.readOutages(ctx, tx, lo, hi, provider); err != nil {
 		return err
 	}
 	return s.readAdaptive(ctx, tx, lo, hi, provider)
