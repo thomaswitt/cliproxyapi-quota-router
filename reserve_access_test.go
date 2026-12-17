@@ -150,6 +150,37 @@ func TestReserveSessionAtomicClaim(t *testing.T) {
 	}
 }
 
+func TestReserveResponseCannotReopenAccount(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	r, m := reserveFixture(t, now, "15m")
+	reset := now.Add(week)
+	r.readings["a"].Current.Used = 80
+	if _, ok := r.interceptWithBinding("review", "a", "opus", m, now).(struct{}); !ok {
+		t.Fatal("review denied")
+	}
+	// Usage can arrive after the grant is revoked and the request has ended.
+	delete(r.grants, "a")
+	at := now.Add(time.Minute)
+	response := usageRecord{AuthID: "a", RequestedAt: at, ResponseHeaders: http.Header{
+		"anthropic-ratelimit-unified-7d-utilization": {"0.79"},
+		"anthropic-ratelimit-unified-7d-reset":       {fmt.Sprint(reset.Unix() - 1)},
+		"anthropic-ratelimit-unified-5h-utilization": {"0.15"},
+		"anthropic-ratelimit-unified-5h-reset":       {fmt.Sprint(now.Add(time.Hour).Unix())},
+	}}
+	r.recordUsage(response, at)
+	o := r.readings["a"]
+	if o.Current.Used != 80 || !o.Current.At.Equal(now) || o.FiveHour == nil || *o.FiveHour.Used != 15 {
+		t.Fatal("discarded five-hour data or changed the weekly reading", o)
+	}
+	if gate, _, _ := r.admission("a", bindingMetadata{}, at); gate != "limit" {
+		t.Fatal("a rounded header reopened the reserve")
+	}
+	r.record(t.Context(), "a", "manual", &quotaWindows{Weekly: &sample{79, reset, at}}, nil, at)
+	if gate, _, _ := r.admission("a", bindingMetadata{}, at); gate != "" {
+		t.Fatal("ignored a direct quota correction")
+	}
+}
+
 func TestReserveRefreshRevokedDuringWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		now := time.Now()

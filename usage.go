@@ -211,6 +211,13 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	}
 	if windows := responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now); windows.Weekly != nil || windows.FiveHour != nil {
 		o := r.readings[u.AuthID]
+		// Traffic and the quota endpoint can round differently. A reserve
+		// request must not reopen the same week for unmarked workers.
+		if prev, next := o.Current, windows.Weekly; prev != nil && next != nil && next.Used < prev.Used && sameWindow(prev.Reset, next.Reset, now) {
+			if gate, _ := decision(r.config.Accounts[u.AuthID], prev, now); gate == "limit" {
+				windows.Weekly = nil
+			}
+		}
 		applyQuotaWindows(&o, windows, "passive")
 		if o.Current != r.readings[u.AuthID].Current {
 			o.retryStep = 0

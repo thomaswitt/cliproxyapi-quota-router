@@ -620,7 +620,13 @@ def run(source, folder, serve):
                     else:
                         api(access, "POST", {"account_id": account, "mode": mode, **grant})
                     assert_quota_refusal(429, "weekly_quota_limit", token=other_client, **review)
-                    assert b"personal" in message(**review)
+                    # The quota service and the response headers can round
+                    # either way. A review must not reopen the reserve.
+                    Provider.samples["personal"] = 19
+                    try:
+                        assert b"personal" in message(**review)
+                    finally:
+                        Provider.samples["personal"] = 20
                     assert_quota_refusal(429, "weekly_quota_limit", claude_session=shared)
                     for value in ("unrecognized", "80%"):
                         assert_quota_refusal(
