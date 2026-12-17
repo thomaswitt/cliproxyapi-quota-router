@@ -50,7 +50,7 @@ func (w *quotaWaits) pruneQuotaWaits(now time.Time) {
 
 // Called with r.mu held. Release it for record and traffic headers. Abort if
 // the request or the selected account disappeared before admission.
-func (r *router) awaitQuota(requestID, id string, now time.Time) (checkedAt time.Time, abort bool) {
+func (r *router) awaitQuota(requestID, id string, meta bindingMetadata, now time.Time) (checkedAt time.Time, abort bool) {
 	// Each waiting callback occupies a host thread. Refuse excess work promptly.
 	if requestID == "" || id == "" || r.waiting >= 128 || !r.quotaPending(id, now) {
 		return now, false
@@ -90,7 +90,7 @@ func (r *router) awaitQuota(requestID, id string, now time.Time) (checkedAt time
 		if r.budgets[requestID].done != b.done || !r.config.Enabled || a.Disabled || (r.inventoryReady && !exists) {
 			return now, true
 		}
-		gate, _ := decision(r.config.Accounts[id], r.readings[id].Current, now)
+		gate, _, _ := r.admission(id, meta, now)
 		if gate != "unknown" || !now.Before(b.until) || !r.quotaPending(id, now) {
 			return now, false
 		}

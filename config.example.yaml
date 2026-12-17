@@ -13,4 +13,16 @@ plugins:
       # history_path: "~/.local/share/cliproxyapi/weekly-quota-router/history.db"
       # Check missing readings on startup and idle accounts every 45–75 minutes.
       auto_refresh: true
+      # Optional. Name a proxy key by its CLIProxyAPI caller scope (see README).
+      # Normal requests keep the standard limit, including on the same key.
+      # reserve_clients:
+      #   Claude: "<64 lowercase hex characters>"
+      # accounts:
+      #   example.json:
+      #     limit: 80
+      #     reserve_access:
+      #       client: Claude
+      #       keep: 5
+      #       until: "2026-12-17T22:15:00Z"
+      #       reset: "2026-12-21T10:00:00Z"
       accounts: {}

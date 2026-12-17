@@ -91,6 +91,7 @@ func (r *router) applySettings(s settings) {
 	now := time.Now()
 	r.starting = s.Enabled && !r.config.Enabled
 	r.notifyQuotaWaiters()
+	r.reconfigureGrants(s)
 	r.config = s
 	if startup != nil {
 		r.trends.states.startup = startup

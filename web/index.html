@@ -294,6 +294,7 @@
               placeholder="No reserve set"
           /></label>
           <p id="reserveHint" aria-live="polite"></p>
+          <small id="accessReset" class="warn" hidden>Changing this reserve ends the current access grant.</small>
           <small
             >Includes usage from other clients. Leave blank to remove the
             reserve.</small
@@ -301,6 +302,34 @@
           <div class="tools">
             <button id="cancel" type="button">Cancel</button>
             <button class="primary">Save</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="accessEditor" aria-labelledby="accessTitle">
+        <form id="accessForm">
+          <h2 id="accessTitle">Reserve access</h2>
+          <p id="accessAccount"></p>
+          <label>API key name<select id="accessClient"></select></label>
+          <div id="accessScope">
+            <small>Any worker using this key can opt in. Requests without the header keep their usual limit.</small>
+            <small><code>X-Override-Reserve: true</code> keeps the emergency reserve below.</small>
+            <small><code>X-Override-Reserve: 10%</code> keeps the higher of 10% and the emergency reserve.</small>
+          </div>
+          <label id="accessDuration">Duration
+            <select id="accessMode">
+              <option value="15m">15 minutes</option>
+              <option value="session">One session</option>
+              <option value="week">Until weekly reset</option>
+            </select>
+          </label>
+          <label id="accessFloor">Keep this percentage for emergencies
+            <input id="accessKeep" type="number" min="1" max="99" step="1" required />
+          </label>
+          <small id="accessHint" aria-live="polite"></small>
+          <p id="accessError" class="warn" role="alert" hidden></p>
+          <div class="tools">
+            <button id="cancelAccess" type="button">Cancel</button>
+            <button id="grantAccess" class="primary">Grant access</button>
           </div>
         </form>
       </dialog>

@@ -374,13 +374,13 @@ func TestWeeklyAdmission(t *testing.T) {
 	}{
 		{"unlimited", rule{}, nil, "", false}, {"zero", rule{Limit: ptr(0)}, fresh(0), "limit", false}, {"missing", rule{Limit: ptr(20)}, nil, "unknown", false},
 		{"below", rule{Limit: ptr(20)}, fresh(19.9), "", false}, {"exactly", rule{Limit: ptr(20)}, fresh(20), "limit", false},
-		{"same-week exception", rule{ptr(20), &reset}, fresh(92), "", true}, {"provider exhausted", rule{ptr(20), &reset}, fresh(100), "limit", true},
-		{"different window", rule{ptr(20), &later}, fresh(21), "limit", false},
-		{"same window override survives idle time", rule{ptr(20), &reset}, &sample{92, reset, now.Add(-sampleTTL)}, "", true},
+		{"same-week exception", rule{Limit: ptr(20), Until: &reset}, fresh(92), "", true}, {"provider exhausted", rule{Limit: ptr(20), Until: &reset}, fresh(100), "limit", true},
+		{"different window", rule{Limit: ptr(20), Until: &later}, fresh(21), "limit", false},
+		{"same window override survives idle time", rule{Limit: ptr(20), Until: &reset}, &sample{92, reset, now.Add(-sampleTTL)}, "", true},
 		{"last known 98 percent left", rule{Limit: ptr(80)}, &sample{2, reset, now.Add(-2 * time.Hour)}, "", false},
 		{"last known at reserve", rule{Limit: ptr(80)}, &sample{80, reset, now.Add(-2 * time.Hour)}, "limit", false},
 		{"future reading", rule{Limit: ptr(80)}, &sample{2, reset, now.Add(time.Second)}, "unknown", false},
-		{"reset needs confirmation", rule{ptr(20), &now}, &sample{3, now, now}, "unknown", false},
+		{"reset needs confirmation", rule{Limit: ptr(20), Until: &now}, &sample{3, now, now}, "unknown", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, override := decision(tc.p, tc.s, now)
@@ -411,7 +411,7 @@ func TestReserveAndExhaustedQuotaMessages(t *testing.T) {
 	}{
 		{rule{Limit: ptr(80)}, 80, "This connection has reached its weekly reserve."},
 		{rule{Limit: ptr(100)}, 100, "This connection has exhausted its weekly quota."},
-		{rule{ptr(80), &reset}, 100, "This connection has exhausted its weekly quota."},
+		{rule{Limit: ptr(80), Until: &reset}, 100, "This connection has exhausted its weekly quota."},
 	} {
 		r := newRouter()
 		r.config.Accounts = map[string]rule{"a": tc.policy}

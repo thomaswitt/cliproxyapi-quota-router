@@ -52,7 +52,36 @@ plugins:
 
 ## Using a reserve
 
-Click **Set reserve** or the existing reserve on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Use reserve this week** unlocks the rest of the allowance until the provider’s weekly reset. **Restore reserve** ends the override immediately.
+Click **Set reserve** or the existing reserve on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Release for all this week** unlocks the rest of the allowance for every client until the provider’s weekly reset. **Restore reserve** ends the override immediately.
+
+### Reserve access for individual requests (v0.6 preview)
+
+With CLIProxyAPI v8.1.31, register a name for the authenticated client key in the plugin's `reserve_clients` map. Its value is CLIProxyAPI's caller scope. For a standard client key already in Claude Code's user settings, this command prints only the scope.
+
+```sh
+python3 - <<'PY'
+import hashlib, json, pathlib
+env = json.loads((pathlib.Path.home() / ".claude/settings.json").read_text())["env"]
+key = env["ANTHROPIC_AUTH_TOKEN"].strip()
+assert key
+print(hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + key.encode()).hexdigest())
+PY
+```
+
+In the account card, choose **Reserve access…**, the client name, a duration and a whole percentage to keep for emergencies. Registration alone grants no access. Choose 15 minutes, until the weekly reset, or one session. The first marked host session to need the reserve within 15 minutes claims a single-session grant. It expires after one hour without another admitted reserve request. All dashboard grants end at reset, on restart or when the applicable reserve or client changes. **Revoke access** stops new admissions. Requests already in flight can finish.
+
+Set one of these values for the individual Claude Code process. Leave it out of global worker settings.
+
+```sh
+ANTHROPIC_CUSTOM_HEADERS='X-Override-Reserve: true'
+ANTHROPIC_CUSTOM_HEADERS='X-Override-Reserve: 10%'
+```
+
+With a regular 20% reserve and a 5% emergency floor, `true` lets the marked request use the reserve down to 5%. The second form keeps at least 10% when using the grant. Percentages can only narrow the exception. Missing, duplicate, malformed and false values leave normal routing in force. The plugin clears the header before upstream execution. Any process sharing the same API key can opt in deliberately. Use separate client keys when callers must be isolated.
+
+The exception requires a fresh weekly reading and respects confirmed exhaustion, pauses and five-hour blocks. Active requests and reporting delays can cause overshoot. Forecasts, routing advice and session restoration keep the ordinary reserve. With history enabled, SQLite counts reserve admissions by account, model and grant type in five-minute buckets. No header values or client keys are saved there.
+
+For automation, an account's optional `reserve_access` setting accepts `client`, `keep`, `until` and `reset`. Use ISO 8601 timestamps with a timezone. Set `reset` to the current weekly reset and `until` no later than that reset. This explicit file grant survives restarts until its deadline. Remove it or revoke it in the dashboard to end it early.
 
 Each connection shows the remaining five-hour and weekly allowances and when each window resets. The five-hour balance explains how an account can run out while it still has weekly quota. The reserve applies only to the weekly allowance.
 

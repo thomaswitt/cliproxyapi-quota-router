@@ -56,6 +56,7 @@ class Provider(BaseHTTPRequestHandler):
     entered = threading.Event()
     quota_entered = threading.Event()
     quota_release = threading.Event()
+    leaked_reserve_header = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -123,6 +124,8 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.path.startswith("/v1/messages"):
             return self.send_error(404)
+        if "X-Override-Reserve" in self.headers:
+            self.leaked_reserve_header.set()
         token = self.headers.get("Authorization", "").removeprefix(
             "Bearer "
         ) or self.headers.get("x-api-key", "")
@@ -368,6 +371,8 @@ def run(source, folder, serve):
     url = "http://127.0.0.1:" + str(port)
     admin = secrets.token_urlsafe(24)
     client = secrets.token_urlsafe(24)
+    other_client = secrets.token_urlsafe(24)
+    client_scope = hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + client.encode()).hexdigest()
     history = folder / "history.sqlite"
     cfg = {
         "config-version": 8,
@@ -376,7 +381,7 @@ def run(source, folder, serve):
             "port": port,
             "kv-store": {"path": str(folder / "kv.db")},
         },
-        "access": {"api-keys": [client]},
+        "access": {"api-keys": [client, other_client]},
         "management": {"secret-key": admin, "disable-control-panel": True},
         "requests": {"proxy-url": f"http://127.0.0.1:{broken_proxy.getsockname()[1]}"},
         "routing": {
@@ -394,6 +399,7 @@ def run(source, folder, serve):
                     "enabled": True,
                     "auto_refresh": False,
                     "history_path": str(history),
+                    "reserve_clients": {"Claude": client_scope},
                     "accounts": {
                         "personal.json": {"limit": 20},
                         "engineering.json": {"limit": 80},
@@ -443,12 +449,16 @@ def run(source, folder, serve):
     def status():
         return {r["id"]: r for r in overview()["accounts"]}
 
-    def message(stream=False, model=MODEL, session=None, *, claude_session=None):
+    def message(
+        stream=False, model=MODEL, session=None, *, claude_session=None, token=client, opt_in=None
+    ):
         headers = (
             {"X-Claude-Code-Session-Id": claude_session}
             if claude_session
             else {"X-Session-ID": session or secrets.token_hex(16)}
         )
+        if opt_in:
+            headers["X-Override-Reserve"] = opt_in
         return api(
             "/v1/messages",
             "POST",
@@ -458,7 +468,7 @@ def run(source, folder, serve):
                 "stream": stream,
                 "messages": [{"role": "user", "content": "fixture"}],
             },
-            client,
+            token,
             {"anthropic-version": "2023-06-01", **headers},
         )[0]
 
@@ -530,11 +540,11 @@ def run(source, folder, serve):
             == Provider.five_hour_reset
         )
 
-    def assert_quota_refusal(code, reason):
+    def assert_quota_refusal(code, reason, **options):
         hits = Provider.hits.copy()
         for stream in (False, True):
             try:
-                message(stream)
+                message(stream, **options)
             except HTTPError as error:
                 with error:
                     assert error.code == code, error.code
@@ -590,6 +600,53 @@ def run(source, folder, serve):
             eventually(lambda: status()["personal.json"]["gate"] == "limit")
             assert_quota_refusal(429, "weekly_quota_limit")
             print("PASS: shared quota recovery for 15 callers and HTTP retry hints.", flush=True)
+
+            if official:
+                # Only one Claude account is installed, exactly at its reserve.
+                # The review and ordinary workers share both key and session ID.
+                access = MANAGEMENT + "/reserve-access"
+                account = "personal.json"
+                shared = "fixture-reserve-review"
+                review = {"opt_in": "true", "claude_session": shared}
+                assert overview()["reserve_clients"] == ["Claude"]
+                assert_quota_refusal(429, "weekly_quota_limit", **review)
+                for mode in ("15m", "session", "until"):
+                    grant = {"client": "Claude", "keep": 5}
+                    if mode == "until":
+                        grant["reset"] = datetime.fromtimestamp(Provider.reset, UTC).isoformat()
+                        grant["until"] = datetime.fromtimestamp(int(time.time()) + 900, UTC).isoformat()
+                        rule({"limit": 20, "reserve_access": grant})
+                        eventually(lambda: status()[account].get("reserve_access"))
+                    else:
+                        api(access, "POST", {"account_id": account, "mode": mode, **grant})
+                    assert_quota_refusal(429, "weekly_quota_limit", token=other_client, **review)
+                    assert b"personal" in message(**review)
+                    assert_quota_refusal(429, "weekly_quota_limit", claude_session=shared)
+                    for value in ("unrecognized", "80%"):
+                        assert_quota_refusal(
+                            429, "weekly_quota_limit", claude_session=shared, opt_in=value
+                        )
+                    if mode == "session":
+                        assert_quota_refusal(
+                            429, "weekly_quota_limit", opt_in="true", claude_session="fixture-other"
+                        )
+                    Provider.release.set()
+                    try:
+                        assert b"personal" in message(stream=True, claude_session=shared, opt_in="10%")
+                    finally:
+                        Provider.release.clear()
+                        Provider.entered.clear()
+                    row = status()[account]
+                    assert row["gate"] == "limit" and not row["override"]
+                    assert row["reserve_access"]["admissions"] == 2
+                    if mode == "until":
+                        rule({"limit": 20})
+                        eventually(lambda: not status()[account].get("reserve_access"))
+                    else:
+                        api(access, "POST", {"account_id": account, "mode": "revoke"})
+                    assert_quota_refusal(429, "weekly_quota_limit", **review)
+                assert not Provider.leaked_reserve_header.is_set()
+                print("PASS: scoped reserve access, session isolation and revocation.", flush=True)
 
             stop(p)
             (auth / "personal.json").unlink()

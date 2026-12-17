@@ -519,6 +519,92 @@ test("a new release needs a reading under five minutes old, but an existing one 
   assert.equal(restore.disabled, false);
 });
 
+test("the reserve dialog describes both opt-ins for a shared API key", () => {
+  const html = readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /X-Override-Reserve: true<\/code> keeps the emergency reserve/);
+  assert.match(html, /X-Override-Reserve: 10%<\/code> keeps the higher of 10% and the emergency reserve/);
+});
+
+function reserveDashboard() {
+  const writes = [], clients = ["Review", "OPS"];
+  const { ui, elements } = createDashboard(async (path, options) => {
+    assert.equal(path, "/v0/management/plugins/weekly-quota-router/reserve-access");
+    assert.equal(options.method, "POST");
+    const body = JSON.parse(options.body);
+    writes.push(body);
+    if (body.client === "OPS") return new Response("Refresh quota first", { status: 400 });
+    return Response.json({ ok: true });
+  });
+  const a = connection("account", 1, {
+    policy: { limit: 80 }, sample: { used: 81, reset, at }, fresh: true,
+  });
+  ui.account = a;
+  ui.clients = clients;
+  vm.runInContext(`Date.now = () => ${now}; rows = [account]; snapshot.reserve_clients = clients`, ui);
+  elements.accessEditor = {
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  };
+  return { ui, elements, a, writes, submit: () => elements.accessForm.onsubmit({ preventDefault() {} }) };
+}
+
+test("reserve access defaults to one named key, validates the floor and never edits the shared reserve", async () => {
+  const { ui, elements, a, writes, submit } = reserveDashboard();
+  assert.match(ui.reserveAction(a, now, []).textContent, /all this week/);
+  const action = ui.reserveAction(a, now);
+  assert.equal(action.textContent, "Reserve access…");
+  await action.onclick();
+  assert.equal(elements.accessEditor.open, true);
+  assert.equal(elements.accessClient.value, "Review");
+  assert.equal(elements.accessScope.hidden, false);
+  assert.equal(elements.accessMode.value, "15m");
+  assert.equal(elements.accessKeep.value, "5");
+  for (const value of [0, 1.5, 19, 20, NaN]) {
+    elements.accessKeep.valueAsNumber = value;
+    await submit();
+    assert.equal(elements.accessError.hidden, false);
+  }
+  assert.deepEqual(writes, []);
+  elements.accessKeep.valueAsNumber = 5;
+  elements.accessMode.value = "session";
+  elements.accessMode.onchange();
+  assert.match(elements.accessHint.textContent, /15 minutes.*1 hour/);
+  await submit();
+  assert.deepEqual(writes, [{ account_id: a.id, client: "Review", mode: "session", keep: 5 }]);
+  assert.equal(elements.accessEditor.open, false);
+  assert.deepEqual(a.policy, { limit: 80 });
+  a.fresh = false;
+  a.reserve_access = { client: "Review", mode: "session", keep: 5, until: reset, claimed: false };
+  assert.match(ui.accessSummary(a.reserve_access), /Next session.*Review.*5%.*2026-12-/);
+  assert.equal(ui.clientAccess(a, Date.parse(reset)), null);
+  const revoke = ui.reserveAction(a, now);
+  assert.equal(revoke.textContent, "Revoke access");
+  await revoke.onclick();
+  assert.deepEqual(writes[1], { account_id: a.id, mode: "revoke" });
+});
+
+test("the reserve dialog surfaces errors, warns about global release and blocks stale changes", async () => {
+  const { ui, elements, a, writes, submit } = reserveDashboard();
+  await ui.reserveAction(a, now).onclick();
+  elements.accessClient.value = "OPS";
+  elements.accessClient.onchange();
+  assert.equal(elements.accessScope.hidden, false);
+  elements.accessKeep.valueAsNumber = 5;
+  await submit();
+  assert.equal(elements.accessError.textContent, "Refresh quota first");
+  assert.equal(elements.accessEditor.open, true);
+  elements.accessClient.selectedIndex = 2;
+  elements.accessClient.onchange();
+  assert.equal(elements.accessKeep.disabled, true);
+  assert.equal(elements.accessScope.hidden, true);
+  assert.match(elements.grantAccess.textContent, /all this week/);
+  assert.match(elements.accessHint.textContent, /Every client.*entire reserve/);
+  a.fresh = false;
+  await submit();
+  assert.match(elements.accessError.textContent, /expired/);
+  assert.equal(writes.length, 1);
+});
+
 test("weekly card warnings follow shared cutoffs and show the recent individual pace only on hover", () => {
   const sample = { at, reset, used: 78 };
   const weekly = { at, reset, rate: 4, limit_at: "2026-12-10T12:30:00Z" };
@@ -923,6 +1009,38 @@ async function configurationDashboard(config, routing = new Response(null, { sta
   await ui.load();
   return { ui, elements, state };
 }
+
+test("configured grants can be revoked while stale and concurrent edits are preserved", async () => {
+  const grant = { client: "Review", keep: 5, until: reset, reset };
+  const policy = { limit: 80, reserve_access: grant };
+  const a = connection("review", 1, { policy, fresh: false });
+  const { ui, state } = await configurationDashboard({ accounts: { review: policy } });
+  const revoke = ui.reserveAction(a, now);
+  assert.equal(revoke.textContent, "Revoke access");
+  for (const changed of [{ keep: 6 }, { client: "other" }, { reset: at }, { until: at }]) {
+    state.config.accounts.review = { ...policy, reserve_access: { ...grant, ...changed } };
+    await revoke.onclick();
+    assert.equal(state.writes.length, 0);
+  }
+  state.config.accounts.review = { ...policy, reserve_access: { ...grant, reset: new Date(reset).toISOString() } };
+  await revoke.onclick();
+  assert.deepEqual(state.config.accounts.review, { limit: 80 });
+});
+
+test("only explicit All clients persists a shared release through the weekly reset", async () => {
+  const policy = { limit: 80 };
+  const a = connection("review", 1, { policy, fresh: true, sample: { used: 81, reset, at } });
+  const { ui, elements, state } = await configurationDashboard({ accounts: { review: policy } });
+  ui.account = a;
+  vm.runInContext(`Date.now = () => ${now}; rows = [account]; snapshot.reserve_clients = ["Review"]`, ui);
+  elements.accessEditor = { showModal() {}, close() {} };
+  await ui.reserveAction(a, now).onclick();
+  assert.deepEqual(state.writes, []);
+  elements.accessClient.selectedIndex = 1;
+  elements.accessClient.onchange();
+  await elements.accessForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(state.config.accounts.review, { limit: 80, override_until: reset });
+});
 
 test("Claude advice flags only differing host settings including implicit defaults", () => {
   const recommended = { "session-affinity": true, "session-affinity-rebind-on": "quota" };

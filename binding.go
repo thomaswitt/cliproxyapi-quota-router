@@ -10,17 +10,18 @@ import (
 // These are the selector's actual routing dimensions, before any upstream
 // model aliasing. Keep only the digest beyond the interceptor call.
 type bindingMetadata struct {
-	ID       string `json:"selected_auth_id"`
-	Provider string `json:"session_affinity_provider"`
-	Model    string `json:"session_affinity_model"`
-	Scope    string `json:"caller_scope"`
-	Session  string `json:"canonical_session_id"`
-	Pin      string `json:"pinned_auth_id"`
-	Prefix   string `json:"lcp_affinity_session_id"`
-	Count    bool   `json:"_count_tokens_operation"`
-	Failover bool   `json:"cross_account_failover"`
-	Bound    *bool  `json:"local_affinity_bound"`
-	Restored bool   `json:"local_affinity_restored"`
+	reserveKeep int
+	ID          string `json:"selected_auth_id"`
+	Provider    string `json:"session_affinity_provider"`
+	Model       string `json:"session_affinity_model"`
+	Scope       string `json:"caller_scope"`
+	Session     string `json:"canonical_session_id"`
+	Pin         string `json:"pinned_auth_id"`
+	Prefix      string `json:"lcp_affinity_session_id"`
+	Count       bool   `json:"_count_tokens_operation"`
+	Failover    bool   `json:"cross_account_failover"`
+	Bound       *bool  `json:"local_affinity_bound"`
+	Restored    bool   `json:"local_affinity_restored"`
 }
 
 func (m bindingMetadata) key() [32]byte {

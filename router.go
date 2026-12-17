@@ -18,26 +18,28 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.6.0-pre6"
+const pluginVersion = "0.6.0-pre7"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
 type rule struct {
-	Limit *float64   `json:"limit" yaml:"limit"`
-	Until *time.Time `json:"override_until,omitempty" yaml:"override_until"`
+	Limit  *float64       `json:"limit" yaml:"limit"`
+	Until  *time.Time     `json:"override_until,omitempty" yaml:"override_until"`
+	Access *reserveAccess `json:"reserve_access,omitempty" yaml:"reserve_access"`
 }
 type settings struct {
-	Enabled                  bool            `yaml:"enabled"`
-	Accounts                 map[string]rule `yaml:"accounts"`
-	HistoryPath              string          `yaml:"history_path"`
-	HistoryEnabled           bool            `yaml:"history_enabled"`
-	ClaudeRouting            bool            `yaml:"claude_routing"`
-	CodexRouting             bool            `yaml:"codex_routing"`
-	RoutingSupported         bool            `yaml:"-"`
-	BindingOutcomesSupported bool            `yaml:"-"`
-	BindingRestoreStart      int64           `yaml:"-"`
-	NativeRestore            bool            `yaml:"-"`
-	AutoRefresh              bool            `yaml:"auto_refresh"`
+	Enabled                  bool              `yaml:"enabled"`
+	Accounts                 map[string]rule   `yaml:"accounts"`
+	ReserveClients           map[string]string `yaml:"reserve_clients"`
+	HistoryPath              string            `yaml:"history_path"`
+	HistoryEnabled           bool              `yaml:"history_enabled"`
+	ClaudeRouting            bool              `yaml:"claude_routing"`
+	CodexRouting             bool              `yaml:"codex_routing"`
+	RoutingSupported         bool              `yaml:"-"`
+	BindingOutcomesSupported bool              `yaml:"-"`
+	BindingRestoreStart      int64             `yaml:"-"`
+	NativeRestore            bool              `yaml:"-"`
+	AutoRefresh              bool              `yaml:"auto_refresh"`
 }
 
 func parseSettings(raw []byte) (settings, error) {
@@ -50,6 +52,7 @@ func parseSettings(raw []byte) (settings, error) {
 		return s, err
 	}
 	s.HistoryPath = path
+	maps.DeleteFunc(s.ReserveClients, invalidReserveClient)
 	for id, r := range s.Accounts {
 		if strings.TrimSpace(id) == "" || (r.Limit != nil && (math.IsNaN(*r.Limit) || *r.Limit < 0 || *r.Limit > 100)) {
 			return s, errors.New("Weekly limit must be between 0 and 100")
@@ -107,6 +110,7 @@ type row struct {
 	account
 	observation
 	Policy        rule            `json:"policy"`
+	Access        *reserveGrant   `json:"reserve_access,omitempty"`
 	Active        map[string]int  `json:"active"`
 	Usage         usageStats      `json:"usage"`
 	Last          *hit            `json:"last,omitempty"`
@@ -123,6 +127,7 @@ type router struct {
 	lifecycle       sync.Mutex
 	bindingIO       sync.Mutex
 	config          settings
+	grants          map[string]*reserveGrant
 	inventory       map[string]account
 	readings        map[string]observation
 	active          map[string]attempt
@@ -582,6 +587,11 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 		all.add(running.chartModel, 1)
 	}
 	r.inventory = inventory
+	for id, g := range r.grants {
+		if a, ok := inventory[id]; !g.Until.After(now) || (g.Mode != "until" && (!ok || a.Disabled)) {
+			delete(r.grants, id)
+		}
+	}
 	for _, a := range inventory {
 		r.recoverQuotaState(a, now)
 		// OAuth renewal belongs to the host. A newer login makes a failed
@@ -659,15 +669,16 @@ func (r *router) intercept(requestID, id, model string, now time.Time) any {
 func (r *router) interceptWithBinding(requestID, id, model string, meta bindingMetadata, now time.Time) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if gate, _ := decision(r.config.Accounts[id], r.readings[id].Current, now); gate == "unknown" {
+	gate, override, grant := r.admission(id, meta, now)
+	if gate == "unknown" {
 		var abort bool
-		now, abort = r.awaitQuota(requestID, id, now)
+		now, abort = r.awaitQuota(requestID, id, meta, now)
 		if abort {
 			return quotaRejection("unknown", false, 5)
 		}
+		gate, override, grant = r.admission(id, meta, now)
 	}
 	policy := r.config.Accounts[id]
-	gate, override := decision(policy, r.readings[id].Current, now)
 	if gate == "unknown" {
 		// Missing information is not a release or a committed rebind.
 		r.setAttempt(requestID, attempt{}, now)
@@ -680,6 +691,11 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 		r.saveBinding(previous.binding, false)
 	}
 	if gate == "" {
+		if grant != nil {
+			grant.record(meta, now)
+			a := r.inventory[id]
+			r.routeEvent(now, a.Provider, accountKey(a), model, "", "reserve_access", grant.Mode)
+		}
 		next := attempt{ID: id, Model: model, binding: point}
 		if meta.Failover {
 			next.failover = "unknown"
@@ -735,6 +751,10 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 	rows := make([]row, 0, len(r.inventory))
 	for id, a := range r.inventory {
 		rr := r.forecastRowLocked(a, now)
+		if grant := r.reserveGrant(id, now); grant != nil {
+			copy := *grant
+			rr.Access = &copy
+		}
 		rr.Active = map[string]int{}
 		if !r.config.AutoRefresh || a.Disabled {
 			rr.NextAutoRefresh = time.Time{}
@@ -776,6 +796,7 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 	plans := r.trends.capacity(rows, now)
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
+		"reserve_clients": r.reserveNames(),
 		"settings": map[string]bool{
 			"history_enabled":            r.config.HistoryEnabled,
 			"auto_refresh":               r.config.AutoRefresh,
@@ -931,6 +952,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 			RequestID, Model, RequestedModel string
 			Metadata                         bindingMetadata
 			CallerScope                      string
+			Headers                          http.Header
 		}
 		if err := decode(raw, &req); err != nil {
 			return nil, err
@@ -941,7 +963,17 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 		if req.Metadata.Scope == "" {
 			req.Metadata.Scope = req.CallerScope
 		}
-		return r.interceptWithBinding(req.RequestID, req.Metadata.ID, req.Model, req.Metadata, time.Now()), nil
+		keep, present := reserveRequest(req.Headers)
+		if req.CallerScope != "" && req.Metadata.Scope == req.CallerScope {
+			req.Metadata.reserveKeep = keep
+		}
+		reply := r.interceptWithBinding(req.RequestID, req.Metadata.ID, req.Model, req.Metadata, time.Now())
+		if present {
+			if _, allowed := reply.(struct{}); allowed {
+				return map[string]any{"ClearHeaders": []string{reserveHeader}}, nil
+			}
+		}
+		return reply, nil
 	case "request.complete":
 		var req struct {
 			RequestID, Outcome string

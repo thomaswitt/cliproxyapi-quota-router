@@ -737,9 +737,20 @@ dialog {
 dialog::backdrop {
   background: #0009;
 }
-#editForm > * + * {
+dialog form > * + * {
   margin-top: 14px;
 }
+dialog label {
+  display: block;
+}
+#accessAccount,
+.reserveControls small {
+  overflow-wrap: anywhere;
+}
+#accessAccount {
+  color: var(--muted);
+}
+#accessForm select,
 label input {
   display: block;
   margin-top: 6px;

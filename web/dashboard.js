@@ -68,6 +68,8 @@ async function request(path, options) {
       byId("refresh").hidden = true;
       byId("login").hidden = false;
     }
+    if (res.status === 400 && path === api + "/reserve-access")
+      throw new Error(await res.text());
     throw new Error(
       [409, 412].includes(res.status)
         ? "Another edit was saved. Refresh and try again."
@@ -955,17 +957,96 @@ function freshReading(sample, now) {
   return at <= now && now < at + 5 * minute && now < Date.parse(sample.reset);
 }
 
-function reserveAction(a, now) {
+function clientAccess(a, now) {
+  if (Date.parse(a.reserve_access?.until) > now) return a.reserve_access;
+  if (Date.parse(a.policy.reserve_access?.until) > now)
+    return { ...a.policy.reserve_access, mode: "until" };
+  return null;
+}
+
+function accessSummary(grant) {
+  const scope = grant.mode === "session" ? (grant.claimed ? "One session" : "Next session") : "API key";
+  return scope + " · " + grant.client + " · Keep " + pct(grant.keep) + " · Until " + date(grant.until);
+}
+
+function reserveAction(a, now, clients = snapshot.reserve_clients) {
+  const access = clientAccess(a, now);
+  if (access) {
+    const revoke = button("Revoke access", () => access.mode === "until"
+      ? save(a, { limit: a.policy.limit })
+      : saveAccess(a, { mode: "revoke" }), "warn");
+    revoke.setAttribute("aria-label", "Revoke reserve access for " + access.client + " on " + label(a));
+    return revoke;
+  }
   const granted = a.override || (!a.fresh && Date.parse(a.policy.override_until) > now);
+  const scoped = !granted && clients?.length && a.policy.limit > 0 && a.policy.limit < 100;
   const canGrant = (when) => a.fresh && freshReading(a.sample, when);
-  const action = button(granted ? "Restore reserve" : "Use reserve this week", async () => {
+  const text = granted ? "Restore reserve" : scoped ? "Reserve access…" : "Release for all this week";
+  const action = button(text, async () => {
     // A background tab can retain an enabled button after the reading expires.
     if (!granted && !canGrant(Date.now())) throw new Error("Refresh quota before using the reserve.");
+    if (scoped) return openAccessEditor(a, clients);
     await save(a, { ...a.policy, override_until: granted ? null : a.sample.reset });
   }, "action");
-  action.disabled = !granted && !canGrant(now);
+  action.disabled = !granted && (a.disabled || !canGrant(now));
   return action;
 }
+
+function openAccessEditor(a, clients) {
+  const dialog = byId("accessEditor"), client = byId("accessClient"),
+    mode = byId("accessMode"), keep = byId("accessKeep"), submit = byId("grantAccess"),
+    hint = byId("accessHint"), error = byId("accessError");
+  byId("accessAccount").textContent = label(a) + " · Reserve " + pct(complement(a.policy.limit));
+  const allClients = el("option", "All clients");
+  allClients.value = "";
+  client.replaceChildren(...clients.map(name => Object.assign(el("option", name), { value: name })), allClients);
+  client.value = clients[0];
+  mode.value = "15m";
+  keep.value = "5";
+  error.hidden = true;
+  function update() {
+    const all = client.selectedIndex === clients.length;
+    byId("accessScope").hidden = byId("accessDuration").hidden = byId("accessFloor").hidden = keep.disabled = all;
+    submit.textContent = all ? "Release for all this week" : "Grant access";
+    submit.className = all ? "warn" : "primary";
+    hint.className = all ? "warn" : "";
+    hint.textContent = all
+      ? "Every client can use the entire reserve until " + date(a.sample.reset) + "."
+      : (mode.value === "session" ? "The first session to use the reserve within 15 minutes claims access. It expires after 1 hour idle. " : "") +
+        "Access ends on weekly reset, restart or policy change.";
+    error.hidden = true;
+  }
+  client.onchange = mode.onchange = update;
+  keep.oninput = () => { error.hidden = true; };
+  update();
+  byId("accessForm").onsubmit = async (event) => {
+    event.preventDefault();
+    if (writing) return;
+    const current = rows.find(row => row.id === a.id);
+    try {
+      if (!current?.fresh || !freshReading(current.sample, Date.now()) ||
+          Math.abs(Date.parse(a.sample.reset) - Date.parse(current.sample.reset)) > 1000 ||
+          !equalRule(current.policy, a.policy) || current.disabled || current.override || clientAccess(current, Date.now()))
+        throw new Error("Account changed or reading expired. Refresh quota and try again.");
+      if (client.selectedIndex === clients.length) {
+        await save(a, { limit: a.policy.limit, override_until: a.sample.reset });
+      } else {
+        const floor = keep.valueAsNumber;
+        if (!Number.isInteger(floor) || floor < 1 || floor >= complement(a.policy.limit) || floor >= complement(current.sample.used))
+          throw new Error("Keep a whole percentage of at least 1% and less than both the reserve and remaining quota.");
+        if (!snapshot.reserve_clients?.includes(client.value))
+          throw new Error("API key changed. Refresh and try again.");
+        await saveAccess(a, { client: client.value, mode: mode.value, keep: floor });
+      }
+      dialog.close();
+    } catch (e) {
+      error.textContent = e.message;
+      error.hidden = false;
+    }
+  };
+  dialog.showModal();
+}
+byId("cancelAccess").onclick = () => byId("accessEditor").close();
 
 async function refreshQuotas(scope) {
   const res = await request(api + "/refresh", {
@@ -1121,11 +1202,16 @@ function draw() {
       controls.append(action);
       if (action.disabled && !a.disabled && a.gate !== "unknown" && !a.refreshing)
         action.title = "Refresh quota before using the reserve.";
-      if (a.override)
+      const access = clientAccess(a, now);
+      if (access) {
+        const summary = el("small", accessSummary(access), "warn");
+        if (access.admissions != null) summary.title = number.format(access.admissions) + " reserve requests admitted";
+        controls.append(summary);
+      } else if (a.override)
         controls.append(
           el(
             "small",
-            "Full quota until " + date(a.policy.override_until),
+            "All clients · Full quota until " + date(a.policy.override_until),
             "ok",
           ),
         );
@@ -1439,6 +1525,7 @@ async function load(afterSave = false) {
 async function openEditor(a) {
   edit = a;
   byId("editName").textContent = label(a);
+  byId("accessReset").hidden = !clientAccess(a, Date.now());
   byId("limit").value =
     a.policy.limit == null ? "" : complement(a.policy.limit);
   updateReserveHint();
@@ -1466,12 +1553,16 @@ function updateReserveHint() {
 }
 byId("limit").oninput = updateReserveHint;
 function equalRule(a, b) {
+  const x = a?.reserve_access, y = b?.reserve_access;
   return (
     (a?.limit ?? null) === (b?.limit ?? null) &&
-    +new Date(a?.override_until || 0) === +new Date(b?.override_until || 0)
+    +new Date(a?.override_until || 0) === +new Date(b?.override_until || 0) &&
+    x?.client === y?.client && x?.keep === y?.keep &&
+    +new Date(x?.until || 0) === +new Date(y?.until || 0) &&
+    +new Date(x?.reset || 0) === +new Date(y?.reset || 0)
   );
 }
-async function saveConfig(update, message) {
+async function writeDashboard(write, message) {
   if (writing) throw new Error("Another change is saving. Please try again.");
   writing = true;
   // Discard any status poll that began before this edit.
@@ -1479,6 +1570,24 @@ async function saveConfig(update, message) {
   for (const name of Object.keys(settingDefaults))
     byId(name).setAttribute("aria-disabled", "true");
   try {
+    await write();
+    notify(message);
+  } finally {
+    await load(true);
+    writing = false;
+    for (const name of Object.keys(settingDefaults))
+      byId(name).setAttribute("aria-disabled", "false");
+  }
+}
+function saveAccess(a, grant) {
+  return writeDashboard(() => request(api + "/reserve-access", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ account_id: a.id, ...grant }),
+  }), (grant.mode === "revoke" ? "Reserve access revoked for " : "Reserve access granted to " + grant.client + " on ") + label(a));
+}
+function saveConfig(update, message) {
+  return writeDashboard(async () => {
     const res = await request(configPath),
       cfg = await res.json(),
       etag = res.headers.get("ETag");
@@ -1489,13 +1598,7 @@ async function saveConfig(update, message) {
       headers: { "Content-Type": "application/json", "If-Match": etag },
       body: JSON.stringify(cfg),
     });
-    notify(message);
-  } finally {
-    await load(true);
-    writing = false;
-    for (const name of Object.keys(settingDefaults))
-      byId(name).setAttribute("aria-disabled", "false");
-  }
+  }, message);
 }
 for (const name of Object.keys(settingDefaults)) {
   const control = byId(name);
@@ -1541,6 +1644,7 @@ byId("editForm").onsubmit = (e) => {
         ? edit.policy.limit
         : complement(reserve);
   }
+  if (limit === edit.policy.limit) return byId("editor").close();
   save(edit, { limit, override_until: edit.policy.override_until }).catch(
     (e) => {
       byId("editor").close();
