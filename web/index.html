@@ -224,6 +224,17 @@
                 <small><b>Sustainable pace</b> estimates how much of the current demand each schedule can sustain for 7 days without a weekly quota gap. A value above 100% means there is room for more usage. We round the pace down and the required reduction up to 0.1 percentage points. The first gap uses your current pace and local time.</small>
               </details>
             </section>
+            <section id="statsEquivalent" class="statsChart" hidden>
+              <h3 id="statsEquivalentTitle">Claude plan value at API rates</h3>
+              <div id="statsEquivalentRows" class="statsScroll"></div>
+              <small id="statsEquivalentNote"></small>
+              <details>
+                <summary>How the estimate works</summary>
+                <small>Each account contributes at most one continuous sample per weekly allowance, with a known plan, at least 20 percentage points of consumption and complete pricing. Only full five-minute buckets inside that interval count. The estimate divides their API cost by the fraction of the allowance consumed.</small>
+                <small>Median and range need three qualifying account-weeks per tier. Model shares use the combined API cost of those samples at the dashboard’s offline rates. All models count even with a model filter.</small>
+                <small>Usage outside the proxy can lower the estimate. Rounding and timing can move it in either direction. This is a comparison with API prices. It has no effect on billing, plan weights, routing or forecasts.</small>
+              </details>
+            </section>
             <section id="statsQuota">
               <h3>Weekly quota remaining</h3>
               <div id="statsQuotaRows"></div>

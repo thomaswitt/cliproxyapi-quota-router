@@ -145,6 +145,7 @@ type statisticsReport struct {
 	CacheHealthSince int64             `json:"cache_health_since"`
 	QuotaSummary     []quotaSummary    `json:"quota_summary"`
 	PlanLifetimes    []planLifetime    `json:"plan_lifetimes"`
+	PlanEquivalents  []planEquivalent  `json:"plan_equivalents"`
 	PoolHistory      []forecastSample  `json:"pool_history"`
 	ForecastScores   []forecastScore   `json:"forecast_scores"`
 	AdaptiveScores   []adaptiveScore   `json:"adaptive_scores"`
@@ -478,6 +479,12 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	var legacy bool
 	if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_5m') WHERE name='unitemized')").Scan(&legacy); err != nil {
 		return nil, err
+	}
+	if !legacy {
+		report.PlanEquivalents, err = readPlanEquivalents(ctx, tx, q, labels)
+		if err != nil {
+			return nil, err
+		}
 	}
 	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
 	if err != nil {

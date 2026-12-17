@@ -652,3 +652,63 @@ test("Claude cache health compares matched pause groups and separates no data fr
   await report.refresh();
   assert.equal(elements.statsCacheHealth.hidden, true);
 });
+
+function equivalentSample(points = 40) {
+  return {
+    provider: "claude", account: "A", plan: "Max 20x", weight: 20, delta_points: points,
+    usage: [
+      { provider: "claude", model: "claude-opus-5-5", input_tokens: 75000000 },
+      { provider: "claude", model: "claude-sonnet-5-5", output_tokens: 10000000 },
+    ],
+  };
+}
+
+test("weekly plan equivalent uses the entire model mix, medians and offline USD rates", () => {
+  const { ui } = setup();
+  // $300 input plus $100 output consumed 40 points. External usage can reduce this estimate.
+  const samples = [80, 20, 40].map(equivalentSample);
+  const [tier] = ui.planEquivalents(samples);
+  assert.equal(tier.n, 3);
+  assert.equal(tier.median, 1000);
+  assert.equal(tier.min, 500);
+  assert.equal(tier.max, 2000);
+  assert.deepEqual(Array.from(tier.mix, pair => Array.from(pair)), [["claude-opus-5-5", .75], ["claude-sonnet-5-5", .25]]);
+  assert.equal(ui.planEquivalents([...samples, equivalentSample(80)])[0].median, 750);
+});
+
+test("incomplete or unpriced models invalidate the entire week, and small cohorts stay private", () => {
+  const { ui } = setup();
+  const valid = equivalentSample();
+  const invalid = [{ model: "new-unpriced" }, { missing_tokens: 1 }, { unitemized: 1 }, { provider: "codex" },
+    { input_tokens: 0 }].map(patch => ({ ...valid, usage: [...valid.usage, { ...valid.usage[0], ...patch }] }));
+  const [tier, team] = ui.planEquivalents([valid, ...invalid, equivalentSample(19.99), valid,
+    { ...valid, plan: "Team", weight: 5 }]);
+  assert.equal(tier.n, 2);
+  assert.equal(tier.median, undefined);
+  assert.equal(tier.mix, undefined);
+  assert.equal(team.name, "Team 5x");
+  assert.equal(team.n, 1);
+});
+
+test("plan value shows progress, keeps all models under filters and hides unavailable history", async () => {
+  const data = {
+    enabled: true, available: true, usage: [base], quota: [], timing: [],
+    accounts: { A: "claude" }, models: [base.model], plan_equivalents: [equivalentSample()],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const row = () => elements.statsEquivalentRows.children[0].children[1].children[0].children;
+  await report.refresh();
+  assert.equal(elements.statsEquivalent.hidden, false);
+  assert.equal(row()[1].textContent, "1 / 3");
+  assert.equal(row()[2].textContent, "—");
+  data.plan_equivalents.push(equivalentSample(), equivalentSample());
+  elements.statsModel.onchange({ target: { value: base.model } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(row()[2].textContent, "$1,000.00");
+  assert.equal(row()[4].children[1].textContent, "sonnet-5-5 25%");
+  assert.match(elements.statsEquivalentNote.textContent, /All Claude models/);
+  data.plan_equivalents = null;
+  await report.refresh();
+  assert.equal(elements.statsEquivalent.hidden, true);
+});

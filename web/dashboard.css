@@ -1163,6 +1163,18 @@ label input {
   margin-top: 5px;
 }
 #statsAdaptiveRows table { margin-block: 10px; }
+#statsEquivalentRows td:last-child { white-space: normal; max-width: 24rem; }
+#statsEquivalentRows td span { display: inline-block; margin-left: 10px; }
+#statsEquivalentNote { display: block; margin-top: 6px; }
+@media (max-width: 640px) {
+  .statsStack thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  .statsStack :is(tbody, tr, td, th) { display: block; }
+  .statsStack tbody th { padding: 8px 0 4px; font-weight: 650; }
+  .statsStack tbody td { border: 0; padding: 3px 0; white-space: normal; }
+  .statsStack td[data-label]::before { content: attr(data-label); float: left; color: var(--muted); margin-right: 8px; }
+  .statsStack td::after { content: ""; display: block; clear: both; }
+  .statsStack td[colspan] { text-align: left; color: var(--muted); }
+}
 #statsPlans table { font-variant-numeric: tabular-nums; table-layout: fixed; }
 #statsPlans thead th.planSchedule {
   color: var(--ink);

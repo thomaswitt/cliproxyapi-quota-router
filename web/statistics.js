@@ -168,6 +168,46 @@ function statisticsPlans(history, accounts, projection, now) {
   return { plans, projection: p };
 }
 
+function planLabel(name, weight) {
+  return name === "Team" ? "Team " + weight + "x" : name;
+}
+
+// Keep the full set of model costs together. Every model contributes to the
+// same observed quota delta, even when the user filters the usage table.
+function planEquivalents(samples, plans = []) {
+  const tiers = new Map();
+  function tier(name, weight) {
+    const key = name + "/" + weight;
+    if (!tiers.has(key)) tiers.set(key, { name, weight, costs: [], models: new Map() });
+    return tiers.get(key);
+  }
+  for (const { name, weight } of plans) {
+    if (name && weight > 0) tier(name, weight);
+  }
+  for (const sample of samples) {
+    const { provider, plan, weight, delta_points, usage } = sample;
+    if (provider !== "claude" || !plan || !(weight > 0)) continue;
+    const t = tier(plan, weight);
+    if (!(delta_points >= 20 && delta_points <= 100) || !usage?.length) continue;
+    const costs = usage.map(r => r.provider === provider && !r.missing_tokens && !r.unitemized ? estimateUSD(r) : null);
+    if (costs.some(c => !Number.isFinite(c) || c <= 0)) continue;
+    t.costs.push(costs.reduce((sum, c) => sum + c, 0) * 100 / delta_points);
+    for (const [i, { model }] of usage.entries()) {
+      t.models.set(model, (t.models.get(model) || 0) + costs[i]);
+    }
+  }
+  return [...tiers.values()].sort((a, b) => b.weight - a.weight || a.name.localeCompare(b.name)).map(t => {
+    const { name, weight, costs, models } = t;
+    const n = costs.length, result = { name: planLabel(name, weight), n };
+    if (n < 3) return result;
+    costs.sort((a, b) => a - b);
+    const total = [...models.values()].reduce((sum, c) => sum + c, 0);
+    const mix = [...models].sort((a, b) => b[1] - a[1]).map(([model, cost]) => [model, cost / total]);
+    const median = (costs[Math.floor((n - 1) / 2)] + costs[Math.floor(n / 2)]) / 2;
+    return { ...result, median, min: costs[0], max: costs[n - 1], mix };
+  });
+}
+
 const usageReport = (() => {
   const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
   const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -353,6 +393,17 @@ const usageReport = (() => {
     ]);
   }
 
+  // On narrow screens the short comparison tables stack each row vertically.
+  function stackLabels(table, header, body) {
+    table.classList.add("statsStack");
+    for (const row of body.children) {
+      for (let i = 1; i < row.children.length; i++) {
+        const cell = row.children[i];
+        if (!(cell.colSpan > 1)) cell.setAttribute("data-label", header.children[i].textContent);
+      }
+    }
+  }
+
   function cacheHealth({ usage, edges, cache_health, cache_health_since }) {
     const section = byId("statsCacheHealth");
     section.hidden = !usage.some(row => row.provider === "claude");
@@ -392,6 +443,7 @@ const usageReport = (() => {
           el("td", fmt(row.written_tokens)), el("td", fmt(row.large_tokens)));
       }
     }
+    stackLabels(table, header, body);
     container.append(table);
   }
 
@@ -543,6 +595,7 @@ const usageReport = (() => {
         row.append(el("th", label), el("td", points(scenario.unused)), el("td", points(scenario.unmet)),
           el("td", duration > 0 ? (duration < 60 ? "<1m" : timeUntil(duration * 1000, 0)) : "None"));
       }
+      stackLabels(table, header, body);
       list.append(table);
     }
     byId("statsReset").hidden = !list.children.length;
@@ -654,7 +707,7 @@ const usageReport = (() => {
       const body = table.createTBody();
       for (const t of plans) {
         const tr = body.insertRow();
-        const name = t.name === "Team" ? "Team " + t.weight + "x" : t.name;
+        const name = planLabel(t.name, t.weight);
         const observed = t.windows ? hours(t.seconds / t.windows / 3600) : "—";
         const avg = el("td", observed);
         if (t.windows) avg.append(el("small", " (n=" + fmt(t.windows) + ")"));
@@ -673,6 +726,44 @@ const usageReport = (() => {
         list.append(el("small", "No measured time to 100% for these dates and accounts."));
     }
     section.hidden = !list.children.length;
+  }
+
+  function planValue({ plan_equivalents, plan_lifetimes, filters, accounts, usage }, live) {
+    const panel = byId("statsEquivalent");
+    panel.hidden = true;
+    if (!plan_equivalents || (filters.provider && filters.provider !== "claude") ||
+        (filters.account && accounts?.[filters.account] !== "claude")) return;
+    const known = (plan_lifetimes || []).filter(r => r.provider === "claude")
+      .map(r => ({ name: r.plan, weight: r.weight }));
+    for (const a of live?.accounts || []) {
+      if (a.provider === "claude" && a.plan && !a.disabled && (!filters.account || filters.account === label(a))) known.push(a.plan);
+    }
+    const tiers = planEquivalents(plan_equivalents, known);
+    if (!tiers.length && !usage.some(r => r.provider === "claude")) return;
+    panel.hidden = false;
+    const list = byId("statsEquivalentRows");
+    list.replaceChildren();
+    byId("statsEquivalentNote").textContent = "All Claude models · " + (tiers.length ?
+      "Estimates appear after 3 qualifying account-weeks per plan." : "Waiting for a known plan and continuous quota readings.");
+    if (!tiers.length) return;
+    const table = el("table");
+    table.setAttribute("aria-labelledby", "statsEquivalentTitle");
+    const header = table.createTHead().insertRow();
+    for (const name of ["Plan", "Account-weeks", "Median / week", "Range", "Model mix by API cost"]) header.append(el("th", name));
+    const body = table.createTBody();
+    for (const t of tiers) {
+      const row = body.insertRow(), mix = el("td");
+      for (const [model, fraction] of t.mix || []) {
+        const entry = el("span", model.replace(/^claude-/, "") + " " + (fraction < .0001 ? "<0.01%" : pct(fraction * 100)));
+        entry.title = model;
+        mix.append(entry);
+      }
+      if (!t.mix) mix.textContent = "—";
+      row.append(el("th", t.name), el("td", fmt(t.n) + (t.n < 3 ? " / 3" : "")),
+        el("td", t.mix ? amount(t.median) : "—"), el("td", t.mix ? amount(t.min) + " – " + amount(t.max) : "—"), mix);
+    }
+    stackLabels(table, header, body);
+    list.append(table);
   }
 
   function adaptiveShare(v) {
@@ -860,6 +951,7 @@ const usageReport = (() => {
     bindingEvents(report);
     routing(report);
     planLifetime(report, live);
+    planValue(report, live);
     availability(report);
     resetComparison(report, live);
     forecasts(report);

@@ -771,6 +771,8 @@ def run(source, folder, serve):
         report = json.loads(api(MANAGEMENT + "/statistics", "POST", report_range)[0])
         assert report["available"] and report["enabled"] and report["through"]
         assert report["quota"] and report["timing"]
+        assert report["cache_health_since"] and isinstance(report["cache_health"], list)
+        assert report["plan_equivalents"] == []
         for field in ("success", "failed", "total_tokens", "cache_read_tokens"):
             assert sum(r[field] for r in report["usage"]) == sum(r[field] for r in stored)
         assert all(r["slot"] in (0, 1) for r in report["usage"])
@@ -912,9 +914,12 @@ def run(source, folder, serve):
             assert sum(item["added"] for item in plan["resets"]) == 60
             assert abs(plan["sustainable_per_day"] - 60 / 7) < 1e-8
             assert plan["unmet"] > 0 and plan["gaps"]
-            assert "workweek" not in plan
+            assert not {"workweek", "reset_first", "gap_free_factor"}.intersection(plan)
             comparison = json.loads(api(MANAGEMENT + "/status?workweek=Asia%2FKolkata")[0])["capacity"]["claude"]
             weekdays = comparison["workweek"]
+            assert 0 < comparison["gap_free_factor"] < 1
+            assert weekdays["gap_free_factor"] >= comparison["gap_free_factor"] - 1e-8
+            assert comparison["reset_first"]["gap_seconds"] > 0
             assert abs(weekdays["demand_per_day"] - comparison["demand_per_day"] * 5 / 7) < 1e-8
             assert abs(sum(gap["unmet"] for gap in weekdays["gaps"]) - weekdays["unmet"]) < 1e-8
             snapshot = overview()
@@ -1103,6 +1108,11 @@ def run(source, folder, serve):
             "paused data was backfilled"
         )
         eventually(lambda: any(r["session_switches"] > 0 for r in stored_team_usage()))
+        hour = int(time.time()) // 3600 * 3600
+        raw, _ = api(MANAGEMENT + "/statistics", "POST", {"edges": [hour - 3600, hour, hour + 3600]})
+        assert b"quota-failover" not in raw
+        assert any(row["switched"] and not row["idle"] and row["eligible"] and row["written_tokens"] > 0
+                   for row in json.loads(raw)["cache_health"])
         # The only Sonnet response since restart happened during the pause.
         assert (
             sum(r["success"] for r in stored_team_usage() if r["model"] == SONNET) == 1

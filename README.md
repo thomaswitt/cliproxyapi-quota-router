@@ -162,6 +162,10 @@ The weekday heatmap shows when requests arrive. Timing histograms and costs foll
 
 **Sustainable pace** (v0.6 preview) scales each schedule uniformly until all demand fits between weekly resets. It includes even brief interruptions. A value of 75% means cutting current demand by 25% would avoid projected gaps. A value above 100% indicates headroom. The long-run daily allowance remains a separate average across complete weeks.
 
+**Claude plan value at API rates** (v0.6 preview) estimates the API cost of consuming a full weekly allowance. It uses the same offline prices as the usage table. Each account-week contributes at most one continuous interval of at least 20 percentage points of consumption. Only complete five-minute buckets inside that interval count. The model filter never narrows the sample. For example, $400 of observed API-priced work over 40 points estimates $1,000 for a full week.
+
+Statistics shows the median, range and model shares by estimated API cost after three qualifying account-weeks per tier. An unknown price invalidates the entire sample. Quota spent outside this proxy can lower the estimate. Rounding and timing can bias it in either direction. Billing, routing, plan weights and the forecast are unaffected.
+
 **Extra plans** gives alternatives for the whole provider, independent of the historical dates, account and model filters. Each schedule simulates existing reserves and resets, including weekend resets. Each extra plan starts full, has no reserve and serves only unmet demand. The estimate divides all unmet demand by one plan's share of the original pool and rounds up once. It uses approximate tier weights and excludes five-hour limits. A dash means there is no estimate.
 
 **Availability** counts time in each observed quota state within recording intervals. It stops at gaps and expires a state after 75 minutes. Unused weekly quota is an estimate based on the last reading within 75 minutes before a reset, after the reserve in effect then. Hover over the estimate to see the age of that reading.
