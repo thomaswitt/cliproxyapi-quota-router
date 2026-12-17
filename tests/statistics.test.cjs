@@ -676,18 +676,27 @@ test("weekly plan equivalent uses the entire model mix, medians and offline USD 
   assert.equal(ui.planEquivalents([...samples, equivalentSample(80)])[0].median, 750);
 });
 
-test("incomplete or unpriced models invalidate the entire week, and small cohorts stay private", () => {
+test("only qualifying account-weeks contribute to early estimates and ranges", () => {
   const { ui } = setup();
   const valid = equivalentSample();
   const invalid = [{ model: "new-unpriced" }, { missing_tokens: 1 }, { unitemized: 1 }, { provider: "codex" },
     { input_tokens: 0 }].map(patch => ({ ...valid, usage: [...valid.usage, { ...valid.usage[0], ...patch }] }));
-  const [tier, team] = ui.planEquivalents([valid, ...invalid, equivalentSample(19.99), valid,
+  const [empty] = ui.planEquivalents([...invalid, equivalentSample(19.99)]);
+  assert.equal(empty.n, 0);
+  assert.equal(empty.median, undefined);
+  assert.equal(empty.mix, undefined);
+  const [tier, team] = ui.planEquivalents([valid, ...invalid, equivalentSample(19.99), equivalentSample(80),
     { ...valid, plan: "Team", weight: 5 }]);
   assert.equal(tier.n, 2);
-  assert.equal(tier.median, undefined);
-  assert.equal(tier.mix, undefined);
+  assert.equal(tier.median, 750);
+  assert.equal(tier.min, 500);
+  assert.equal(tier.max, 1000);
   assert.equal(team.name, "Team 5x");
   assert.equal(team.n, 1);
+  assert.equal(team.median, 1000);
+  assert.equal(team.min, undefined);
+  assert.equal(team.max, undefined);
+  assert.deepEqual(Array.from(team.mix, pair => Array.from(pair)), [["claude-opus-5-5", .75], ["claude-sonnet-5-5", .25]]);
 });
 
 test("plan value uses the last 90 days even when the selected dates have no usage or different plan lifetimes", async () => {
@@ -707,7 +716,7 @@ test("plan value uses the last 90 days even when the selected dates have no usag
   assert.equal(elements.statsUsage.hidden, true);
   assert.equal(elements.statsEquivalent.hidden, false);
   assert.match(elements.statsEquivalentNote.textContent, /Last 90 days/);
-  const expected = [["Max 20x", "1 / 3"], ["Team 5x", "0 / 3"]];
+  const expected = [["Max 20x", "1"], ["Team 5x", "0"]];
   assert.deepEqual(progress(), expected);
   data.plan_lifetimes.push({ provider: "claude", plan: "Pro", weight: 1, windows: 1, total_seconds: 3600 });
   elements.statsRange.onclick({ target: { closest: () => ({ value: "7", getAttribute() {} }) } });
@@ -717,14 +726,17 @@ test("plan value uses the last 90 days even when the selected dates have no usag
   data.plan_equivalents = [];
   elements.statsAccount.onchange({ target: { value: "B" } });
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(progress(), [["Team 5x", "0 / 3"]]);
+  assert.deepEqual(progress(), [["Team 5x", "0"]]);
+  const empty = elements.statsEquivalentRows.children[0].children[1].children[0].children;
+  assert.deepEqual(empty.slice(2).map(cell => cell.textContent), ["—", "—", "—"]);
+  assert.equal(empty[2].children.length, 0);
   assert.match(elements.statsEquivalentNote.textContent, /Last 90 days/);
   elements.statsProvider.onchange({ target: { value: "codex" } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(elements.statsEquivalent.hidden, true);
 });
 
-test("plan value shows progress, keeps all models under filters and hides unavailable history", async () => {
+test("plan value shows the first estimate, adds a range at two and drops Preliminary at three", async () => {
   const data = {
     enabled: true, available: true, usage: [base], quota: [], timing: [],
     accounts: { A: "claude" }, models: [base.model], plan_equivalents: [equivalentSample()],
@@ -734,12 +746,26 @@ test("plan value shows progress, keeps all models under filters and hides unavai
   const row = () => elements.statsEquivalentRows.children[0].children[1].children[0].children;
   await report.refresh();
   assert.equal(elements.statsEquivalent.hidden, false);
-  assert.equal(row()[1].textContent, "1 / 3");
-  assert.equal(row()[2].textContent, "—");
-  data.plan_equivalents.push(equivalentSample(), equivalentSample());
+  assert.equal(row()[1].textContent, "1");
+  assert.equal(row()[2].textContent, "$1,000.00");
+  assert.equal(row()[2].children[0].className, "preliminary");
+  assert.equal(row()[2].children[0].textContent, "Preliminary");
+  assert.equal(row()[3].textContent, "—");
+  assert.equal(row()[4].children[1].textContent, "sonnet-5-5 25%");
+  data.plan_equivalents.push(equivalentSample(80));
   elements.statsModel.onchange({ target: { value: base.model } });
   await new Promise(resolve => setImmediate(resolve));
+  assert.equal(row()[1].textContent, "2");
+  assert.equal(row()[2].textContent, "$750.00");
+  assert.equal(row()[2].children[0].textContent, "Preliminary");
+  assert.equal(row()[3].textContent, "$500.00 – $1,000.00");
+  assert.equal(row()[4].children[1].textContent, "sonnet-5-5 25%");
+  data.plan_equivalents.push(equivalentSample(20));
+  await report.refresh();
+  assert.equal(row()[1].textContent, "3");
   assert.equal(row()[2].textContent, "$1,000.00");
+  assert.equal(row()[2].children.length, 0);
+  assert.equal(row()[3].textContent, "$500.00 – $2,000.00");
   assert.equal(row()[4].children[1].textContent, "sonnet-5-5 25%");
   assert.match(elements.statsEquivalentNote.textContent, /All Claude models/);
   data.plan_equivalents = null;

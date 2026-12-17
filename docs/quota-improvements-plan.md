@@ -101,8 +101,9 @@ missing prices, ambiguous model totals, uncovered time or missing token data.
 Use all models and the same offline `web/pricing.js` rates as Statistics.
 
 Divide estimated API cost by the observed fraction of a weekly allowance.
-Show the median, range, sample count and model mix for tiers with at least
-three qualifying account-weeks. Show progress otherwise. Usage outside the
+Use the last 90 days across all models. Show the sample count, weekly median
+and model mix from the first qualifying account-week per tier. Show the range
+from the second and mark estimates preliminary until the third. Usage outside the
 proxy can bias the estimate down. Rounding and timing can bias it either way.
 Keep this estimate out of billing, tier weights, routing and the forecast.
 

@@ -166,7 +166,7 @@ The weekday heatmap shows when requests arrive. Timing histograms and costs foll
 
 Each account-week contributes at most one continuous interval of at least 20 percentage points of consumption. Only complete five-minute buckets inside that interval count. Recording gaps shorter than one second are tolerated to allow plugin hot reloads. Longer gaps, missing token counts, dropped reports, missing execution IDs, plan changes and weekly resets still separate intervals.
 
-Statistics shows the median, range and model shares by estimated API cost after three qualifying account-weeks per tier. An unknown price invalidates the entire sample. Quota spent outside this proxy can lower the estimate. Rounding and timing can bias it in either direction. Billing, routing, plan weights and the forecast are unaffected.
+Statistics shows the weekly median and model shares by estimated API cost from the first qualifying account-week per tier. The second adds the range. A **Preliminary** badge stays visible until the third. An unknown price invalidates the entire sample. Quota spent outside this proxy can lower the estimate. Rounding and timing can bias it in either direction. Billing, routing, plan weights and the forecast are unaffected.
 
 **Extra plans** gives alternatives for the whole provider, independent of the historical dates, account and model filters. Each schedule simulates existing reserves and resets, including weekend resets. Each extra plan starts full, has no reserve and serves only unmet demand. The estimate divides all unmet demand by one plan's share of the original pool and rounds up once. It uses approximate tier weights and excludes five-hour limits. A dash means there is no estimate.
 

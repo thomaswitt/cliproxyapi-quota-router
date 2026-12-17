@@ -1165,6 +1165,14 @@ label input {
 #statsAdaptiveRows table { margin-block: 10px; }
 #statsEquivalentRows td:last-child { white-space: normal; max-width: 24rem; }
 #statsEquivalentRows td span { display: inline-block; margin-left: 10px; }
+#statsEquivalentRows .preliminary {
+  color: var(--amber);
+  background: #f2bc7121;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+}
 #statsEquivalentNote { display: block; margin-top: 6px; }
 @media (max-width: 640px) {
   .statsStack thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }

@@ -199,12 +199,16 @@ function planEquivalents(samples, plans = []) {
   return [...tiers.values()].sort((a, b) => b.weight - a.weight || a.name.localeCompare(b.name)).map(t => {
     const { name, weight, costs, models } = t;
     const n = costs.length, result = { name: planLabel(name, weight), n };
-    if (n < 3) return result;
+    if (!n) return result;
     costs.sort((a, b) => a - b);
     const total = [...models.values()].reduce((sum, c) => sum + c, 0);
     const mix = [...models].sort((a, b) => b[1] - a[1]).map(([model, cost]) => [model, cost / total]);
     const median = (costs[Math.floor((n - 1) / 2)] + costs[Math.floor(n / 2)]) / 2;
-    return { ...result, median, min: costs[0], max: costs[n - 1], mix };
+    if (n > 1) {
+      result.min = costs[0];
+      result.max = costs[n - 1];
+    }
+    return { ...result, median, mix };
   });
 }
 
@@ -742,8 +746,8 @@ const usageReport = (() => {
     panel.hidden = false;
     const list = byId("statsEquivalentRows");
     list.replaceChildren();
-    byId("statsEquivalentNote").textContent = "Last 90 days · All Claude models · " + (tiers.length ?
-      "Estimates need 3 qualifying account-weeks per plan." : "Waiting for a known plan and continuous quota readings.");
+    byId("statsEquivalentNote").textContent = "Last 90 days · All Claude models · " +
+      (tiers.some(t => t.n) ? "Estimated API cost for a full weekly allowance." : "Waiting for a qualifying account-week.");
     if (!tiers.length) return;
     const table = el("table");
     table.setAttribute("aria-labelledby", "statsEquivalentTitle");
@@ -758,8 +762,10 @@ const usageReport = (() => {
         mix.append(entry);
       }
       if (!t.mix) mix.textContent = "—";
-      row.append(el("th", t.name), el("td", fmt(t.n) + (t.n < 3 ? " / 3" : "")),
-        el("td", t.mix ? amount(t.median) : "—"), el("td", t.mix ? amount(t.min) + " – " + amount(t.max) : "—"), mix);
+      const weekly = el("td", t.n ? amount(t.median) : "—");
+      if (t.n > 0 && t.n < 3) weekly.append(el("span", "Preliminary", "preliminary"));
+      row.append(el("th", t.name), el("td", fmt(t.n)), weekly,
+        el("td", t.n > 1 ? amount(t.min) + " – " + amount(t.max) : "—"), mix);
     }
     stackLabels(table, header, body);
     list.append(table);
