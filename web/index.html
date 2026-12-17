@@ -318,7 +318,7 @@
         <form id="accessForm">
           <h2 id="accessTitle">Reserve access</h2>
           <p id="accessAccount"></p>
-          <label>API key name<select id="accessClient"></select></label>
+          <label id="accessTarget">API key name<select id="accessClient"></select></label>
           <div id="accessScope">
             <small>Any worker using this key can opt in. Requests without the header keep their usual limit.</small>
             <small><code>X-Override-Reserve: true</code> keeps the emergency reserve below.</small>
@@ -335,6 +335,7 @@
             <input id="accessKeep" type="number" min="1" max="99" step="1" required />
           </label>
           <small id="accessHint" aria-live="polite"></small>
+          <div id="accessPreview" role="status" aria-live="polite"></div>
           <p id="accessError" class="warn" role="alert" hidden></p>
           <div class="tools">
             <button id="cancelAccess" type="button">Cancel</button>

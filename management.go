@@ -29,6 +29,7 @@ func managementRegistration() any {
 			{"Method": "POST", "Path": management + "/statistics"},
 			{"Method": "POST", "Path": management + "/refresh"},
 			{"Method": "POST", "Path": management + "/reserve-access"},
+			{"Method": "POST", "Path": management + "/reserve-preview"},
 		},
 	}
 }
@@ -84,6 +85,14 @@ func (r *router) management(raw []byte) (any, error) {
 		}
 		b, err := json.Marshal(report)
 		return webResponse(200, "application/json", b), err
+	}
+	if q.Method == "POST" && q.Path == "/v0/management"+management+"/reserve-preview" {
+		var input reservePreviewRequest
+		if json.Unmarshal(q.Body, &input) != nil || !input.valid() {
+			return webResponse(http.StatusBadRequest, "text/plain", []byte("Invalid reserve preview")), nil
+		}
+		b, err := json.Marshal(r.previewReserve(input, time.Now()))
+		return webResponse(http.StatusOK, "application/json", b), err
 	}
 	if q.Method == "POST" && q.Path == "/v0/management"+management+"/reserve-access" {
 		if err := r.changeReserveAccess(q.Body, time.Now()); err != nil {

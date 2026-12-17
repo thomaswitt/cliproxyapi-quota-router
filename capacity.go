@@ -481,6 +481,9 @@ func (p *capacityPlan) project(members []capacityMember, rate func(time.Time) fl
 	tick := p.Start.Add(time.Hour)
 	for at := p.Start; at.Before(p.End); {
 		until := at.Truncate(time.Hour).Add(time.Hour)
+		if p.End.Before(until) {
+			until = p.End
+		}
 		if tick.Before(until) {
 			until = tick
 		}

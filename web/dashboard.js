@@ -981,15 +981,69 @@ function reserveAction(a, now, clients = snapshot.reserve_clients) {
   const granted = a.override || (!a.fresh && Date.parse(a.policy.override_until) > now);
   const scoped = !granted && clients?.length && a.policy.limit > 0 && a.policy.limit < 100;
   const canGrant = (when) => a.fresh && freshReading(a.sample, when);
-  const text = granted ? "Restore reserve" : scoped ? "Reserve access…" : "Release for all this week";
+  const text = granted ? "Restore reserve" : scoped ? "Reserve access…" : "Release for all this week…";
   const action = button(text, async () => {
     // A background tab can retain an enabled button after the reading expires.
     if (!granted && !canGrant(Date.now())) throw new Error("Refresh quota before using the reserve.");
-    if (scoped) return openAccessEditor(a, clients);
-    await save(a, { ...a.policy, override_until: granted ? null : a.sample.reset });
+    if (!granted) return openAccessEditor(a, scoped ? clients : []);
+    await save(a, { ...a.policy, override_until: null });
   }, "action");
   action.disabled = !granted && (a.disabled || !canGrant(now));
   return action;
+}
+
+function coverageTime(seconds) {
+  if (seconds <= 0) return "0m";
+  if (seconds < 60) return "<1m";
+  const minutes = Math.round(seconds / 60);
+  return minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h " + twoDigits(minutes % 60) + "m";
+}
+
+async function previewReserve(a, mode, keep) {
+  // A slow response for a previous choice can only update its detached node.
+  const result = el("div");
+  byId("accessPreview").replaceChildren(result);
+  if (a.sample.used >= 100 || a.policy.limit === 0) {
+    result.append(el("small", a.sample.used >= 100 ? "No weekly quota left to release."
+      : "Paused accounts are outside the pool forecast."));
+    return;
+  }
+  if (mode !== "all" && (!Number.isInteger(keep) || keep < 1 ||
+      keep >= complement(Math.max(a.policy.limit, a.sample.used)))) {
+    result.append(el("small", "Choose a valid emergency reserve to preview coverage."));
+    return;
+  }
+  result.append(el("small", "Estimating coverage…"));
+  let preview;
+  try {
+    const res = await request(api + "/reserve-preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ account_id: a.id, mode, keep }),
+    });
+    preview = await res.json();
+  } catch {
+    result.replaceChildren(el("small", "Could not load coverage preview.", "warn"));
+    return;
+  }
+  if (!preview) {
+    result.replaceChildren(el("small", "No pool forecast for this account yet."));
+    return;
+  }
+  const { next_reset, added_seconds, gap_seconds } = preview;
+  const times = el("div", undefined, "releaseTimes");
+  function metric(label, value, tone) {
+    const item = el("div");
+    item.append(el("small", label), el("strong", coverageTime(value), tone));
+    times.append(item);
+  }
+  metric("Added coverage", added_seconds, added_seconds ? "ok" : "");
+  metric("Remaining gap", gap_seconds, gap_seconds ? "warn" : "ok");
+  const scope = mode === "all" ? "" : mode === "session"
+    ? " Assumes one continuous marked session carries all demand."
+    : " Assumes all requests use the full grant.";
+  result.replaceChildren(el("small", "Next pool reset · " + date(next_reset)), times,
+    el("small", "Weekly quota estimate only." + scope));
 }
 
 function openAccessEditor(a, clients) {
@@ -1000,12 +1054,13 @@ function openAccessEditor(a, clients) {
   const allClients = el("option", "All clients");
   allClients.value = "";
   client.replaceChildren(...clients.map(name => Object.assign(el("option", name), { value: name })), allClients);
-  client.value = clients[0];
+  client.value = clients[0] || "";
+  byId("accessTarget").hidden = !clients.length;
   mode.value = "15m";
   keep.value = "5";
   error.hidden = true;
   function update() {
-    const all = client.selectedIndex === clients.length;
+    const all = !clients.length || client.selectedIndex === clients.length;
     byId("accessScope").hidden = byId("accessDuration").hidden = byId("accessFloor").hidden = keep.disabled = all;
     submit.textContent = all ? "Release for all this week" : "Grant access";
     submit.className = all ? "warn" : "primary";
@@ -1015,10 +1070,9 @@ function openAccessEditor(a, clients) {
       : (mode.value === "session" ? "The first session to use the reserve within 15 minutes claims access. It expires after 1 hour idle. " : "") +
         "Access ends on weekly reset, restart or policy change.";
     error.hidden = true;
+    return previewReserve(a, all ? "all" : mode.value, all ? 0 : keep.valueAsNumber);
   }
-  client.onchange = mode.onchange = update;
-  keep.oninput = () => { error.hidden = true; };
-  update();
+  client.onchange = mode.onchange = keep.oninput = update;
   byId("accessForm").onsubmit = async (event) => {
     event.preventDefault();
     if (writing) return;
@@ -1028,7 +1082,7 @@ function openAccessEditor(a, clients) {
           Math.abs(Date.parse(a.sample.reset) - Date.parse(current.sample.reset)) > 1000 ||
           !equalRule(current.policy, a.policy) || current.disabled || current.override || clientAccess(current, Date.now()))
         throw new Error("Account changed or reading expired. Refresh quota and try again.");
-      if (client.selectedIndex === clients.length) {
+      if (!clients.length || client.selectedIndex === clients.length) {
         await save(a, { limit: a.policy.limit, override_until: a.sample.reset });
       } else {
         const floor = keep.valueAsNumber;
@@ -1044,7 +1098,9 @@ function openAccessEditor(a, clients) {
       error.hidden = false;
     }
   };
+  const preview = update();
   dialog.showModal();
+  return preview;
 }
 byId("cancelAccess").onclick = () => byId("accessEditor").close();
 

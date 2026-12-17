@@ -526,8 +526,12 @@ test("the reserve dialog describes both opt-ins for a shared API key", () => {
 });
 
 function reserveDashboard() {
-  const writes = [], clients = ["Review", "OPS"];
+  const writes = [], previews = [], clients = ["Review", "OPS"];
   const { ui, elements } = createDashboard(async (path, options) => {
+    if (path.endsWith("/reserve-preview")) {
+      previews.push(JSON.parse(options.body));
+      return Response.json({ next_reset: reset, added_seconds: 900, gap_seconds: 9900 });
+    }
     assert.equal(path, "/v0/management/plugins/weekly-quota-router/reserve-access");
     assert.equal(options.method, "POST");
     const body = JSON.parse(options.body);
@@ -545,8 +549,58 @@ function reserveDashboard() {
     showModal() { this.open = true; },
     close() { this.open = false; },
   };
-  return { ui, elements, a, writes, submit: () => elements.accessForm.onsubmit({ preventDefault() {} }) };
+  elements.accessKeep = { valueAsNumber: 5 };
+  return { ui, elements, a, writes, previews, submit: () => elements.accessForm.onsubmit({ preventDefault() {} }) };
 }
+
+test("release without registered clients previews the next pool gap before offering to save", async () => {
+  const { ui, elements, a, writes, previews } = reserveDashboard();
+  await ui.reserveAction(a, now, []).onclick();
+  assert.equal(elements.accessEditor.open, true);
+  assert.equal(elements.accessTarget.hidden, true);
+  assert.equal(elements.accessScope.hidden, true);
+  assert.equal(elements.accessKeep.disabled, true);
+  assert.deepEqual(previews, [{ account_id: a.id, mode: "all", keep: 0 }]);
+  assert.deepEqual(writes, []);
+  const [resetLine, times, note] = elements.accessPreview.children[0].children;
+  assert.equal(resetLine.textContent, "Next pool reset · " + ui.date(reset));
+  assert.equal(times.children[0].children[1].textContent, "15m");
+  assert.equal(times.children[1].children[1].textContent, "2h 45m");
+  assert.equal(note.textContent, "Weekly quota estimate only.");
+});
+
+test("scoped preview tracks changes to the floor, duration and audience without a grant", async () => {
+  const { ui, a, elements, writes, previews } = reserveDashboard();
+  await ui.reserveAction(a, now).onclick();
+  assert.deepEqual(previews[0], { account_id: a.id, mode: "15m", keep: 5 });
+  elements.accessKeep.valueAsNumber = 10;
+  await elements.accessKeep.oninput();
+  assert.equal(previews[1].keep, 10);
+  elements.accessMode.value = "session";
+  await elements.accessMode.onchange();
+  assert.equal(previews[2].mode, "session");
+  assert.match(elements.accessPreview.children[0].children[2].textContent, /one continuous marked session/);
+  elements.accessClient.selectedIndex = 2;
+  await elements.accessClient.onchange();
+  assert.deepEqual(previews[3], { account_id: a.id, mode: "all", keep: 0 });
+  assert.deepEqual(writes, []);
+});
+
+test("late reserve previews cannot overwrite the latest result or invent missing forecasts", async () => {
+  let release;
+  const delay = new Promise((resolve) => { release = resolve; });
+  const { ui, elements } = createDashboard(async (_, options) => {
+    if (JSON.parse(options.body).mode === "all") return Response.json(null);
+    await delay;
+    return Response.json({ next_reset: reset, added_seconds: 900, gap_seconds: 0 });
+  });
+  const a = connection("review", 1, { policy: { limit: 80 }, sample: { used: 81 } });
+  const first = ui.previewReserve(a, "15m", 5);
+  await ui.previewReserve(a, "all", 0);
+  release();
+  await first;
+  assert.match(elements.accessPreview.children[0].children[0].textContent, /No pool forecast/);
+});
 
 test("reserve access defaults to one named key, validates the floor and never edits the shared reserve", async () => {
   const { ui, elements, a, writes, submit } = reserveDashboard();
