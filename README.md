@@ -58,7 +58,15 @@ Each connection shows the remaining five-hour and weekly allowances and when eac
 
 The dashboard uses quota headers from ordinary Claude and Codex responses when available. Click the refresh icon to check one account or use the button at the top to check the selected provider or all accounts.
 
-**Automatic quota checks** are on by default, including after an upgrade. Each enabled Claude and Codex account with no reading gets a check after startup. The next check is scheduled independently for each account 45–75 minutes after a check or an updated weekly reading from traffic. Checks continue with the dashboard closed. A provider's longer `Retry-After` takes precedence. Set `auto_refresh: false` for manual checks and normal traffic only.
+**Claude OAuth renewal.** CLIProxyAPI needs HTTPS access to both `api.anthropic.com` for traffic and quota checks and `platform.claude.com` for OAuth renewal. Check both destinations after replacing the executable. If a quota check fails with HTTP 401 or 403, automatic checks retry once CLIProxyAPI reports a newer login, subject to the existing cooldown. The host handles renewal. The dashboard shows an expired login and the next retry when the host reports them.
+
+**Automatic quota checks** are on by default, including after an upgrade. Each enabled Claude and Codex account with no reading gets a check after startup. Normal checks run independently for each account every 45–75 minutes, even with the dashboard closed. An updated weekly reading from traffic restarts this interval. Set `auto_refresh: false` for manual checks and normal traffic only.
+
+**Recovery from brief outages.** Network errors, HTTP 408 and server errors schedule another quota check after about 30 seconds, then one minute, two minutes and up to five minutes. Each account gets a small random delay variation. A longer provider `Retry-After` takes precedence. A successful reading restores the normal schedule.
+
+If a reserve requires a missing weekly reading, concurrent requests can share one check per account. The plugin waits up to ten seconds total per request across account attempts. A saved balance cannot unlock a reserve. If a reading is still missing, CLIProxyAPI can try another eligible account.
+
+Before streaming begins, a final `503 weekly_quota_unknown` carries `Retry-After` and `X-Should-Retry: true`. Recovery beyond the ten-second wait requires a client that retries. The last account tried can determine the response. For example, if the first account lacks a reading and the second has reached its reserve, CLIProxyAPI v8.1.29 can return the second account's 429 without the retry hints.
 
 A quiet account keeps its last measured balance until the weekly reset. For example, an account last seen with 98% left and a 20% reserve can still serve requests. A measurement at the reserve keeps it blocked. Without a reading for the current week, a configured reserve blocks new requests until the next successful check. The dashboard labels older readings **Last known**. Individual account forecasts and granting a new exception require a reading less than five minutes old. Usage from other clients, in-flight requests and reporting delays can take the balance below the reserve between checks.
 

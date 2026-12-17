@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -167,6 +168,56 @@ func TestManualRateLimitSurvivesPassiveReadingAndConfigReload(t *testing.T) {
 	result, err = r.requestRefresh(refreshScope{}, now.Add(time.Hour))
 	if err != nil || result.Scheduled != 1 {
 		t.Fatal(result, err)
+	}
+}
+
+func TestQuotaAfterHostRenewal(t *testing.T) {
+	now := time.Now().UTC()
+	r := waitingRouter("a")
+	r.record(t.Context(), "a", "automatic", nil, errors.New("Quota service returned HTTP 401"), now)
+	renew := func(at, scan time.Time) {
+		var a account
+		if err := json.Unmarshal([]byte(`{"id":"a","provider":"claude","last_refresh":"`+at.Format(time.RFC3339Nano)+`"}`), &a); err != nil {
+			t.Fatal(err)
+		}
+		r.replaceInventory(map[string]account{"a": a}, scan)
+	}
+	renew(now.Add(-time.Hour), now)
+	if len(r.dueRefreshes(now.Add(time.Minute))) != 0 {
+		t.Fatal("retried with the same expired login")
+	}
+	fresh := now.Add(5 * time.Second)
+	renew(fresh, fresh)
+	if len(r.dueRefreshes(fresh)) != 0 {
+		t.Fatal("renewal skipped the quota cooldown")
+	}
+	due := now.Add(manualRefreshInterval)
+	if jobs := r.dueRefreshes(due); len(jobs) != 1 || jobs[0].source != "automatic" {
+		t.Fatal("renewed login did not trigger a quota check", jobs)
+	}
+	r.record(t.Context(), "a", "automatic", nil, errors.New("Quota service returned HTTP 401"), due)
+	renew(fresh, due.Add(time.Minute))
+	if len(r.dueRefreshes(due.Add(time.Minute))) != 0 {
+		t.Fatal("repeated check without another renewal")
+	}
+	r.config.AutoRefresh = false
+	renew(due.Add(time.Minute), due.Add(time.Minute))
+	if len(r.dueRefreshes(due.Add(time.Minute))) != 0 {
+		t.Fatal("ignored automatic check opt-out")
+	}
+}
+
+func TestSuccessfulQuotaCheckClearsAuthWarning(t *testing.T) {
+	r := waitingRouter("a")
+	now := time.Now().UTC()
+	r.record(t.Context(), "a", "automatic", nil, errors.New("Quota service returned HTTP 401"), now)
+	o := r.readings["a"]
+	o.Current = &sample{25, now.Add(week), now.Add(time.Minute)}
+	r.readings["a"] = o
+	r.record(t.Context(), "a", "manual", &quotaWindows{Weekly: &sample{24, now.Add(week), now.Add(59 * time.Second)}}, nil, now.Add(time.Minute))
+	got := r.readings["a"]
+	if got.Error != "" || got.Current != o.Current || !got.LastCheckError.Equal(now) {
+		t.Fatal("successful check must clear stale error without replacing newer traffic or erasing history")
 	}
 }
 

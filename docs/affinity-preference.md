@@ -62,6 +62,11 @@ Switching back to an unpatched binary leaves the SQLite data intact.
    through to ordinary selection. A manual release is enforced in that host
    process but may leave a saved assignment until it expires or is replaced.
 
+A missing quota reading alone leaves the saved assignment
+and its original expiry intact. A temporary fallback can serve a request
+without replacing that assignment. The host still owns the live binding.
+A committed switch followed by a successful request can replace the saved account.
+
 The dashboard's **restored** count requires both a confirmed native binding
 and a successful completion. A later successful request on the same account
 keeps the original `restored_ns` in SQLite. An out-of-order completion can

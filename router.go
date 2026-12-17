@@ -69,10 +69,12 @@ type account struct {
 	Disabled    bool      `json:"disabled"`
 	Unavailable bool      `json:"unavailable"`
 	Status      string    `json:"status"`
+	LastRefresh time.Time `json:"last_refresh,omitzero"`
 	NextRetry   time.Time `json:"next_retry_after"`
 	Models      []string  `json:"models"`
 }
 type observation struct {
+	retryStep           int
 	WeeklyBlockedUntil  time.Time `json:"weekly_blocked_until,omitzero"`
 	nextPlanRead        time.Time
 	Plan                quotaPlan      `json:"plan,omitzero"`
@@ -115,6 +117,7 @@ type row struct {
 	Forecast      accountForecast `json:"forecast"`
 }
 type router struct {
+	quotaWaits
 	mu              sync.RWMutex
 	lifecycle       sync.Mutex
 	config          settings
@@ -190,6 +193,7 @@ func (r *router) stop() {
 	defer r.lifecycle.Unlock()
 	r.mu.Lock()
 	r.config.Enabled = false
+	r.notifyQuotaWaiters()
 	r.setHostProxyLocked(nil)
 	r.mu.Unlock()
 	r.stopWorker()
@@ -262,6 +266,7 @@ func (r *router) setHostProxyLocked(proxy *string) {
 		return
 	}
 	r.hostProxy = proxy
+	r.notifyQuotaWaiters()
 	for _, cancel := range r.checks {
 		cancel()
 	}
@@ -282,6 +287,7 @@ func (r *router) scanInventory() {
 		r.mu.Lock()
 		r.inventoryError = "Unable to load connections"
 		r.inventoryReady = false
+		r.notifyQuotaWaiters()
 		r.mu.Unlock()
 		return
 	}
@@ -390,6 +396,10 @@ func (r *router) startRefreshes(ctx context.Context, workers *sync.WaitGroup) {
 	if !r.config.Enabled || r.hostProxy == nil || ctx.Err() != nil {
 		return
 	}
+	if r.starting && r.inventoryReady {
+		r.starting = false
+		r.notifyQuotaWaiters()
+	}
 	proxy := *r.hostProxy
 	for _, job := range r.dueRefreshes(time.Now()) {
 		check, cancel := context.WithCancel(ctx)
@@ -431,9 +441,11 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		}
 	} else {
 		o.LastCheckSuccess = now.UTC()
+		o.Error = ""
 	}
-	o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
+	o.scheduleRefresh(err, now)
 	r.readings[id] = o
+	r.notifyQuotaWaiters()
 	if a, ok := r.inventory[id]; ok {
 		r.noteQuotaState(a, o, now)
 	}
@@ -524,6 +536,8 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 // Inventory refreshes can add or remove a connection while a stream is open.
 // Both replaceInventory and setAttempt run under the router's write lock.
 func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
+	r.pruneQuotaWaits(now)
+	r.notifyQuotaWaiters()
 	for key, visit := range r.sessions {
 		if _, ok := inventory[visit.account]; !ok || now.Sub(visit.at) >= time.Hour {
 			delete(r.sessions, key)
@@ -568,6 +582,19 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	r.inventory = inventory
 	for _, a := range inventory {
 		r.recoverQuotaState(a, now)
+		// OAuth renewal belongs to the host. A newer login makes a failed
+		// quota check worth retrying once, including across a plugin reload.
+		o := r.readings[a.ID]
+		if r.config.AutoRefresh && !a.Disabled && !o.Refreshing &&
+			o.LastCheckErrorClass == "authentication" && o.LastCheckError.After(o.LastCheckSuccess) &&
+			a.LastRefresh.After(o.LastCheckError) && !a.LastRefresh.After(now) &&
+			(o.Current == nil || !o.Current.At.After(o.LastCheckError)) && o.NextAutoRefresh.After(now) {
+			o.NextAutoRefresh = now
+			if o.RefreshAfter.After(now) {
+				o.NextAutoRefresh = o.RefreshAfter
+			}
+			r.readings[a.ID] = o
+		}
 	}
 	r.noteInventoryStates(now)
 	r.trends.usage.resolve(inventory)
@@ -630,8 +657,20 @@ func (r *router) intercept(requestID, id, model string, now time.Time) any {
 func (r *router) interceptWithBinding(requestID, id, model string, meta bindingMetadata, now time.Time) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if gate, _ := decision(r.config.Accounts[id], r.readings[id].Current, now); gate == "unknown" {
+		var abort bool
+		now, abort = r.awaitQuota(requestID, id, now)
+		if abort {
+			return quotaRejection("unknown", false, 5)
+		}
+	}
 	policy := r.config.Accounts[id]
 	gate, override := decision(policy, r.readings[id].Current, now)
+	if gate == "unknown" {
+		// Missing information is not a release or a committed rebind.
+		r.setAttempt(requestID, attempt{}, now)
+		return quotaRejection(gate, false, r.retrySeconds(id, now))
+	}
 	point := r.bindingForAttempt(meta, id, now)
 	if previous := r.active[requestID]; previous.ID != id && !point.At.IsZero() && previous.binding.Key == point.Key {
 		// The host has moved to another bound candidate. A later successful
@@ -655,16 +694,23 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 	}
 	r.saveBinding(point, false)
 	r.setAttempt(requestID, attempt{}, now)
+	return quotaRejection(gate, override || (policy.Limit != nil && *policy.Limit == 100), 0)
+}
+
+func quotaRejection(gate string, exhausted bool, retrySeconds int) any {
+	headers := http.Header{"Content-Type": {"application/json"}}
 	status := http.StatusTooManyRequests
 	msg := "This connection has reached its weekly reserve."
 	if gate == "unknown" {
 		status = http.StatusServiceUnavailable
-		msg = "A current weekly quota reading is unavailable for this connection."
-	} else if override || (policy.Limit != nil && *policy.Limit == 100) {
+		headers.Set("Retry-After", fmt.Sprint(retrySeconds))
+		headers.Set("X-Should-Retry", "true")
+		msg = "The proxy has no current weekly quota reading for this connection. Retry shortly."
+	} else if exhausted {
 		msg = "This connection has exhausted its weekly quota."
 	}
 	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": "weekly_quota_" + gate, "message": msg}})
-	return map[string]any{"Terminate": true, "TerminateScope": "credential", "StatusCode": status, "ResponseBody": body, "ResponseHeaders": http.Header{"Content-Type": {"application/json"}}}
+	return map[string]any{"Terminate": true, "TerminateScope": "credential", "StatusCode": status, "ResponseBody": body, "ResponseHeaders": headers}
 }
 func (r *router) overview(now time.Time) any {
 	r.mu.RLock()
@@ -865,6 +911,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		r.mu.Lock()
+		r.completeQuotaWait(req.RequestID)
 		a := r.active[req.RequestID]
 		if req.Outcome == "succeeded" {
 			now := time.Now()

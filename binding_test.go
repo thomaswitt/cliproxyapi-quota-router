@@ -162,6 +162,91 @@ func TestBindingRestartAndCompletion(t *testing.T) {
 	}
 }
 
+func TestBindingSurvivesMissingQuotaAndTemporaryFailover(t *testing.T) {
+	r, m := bindingFixture(t)
+	s := testHistoryStore(t, r.config.HistoryPath)
+	now := time.Now().UTC()
+	old := bindingPoint{Key: m.key(), Account: accountKey(r.inventory["b"]), At: now.Add(-10 * time.Minute)}
+	if err := s.saveBindings(map[[32]byte]bindingPoint{old.Key: old}, now); err != nil {
+		t.Fatal(err)
+	}
+	r.prepareRestore(r.config)
+	r.config.Accounts["b"] = rule{Limit: ptr(80)}
+	r.inventory["a"] = account{ID: "a", Provider: "claude"}
+	req := bindingRestoreRequest{Key: selectorDigest, TTL: 3600, Candidates: []affinityCandidate{{ID: "b", Provider: "claude"}}}
+	if r.restoreBinding(req, now).Handled {
+		t.Fatal("restored a reserved account without a reading")
+	}
+	m.Bound = new(true)
+	resp, _ := r.interceptWithBinding("req", "b", m.Model, m, now).(map[string]any)
+	if resp["StatusCode"] != 503 {
+		t.Fatal("missing quota must not grant admission", resp)
+	}
+	if _, err := r.handle("request.complete", []byte(`{"RequestID":"req","Outcome":"rejected","StatusCode":503}`)); err != nil {
+		t.Fatal(err)
+	}
+	fallback := m
+	fallback.Failover, fallback.Bound = true, new(false)
+	if _, blocked := r.interceptWithBinding("fallback", "a", m.Model, fallback, now).(map[string]any); blocked {
+		t.Fatal("declined a usable temporary fallback")
+	}
+	if _, err := r.handle("request.complete", []byte(`{"RequestID":"fallback","Outcome":"succeeded"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if r.restore.points[old.Key] != old || r.restore.before[old.Key] != old {
+		t.Fatal("temporary refusal or failover consumed or renewed the original assignment")
+	}
+	if err := r.flushBindings(s, true); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := loadSessionBindings(r.config.HistoryPath, time.Now()); err != nil || len(saved) != 1 || saved[0] != old {
+		t.Fatalf("saved binding changed: %v, %v", saved, err)
+	}
+	r.readings["b"] = observation{Current: &sample{Used: 20, Reset: now.Add(time.Hour), At: now}}
+	if reply := r.restoreBinding(req, now); !reply.Handled || reply.AuthID != "b" {
+		t.Fatal("expected original account once its quota was known", reply)
+	}
+	m.Restored = true
+	r.interceptWithBinding("retry", "b", m.Model, m, now)
+	if _, err := r.handle("request.complete", []byte(`{"RequestID":"retry","Outcome":"succeeded"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if r.restore.matches["claude"] != 1 || len(r.restore.points) != 0 {
+		t.Fatal("expected one successful restoration and no remaining hint")
+	}
+	m.Restored = false
+	r.readings["b"].Current.Used = 80
+	resp, _ = r.interceptWithBinding("reserve", "b", m.Model, m, time.Now()).(map[string]any)
+	invalidated, ok := r.trends.bindings.pending[old.Key]
+	if resp["StatusCode"] != 429 || !ok || invalidated.Account != "" {
+		t.Fatal("confirmed reserve must still block and invalidate the assignment")
+	}
+}
+
+func TestBindingMissingQuotaDoesNotOverrideExpiryOrKnownBlocks(t *testing.T) {
+	r, m := bindingFixture(t)
+	now := time.Now()
+	old := bindingPoint{Key: m.key(), Account: accountKey(r.inventory["b"]), At: now.Add(-time.Minute)}
+	r.config.Accounts["b"] = rule{Limit: ptr(80)}
+	req := bindingRestoreRequest{Key: selectorDigest, TTL: 120, Candidates: []affinityCandidate{{ID: "b", Provider: "claude"}}}
+	for name, o := range map[string]observation{
+		"expired":   {},
+		"weekly":    {WeeklyBlockedUntil: now.Add(time.Hour)},
+		"five-hour": {FiveHour: &sessionSample{Rejected: true, Reset: now.Add(time.Hour)}},
+		"reserve":   {Current: &sample{Used: 80, At: now, Reset: now.Add(time.Hour)}},
+	} {
+		r.readings["b"] = o
+		r.restore.points = map[[32]byte]bindingPoint{old.Key: old}
+		at := now
+		if name == "expired" {
+			at = now.Add(time.Minute)
+		}
+		if r.restoreBinding(req, at).Handled || len(r.restore.points) != 0 {
+			t.Errorf("%s should still discard the restore hint", name)
+		}
+	}
+}
+
 func TestBindingRestoreBeforeInventory(t *testing.T) {
 	r, m := bindingFixture(t)
 	now := time.Now()

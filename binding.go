@@ -59,8 +59,11 @@ func (r *router) bindingForAttempt(m bindingMetadata, id string, now time.Time) 
 	if !ok || a.Disabled || (m.Provider != "mixed" && m.Provider != a.Provider) || !r.config.routingEnabled(a.Provider) {
 		return bindingPoint{}
 	}
+	if m.Failover && (m.Bound == nil || !*m.Bound) {
+		return bindingPoint{}
+	}
 	delete(r.restore.points, k)
-	if (m.Bound != nil && !*m.Bound) || (m.Bound == nil && m.Failover) {
+	if m.Bound != nil && !*m.Bound {
 		return bindingPoint{}
 	}
 	point := bindingPoint{Key: k, Account: accountKey(a), At: now, Restored: restored}
@@ -171,10 +174,16 @@ func (r *router) restoreBinding(req bindingRestoreRequest, now time.Time) affini
 		r.recoverQuotaState(a, now)
 		row := r.forecastRowLocked(a, now)
 		if !row.canStart(now) {
-			reason = "blocked"
 			if row.Gate == "unknown" {
-				reason = "missing_quota"
+				// Defer only when the missing reading is the sole blocker.
+				// The hint keeps its original expiry and grants no admission.
+				row.Gate = ""
+				if row.canStart(now) {
+					r.restoreEvent(now, p, "missing_quota")
+					return affinityReply{}
+				}
 			}
+			reason = "blocked"
 			break
 		}
 		// Concurrent cold picks must see the same hint until the selected

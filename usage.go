@@ -213,7 +213,9 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		o := r.readings[u.AuthID]
 		applyQuotaWindows(&o, windows, "passive")
 		if o.Current != r.readings[u.AuthID].Current {
+			o.retryStep = 0
 			o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
+			r.notifyQuotaWaiters()
 		}
 		r.observeQuota(u.AuthID, r.readings[u.AuthID], o)
 		r.readings[u.AuthID] = o

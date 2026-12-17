@@ -54,6 +54,8 @@ class Provider(BaseHTTPRequestHandler):
     rate_limited: ClassVar[set[str]] = set()
     release = threading.Event()
     entered = threading.Event()
+    quota_entered = threading.Event()
+    quota_release = threading.Event()
 
     def log_message(self, *_):
         pass
@@ -107,6 +109,10 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(404)
         self.quota_reads.append((name, via_proxy))
         self.quota_agents.append(self.headers.get("User-Agent", ""))
+        if not self.quota_release.is_set():
+            self.quota_entered.set()
+            if not self.quota_release.wait(8):
+                return self.send_error(504)
         if name in self.rate_limited:
             self.send_response(429)
             self.send_header("Retry-After", "7200")
@@ -336,8 +342,8 @@ def run(source, folder, serve):
     auth = folder / "auth"
     auth.mkdir()
 
-    def add_accounts():
-        for name in Provider.samples:
+    def add_accounts(names):
+        for name in names:
             (auth / (name + ".json")).write_text(
                 json.dumps(
                     {
@@ -455,10 +461,10 @@ def run(source, folder, serve):
             {"anthropic-version": "2023-06-01", **headers},
         )[0]
 
-    def rule(policy):
+    def rule(policy, account="personal.json"):
         raw, headers = api(CONFIG)
         config = json.loads(raw)
-        config["accounts"]["personal.json"] = policy
+        config["accounts"][account] = policy
         api(CONFIG, "PUT", config, headers={"If-Match": headers["ETag"]})
 
     def switches(**changes):
@@ -523,10 +529,78 @@ def run(source, folder, serve):
             == Provider.five_hour_reset
         )
 
+    def assert_quota_refusal(code, reason):
+        hits = Provider.hits.copy()
+        for stream in (False, True):
+            try:
+                message(stream)
+            except HTTPError as error:
+                with error:
+                    assert error.code == code, error.code
+                    assert json.load(error)["error"]["type"] == reason
+                    if code == 503:
+                        delay = error.headers.get("Retry-After", "")
+                        assert delay.isdecimal() and int(delay) > 0, error.headers
+                        assert error.headers.get("x-should-retry") == "true"
+                    else:
+                        assert "Retry-After" not in error.headers
+                        assert "x-should-retry" not in error.headers
+            else:
+                raise AssertionError(f"Expected HTTP {code}, stream={stream}")
+        assert Provider.hits == hits
+
     p = start(initial_host)
     try:
         eventually(lambda: overview()["accounts"] == [])
-        add_accounts()
+        if outcomes and not migrate_from:
+            # One reserved account, no fallback. Test the final HTTP response,
+            # including a stream rejected before the first event is written.
+            add_accounts(["personal"])
+            eventually(lambda: status()["personal.json"]["gate"] == "unknown")
+            assert_quota_refusal(503, "weekly_quota_unknown")
+            # The final candidate supplies the response. A paused fallback
+            # must keep its own 429 even if the primary returned a 503.
+            rule({"limit": 0}, "team.json")
+            add_accounts(["team"])
+            eventually(lambda: status()["team.json"]["gate"] == "limit")
+            assert_quota_refusal(429, "weekly_quota_limit")
+            (auth / "team.json").unlink()
+            eventually(lambda: "team.json" not in status())
+            assert not Provider.quota_reads
+            rule({"limit": 25})
+            eventually(lambda: status()["personal.json"]["policy"]["limit"] == 25)
+            switches(auto_refresh=True, history_enabled=True)
+            assert Provider.quota_entered.wait(10)
+            with concurrent.futures.ThreadPoolExecutor(15) as pool:
+                results = [pool.submit(message) for _ in range(15)]
+                try:
+                    done, _ = concurrent.futures.wait(
+                        results, timeout=2, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    assert not done, "request returned before the quota check finished"
+                    assert not Provider.hits, "unverified quota admitted traffic"
+                finally:
+                    Provider.quota_release.set()
+                for result in results:
+                    assert json.loads(result.result())["content"][0]["text"] == "personal"
+            assert Provider.hits == ["personal"] * 15
+            assert Provider.quota_reads == [("personal", False)]
+            rule({"limit": 20})
+            eventually(lambda: status()["personal.json"]["gate"] == "limit")
+            assert_quota_refusal(429, "weekly_quota_limit")
+            print("PASS: shared quota recovery for 15 callers and HTTP retry hints.", flush=True)
+
+            stop(p)
+            (auth / "personal.json").unlink()
+            Provider.hits.clear()
+            Provider.quota_reads.clear()
+            history = folder / "routing.sqlite"
+            cfg["plugins"]["configs"][PLUGIN]["history_path"] = str(history)
+            config.write_text(json.dumps(cfg))
+            p = start(initial_host)
+            eventually(lambda: overview()["accounts"] == [])
+        Provider.quota_release.set()
+        add_accounts(Provider.samples)
         eventually(lambda: len(status()) == 3)
         eventually(lambda: overview()["forecast"]["storage"] == "sqlite")
         defaults = {
@@ -1116,6 +1190,7 @@ def run(source, folder, serve):
         raise
     finally:
         Provider.release.set()
+        Provider.quota_release.set()
         stop(p)
         log.close()
         broken_proxy.close()

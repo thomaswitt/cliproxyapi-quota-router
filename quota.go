@@ -21,6 +21,16 @@ const sampleTTL = 5 * time.Minute
 
 var noWindow = errors.New("No weekly quota window")
 var invalidQuota = errors.New("Invalid quota reading")
+var quotaUnreachable = errors.New("Quota service is unreachable")
+
+type temporaryQuotaError struct {
+	status int
+	delay  time.Duration
+}
+
+func (e *temporaryQuotaError) Error() string {
+	return fmt.Sprintf("Quota service returned HTTP %d", e.status)
+}
 
 const quotaRateLimited = "Quota service returned HTTP 429"
 
@@ -272,23 +282,32 @@ func readProvider(ctx context.Context, provider string, c credential, endpoint, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("Quota service is unreachable")
+		return nil, quotaUnreachable
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		if resp.StatusCode == 429 {
-			return nil, &quotaBackoff{quotaRetryDelay(resp.Header.Get("Retry-After"), time.Now())}
+			return nil, &quotaBackoff{quotaRetryDelay(resp.Header.Get("Retry-After"), time.Now(), 15*time.Minute)}
+		}
+		if resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500 {
+			return nil, &temporaryQuotaError{
+				status: resp.StatusCode,
+				delay:  quotaRetryDelay(resp.Header.Get("Retry-After"), time.Now(), 0),
+			}
 		}
 		return nil, fmt.Errorf("Quota service returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1048577))
-	if err != nil || len(raw) > 1048576 {
+	if err != nil {
+		return nil, quotaUnreachable
+	}
+	if len(raw) > 1048576 {
 		return nil, invalidQuota
 	}
 	return parseQuota(provider, raw, time.Now())
 }
 
-func quotaRetryDelay(header string, now time.Time) time.Duration {
+func quotaRetryDelay(header string, now time.Time, fallback time.Duration) time.Duration {
 	header = strings.TrimSpace(header)
 	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil {
 		return time.Duration(min(seconds, uint64(math.MaxInt64/int64(time.Second)))) * time.Second
@@ -296,7 +315,7 @@ func quotaRetryDelay(header string, now time.Time) time.Duration {
 	if date, err := http.ParseTime(header); err == nil {
 		return max(0, date.Sub(now))
 	}
-	return 15 * time.Minute
+	return fallback
 }
 
 type quotaBackoff struct{ delay time.Duration }

@@ -89,6 +89,8 @@ func (r *router) applySettings(s settings) {
 		r.trends.storage = "unavailable"
 	}
 	now := time.Now()
+	r.starting = s.Enabled && !r.config.Enabled
+	r.notifyQuotaWaiters()
 	r.config = s
 	if startup != nil {
 		r.trends.states.startup = startup

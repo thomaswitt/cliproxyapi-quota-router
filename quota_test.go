@@ -170,3 +170,44 @@ func TestManualFiveHourWindows(t *testing.T) {
 		})
 	}
 }
+
+func TestTemporaryQuotaResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name, retryAfter string
+		status           int
+		wantMin, wantMax time.Duration
+	}{
+		{"truncated", "", 200, 30 * time.Second, 33 * time.Second},
+		{"bad hint", "later", 503, 30 * time.Second, 33 * time.Second},
+		{"unavailable", "600", 503, 10 * time.Minute, 10 * time.Minute},
+		{"timeout", "", 408, 30 * time.Second, 33 * time.Second},
+		{"unauthorized", "", 401, 45 * time.Minute, 75 * time.Minute},
+		{"rate limit", "invalid", 429, 45 * time.Minute, 75 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.status == 200 {
+					w.Header().Set("Content-Length", "1000")
+				}
+				w.Header().Set("Retry-After", tc.retryAfter)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, "{")
+			}))
+			defer server.Close()
+			_, err := readProvider(t.Context(), "claude", credential{AccessToken: "fixture", Proxy: "direct"}, server.URL, "", "automatic")
+			if err == nil || tc.status == 200 && !errors.Is(err, quotaUnreachable) {
+				t.Fatalf("unexpected error %v", err)
+			}
+			r := waitingRouter("a")
+			now := time.Now()
+			r.record(t.Context(), "a", "automatic", nil, err, now)
+			o := r.readings["a"]
+			if delay := o.NextAutoRefresh.Sub(now); delay < tc.wantMin || delay > tc.wantMax {
+				t.Fatalf("unexpected delay %v", delay)
+			}
+			if tc.status == 429 && o.RefreshAfter.Sub(now) != 15*time.Minute {
+				t.Fatal("lost 429 fallback")
+			}
+		})
+	}
+}
