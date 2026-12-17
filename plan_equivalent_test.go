@@ -60,15 +60,83 @@ func TestPlanEquivalentCompleteBucketsAndAllModels(t *testing.T) {
 		got[1].Usage[1]["output_tokens"] != int64(20) || got[1].Usage[1]["failed"] != int64(1) {
 		t.Fatal(got)
 	}
-	if len(read(25, "", "").PlanEquivalents) != 0 || len(read(0, "codex", "").PlanEquivalents) != 0 ||
+	late := read(50, "claude", a.Email)
+	if len(late.Usage) != 0 || len(late.PlanEquivalents) != 2 {
+		t.Fatal("only plan value should retain the earlier samples", late)
+	}
+	if len(read(0, "codex", "").PlanEquivalents) != 0 ||
 		len(read(0, "", "missing").PlanEquivalents) != 0 {
-		t.Fatal("ignored date, provider or account filter")
+		t.Fatal("ignored provider or account filter")
 	}
 	delete(r.inventory, a.ID)
-	archived := read(0, "", "").PlanEquivalents
+	archived := read(50, "", "").PlanEquivalents
 	data, _ := json.Marshal(archived)
 	if len(archived) != 2 || !strings.HasPrefix(archived[0].Account, "Archived") || strings.Contains(string(data), key) {
 		t.Fatal(string(data))
+	}
+	name := archived[0].Account
+	if filtered := read(50, "claude", name); filtered.Accounts[name] != "claude" || len(filtered.PlanEquivalents) != 2 {
+		t.Fatal("archived account outside selected dates cannot be filtered", filtered)
+	}
+	// A different account exceeds the per-report model limit outside the
+	// selected dates. Filtering the archived account must skip that aggregation.
+	states.put(quotaState{key: "other", at: start.UnixNano(), provider: "claude", plan: quotaPlan{"Max 20x", 20}, availability: "available"})
+	if err := s.saveSnapshot([]quotaPoint{
+		{"other", "weekly", at(0), reset, 75},
+		{"other", "weekly", at(21), reset, 95},
+	}, states.pending, at(60)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<10000)
+		INSERT INTO usage_5m SELECT (SELECT min(bucket) FROM usage_5m),'claude','other','model-'||i,
+			1,0,0,0,100` + strings.Repeat(",0", len(usageColumns)-5) + ` FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(50, "claude", name).PlanEquivalents; len(got) != 2 || got[0].Account != name {
+		t.Fatal("unrelated usage affected the selected account")
+	}
+}
+
+func TestPlanEquivalentRollingWindow(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Hour)
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	r := testUsageRouter(path, start)
+	key := accountKey(r.inventory["example.json"])
+	var states quotaStateLog
+	states.put(quotaState{key: key, at: start.UnixNano(), provider: "claude", plan: quotaPlan{"Max 20x", 20}, availability: "available"})
+	end := start.Add(time.Hour)
+	if err := s.saveSnapshot([]quotaPoint{
+		{key, "weekly", start, start.Add(week), 10},
+		{key, "weekly", end, start.Add(week), 35},
+	}, states.pending, end); err != nil {
+		t.Fatal(err)
+	}
+	batch := usageBatch{start: start, through: end, seq: 1, deltas: []usageDelta{{
+		key:    usageKey{historyBucket(start), "claude", key, "claude-opus-5-5"},
+		digest: [32]byte{1},
+		event:  usageEvent{Totals: usageTotals{Success: 1, Input: 10}},
+	}}}
+	if err := s.saveUsage(&batch, end); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		now  time.Time
+		want int
+	}{
+		{end.Add(-time.Nanosecond), 0},
+		{end, 1},
+		{start.Add(storeRetention), 1},
+		{start.Add(storeRetention + time.Nanosecond), 0},
+	} {
+		from := tc.now.Truncate(time.Hour)
+		out, err := r.statistics(statisticsRequest(from.Unix(), from.Add(time.Hour).Unix()), tc.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(out.(statisticsReport).PlanEquivalents); got != tc.want {
+			t.Errorf("at %v got %d samples, want %d", tc.now, got, tc.want)
+		}
 	}
 }
 
@@ -90,7 +158,16 @@ func TestPlanEquivalentSegments(t *testing.T) {
 		{"missing IDs", "UPDATE usage_runs SET missing_ids=1", 0},
 		{"dirty overlap", `INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped)
 			SELECT 'overlap',started_ns+1200000000000,started_ns+1500000000000,1,1 FROM usage_runs`, 30},
-		{"one ns pause", `UPDATE usage_runs SET through_ns=started_ns+1200000000000;
+		{"subsecond reload", `UPDATE usage_runs SET through_ns=started_ns+1200000000000;
+			INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped)
+			SELECT 'next',through_ns+999999999,started_ns+3600000000000,1,0 FROM usage_runs`, 60},
+		{"one second pause", `UPDATE usage_runs SET through_ns=started_ns+1200000000000;
+			INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped)
+			SELECT 'next',through_ns+1000000000,started_ns+3600000000000,1,0 FROM usage_runs`, 30},
+		{"short dirty run", `INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped)
+			SELECT 'overlap',started_ns+1200000000000,started_ns+1200000000001,1,1 FROM usage_runs`, 30},
+		{"reload with missing usage", `UPDATE usage_5m SET missing_tokens=1 WHERE model='middle';
+			UPDATE usage_runs SET through_ns=started_ns+1200000000000;
 			INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped)
 			SELECT 'next',through_ns+1,started_ns+3600000000000,1,0 FROM usage_runs`, 30},
 		{"plan change and back", "UPDATE quota_states SET plan='Team' WHERE priority=1", 30},

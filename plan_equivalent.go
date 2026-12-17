@@ -22,7 +22,9 @@ type planEquivalent struct {
 // Drops and attempts without deduplication IDs are only known per run.
 // Remove those ranges even if a healthy writer overlapped them on reload.
 func equivalentRuns(ctx context.Context, tx *sql.Tx, start, end time.Time) ([][2]int64, error) {
-	runs, err := adaptiveRuns(tx, start, end)
+	// Match the report's subsecond reload tolerance before removing known
+	// losses. Even a very short run with dropped events must still split a sample.
+	runs, err := recordingRuns(tx, start, end, time.Second-time.Nanosecond)
 	if err != nil || len(runs) == 0 {
 		return nil, err
 	}
@@ -59,13 +61,13 @@ const equivalentEventsSQL = `
 		CASE WHEN provider='claude' AND disabled=0 AND availability NOT IN ('disabled','removed','unknown')
 			AND (plan,weight) IN (('Pro',1),('Max 5x',5),('Max 20x',20),('Team',5),('Team',20))
 			THEN plan ELSE '' END,weight,0
-	FROM quota_states WHERE at_ns>=?1 AND at_ns<?2
+	FROM quota_states WHERE at_ns>=?1 AND at_ns<=?2
 	UNION ALL
 	SELECT account,observed_ns,1,'',reset_ns,used FROM quota_history
-	WHERE bucket>=?3 AND bucket<?4 AND window='weekly'
+	WHERE bucket BETWEEN ?3 AND ?4 AND window='weekly' AND observed_ns BETWEEN ?7 AND ?2
 	UNION ALL
 	SELECT account,bucket*?5,2,'',0,0 FROM usage_5m
-	WHERE bucket>=?3 AND bucket<?4 AND (provider<>'claude' OR model IN ('',?6)
+	WHERE bucket BETWEEN ?3 AND ?4 AND (provider<>'claude' OR model IN ('',?6)
 		OR missing_tokens>0 OR unitemized>0 OR success+failed=0
 		OR max(input_tokens,output_tokens,cache_read_tokens,cache_creation_tokens,extra_write_tokens)=0
 		OR cached_tokens>0 AND max(cache_read_tokens,cache_creation_tokens,extra_write_tokens)=0
@@ -80,16 +82,17 @@ type equivalentSegment struct {
 	delta  float64
 }
 
-func equivalentSegments(ctx context.Context, tx *sql.Tx, q statisticsQuery, labels map[string]string) ([]equivalentSegment, error) {
+func equivalentSegments(ctx context.Context, tx *sql.Tx, now time.Time) ([]equivalentSegment, error) {
 	const bucket = int64(5 * time.Minute)
-	start, end := q.Edges[0], q.Edges[len(q.Edges)-1]
-	since := time.Unix(start, 0).Add(-poolSampleTTL)
-	runs, err := equivalentRuns(ctx, tx, since, time.Unix(end, 0))
+	// Plan value needs multiple account-weeks even on the default Today view.
+	start := now.Add(-storeRetention)
+	since := start.Add(-poolSampleTTL)
+	runs, err := equivalentRuns(ctx, tx, since, now)
 	if err != nil || len(runs) == 0 {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, equivalentEventsSQL, since.UnixNano(), time.Unix(end, 0).UnixNano(),
-		start/300, end/300, bucket, otherModels)
+	rows, err := tx.QueryContext(ctx, equivalentEventsSQL, since.UnixNano(), now.UnixNano(),
+		historyBucket(start), historyBucket(now), bucket, otherModels, start.UnixNano())
 	if err != nil {
 		return nil, err
 	}
@@ -119,9 +122,6 @@ func equivalentSegments(ctx context.Context, tx *sql.Tx, q statisticsQuery, labe
 		var used float64
 		if err := rows.Scan(&account, &at, &kind, &plan, &value, &used); err != nil {
 			return nil, err
-		}
-		if q.Account != "" && labels[account] != q.Account {
-			continue
 		}
 		if key != account {
 			finish()
@@ -160,19 +160,19 @@ func equivalentSegments(ctx context.Context, tx *sql.Tx, q statisticsQuery, labe
 	return segments, rows.Err()
 }
 
-func readPlanEquivalents(ctx context.Context, tx *sql.Tx, q statisticsQuery, labels map[string]string) ([]planEquivalent, error) {
+func (report *statisticsReport) readPlanEquivalents(ctx context.Context, tx *sql.Tx, q statisticsQuery, labels map[string]string, now time.Time) error {
 	var present bool
 	if err := tx.QueryRowContext(ctx, `SELECT count(*)=4 FROM sqlite_schema
 		WHERE name IN ('quota_states','quota_history','usage_runs','usage_5m')`).Scan(&present); err != nil || !present {
-		return nil, err
+		return err
 	}
-	out := []planEquivalent{}
+	report.PlanEquivalents = []planEquivalent{}
 	if q.Provider != "" && q.Provider != "claude" {
-		return out, nil
+		return nil
 	}
-	segments, err := equivalentSegments(ctx, tx, q, labels)
+	segments, err := equivalentSegments(ctx, tx, now)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// One estimate per account-week. A pause can leave several disconnected
 	// stretches, and reset headers can be rounded a second apart.
@@ -193,24 +193,30 @@ func readPlanEquivalents(ctx context.Context, tx *sql.Tx, q statisticsQuery, lab
 		}
 		group := segments[:n]
 		segments = segments[n:]
+		// An archived account can have samples but no activity on the selected dates.
+		name := accountLabel(labels, s.key)
+		report.Accounts[name] = "claude"
+		if q.Account != "" && q.Account != name {
+			continue
+		}
 		sort.SliceStable(group, func(i, j int) bool { return group[i].delta > group[j].delta })
 		for _, candidate := range group {
 			usage, err := statisticsRows(ctx, tx, labels, query,
 				[]int64{candidate.lo * 300, candidate.hi * 300}, true, candidate.key)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if len(usage) == 0 {
 				continue
 			}
 			groups += len(usage)
 			if groups > 10000 {
-				return nil, errors.New("too many plan equivalent groups")
+				return errors.New("too many plan equivalent groups")
 			}
-			out = append(out, planEquivalent{accountLabel(labels, candidate.key), "claude",
+			report.PlanEquivalents = append(report.PlanEquivalents, planEquivalent{name, "claude",
 				candidate.plan.Name, candidate.plan.Weight, candidate.delta, usage})
 			break
 		}
 	}
-	return out, nil
+	return nil
 }

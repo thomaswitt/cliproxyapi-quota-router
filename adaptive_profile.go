@@ -139,9 +139,9 @@ func adaptiveSeries(tx *sql.Tx, p poolReading, start time.Time) (map[string][]qu
 	return series, rows.Err()
 }
 
-// Merge overlapping writers once. Keep nanosecond precision so even a brief
-// pause separates the observations on either side.
-func adaptiveRuns(tx *sql.Tx, start, end time.Time) ([][2]int64, error) {
+// Compare writer boundaries before rounding timestamps. Forecast training
+// requires uninterrupted recording, while plan estimates tolerate hot reloads.
+func recordingRuns(tx *sql.Tx, start, end time.Time, maxGap time.Duration) ([][2]int64, error) {
 	rows, err := tx.Query(`SELECT started_ns,through_ns FROM usage_runs
 		WHERE through_ns>? AND started_ns<? AND through_ns>started_ns ORDER BY started_ns`,
 		start.UnixNano(), end.UnixNano())
@@ -155,7 +155,7 @@ func adaptiveRuns(tx *sql.Tx, start, end time.Time) ([][2]int64, error) {
 		if err := rows.Scan(&run[0], &run[1]); err != nil {
 			return nil, err
 		}
-		if n := len(runs); n > 0 && runs[n-1][1] >= run[0] {
+		if n := len(runs); n > 0 && run[0]-runs[n-1][1] <= int64(maxGap) {
 			runs[n-1][1] = max(runs[n-1][1], run[1])
 		} else {
 			runs = append(runs, run)
@@ -168,7 +168,7 @@ func adaptiveRuns(tx *sql.Tx, start, end time.Time) ([][2]int64, error) {
 // Each current member contributes one vote over its valid spans. An additional
 // active member makes historical pool demand incomparable with today's mix.
 func (h *quotaHistory) adaptivePeriods(tx *sql.Tx, p poolReading, start time.Time) (map[int64]int, error) {
-	runs, err := adaptiveRuns(tx, start, p.at)
+	runs, err := recordingRuns(tx, start, p.at, 0)
 	if err != nil || len(runs) == 0 {
 		return nil, err
 	}

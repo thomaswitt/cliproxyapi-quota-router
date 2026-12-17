@@ -690,6 +690,40 @@ test("incomplete or unpriced models invalidate the entire week, and small cohort
   assert.equal(team.n, 1);
 });
 
+test("plan value uses the last 90 days even when the selected dates have no usage or different plan lifetimes", async () => {
+  const { accounts } = planFixture(Date.now());
+  accounts[0].email = "A";
+  accounts[1].email = "B";
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    accounts: { A: "claude", B: "claude" }, plan_lifetimes: [], plan_equivalents: [equivalentSample()],
+  };
+  const { ui, elements } = setup(async url => ({
+    ok: true, json: () => url.endsWith("/statistics") ? data : { accounts },
+  }));
+  await vm.runInContext('key = "fixture"; provider = "statistics"; usageReport.refresh()', ui);
+  const progress = () => elements.statsEquivalentRows.children[0].children[1].children
+    .map(row => row.children.slice(0, 2).map(cell => cell.textContent));
+  assert.equal(elements.statsUsage.hidden, true);
+  assert.equal(elements.statsEquivalent.hidden, false);
+  assert.match(elements.statsEquivalentNote.textContent, /Last 90 days/);
+  const expected = [["Max 20x", "1 / 3"], ["Team 5x", "0 / 3"]];
+  assert.deepEqual(progress(), expected);
+  data.plan_lifetimes.push({ provider: "claude", plan: "Pro", weight: 1, windows: 1, total_seconds: 3600 });
+  elements.statsRange.onclick({ target: { closest: () => ({ value: "7", getAttribute() {} }) } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(elements.statsDates.textContent, / – /);
+  assert.deepEqual(progress(), expected);
+  data.plan_equivalents = [];
+  elements.statsAccount.onchange({ target: { value: "B" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(progress(), [["Team 5x", "0 / 3"]]);
+  assert.match(elements.statsEquivalentNote.textContent, /Last 90 days/);
+  elements.statsProvider.onchange({ target: { value: "codex" } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(elements.statsEquivalent.hidden, true);
+});
+
 test("plan value shows progress, keeps all models under filters and hides unavailable history", async () => {
   const data = {
     enabled: true, available: true, usage: [base], quota: [], timing: [],

@@ -456,9 +456,19 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_runs')").Scan(&hasUsage); err != nil {
 		return nil, err
 	}
+	var legacy bool
 	if hasUsage {
 		if err := report.choices(ctx, tx, labels, providers, edges); err != nil {
 			return nil, err
+		}
+		// A paused history can still have the original five-minute counter schema.
+		if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_5m') WHERE name='unitemized')").Scan(&legacy); err != nil {
+			return nil, err
+		}
+		if !legacy {
+			if err := report.readPlanEquivalents(ctx, tx, q, labels, now); err != nil {
+				return nil, err
+			}
 		}
 	}
 	filter, args, err := report.filter(q, labels, providers)
@@ -474,17 +484,6 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	if err := report.readCacheHealth(ctx, tx, edges, filter, args); err != nil {
 		return nil, err
-	}
-	// A paused history can still have the original five-minute counter schema.
-	var legacy bool
-	if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_5m') WHERE name='unitemized')").Scan(&legacy); err != nil {
-		return nil, err
-	}
-	if !legacy {
-		report.PlanEquivalents, err = readPlanEquivalents(ctx, tx, q, labels)
-		if err != nil {
-			return nil, err
-		}
 	}
 	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
 	if err != nil {

@@ -728,23 +728,22 @@ const usageReport = (() => {
     section.hidden = !list.children.length;
   }
 
-  function planValue({ plan_equivalents, plan_lifetimes, filters, accounts, usage }, live) {
+  function planValue({ plan_equivalents, filters, accounts }, live) {
     const panel = byId("statsEquivalent");
     panel.hidden = true;
     if (!plan_equivalents || (filters.provider && filters.provider !== "claude") ||
         (filters.account && accounts?.[filters.account] !== "claude")) return;
-    const known = (plan_lifetimes || []).filter(r => r.provider === "claude")
-      .map(r => ({ name: r.plan, weight: r.weight }));
+    const known = [];
     for (const a of live?.accounts || []) {
       if (a.provider === "claude" && a.plan && !a.disabled && (!filters.account || filters.account === label(a))) known.push(a.plan);
     }
     const tiers = planEquivalents(plan_equivalents, known);
-    if (!tiers.length && !usage.some(r => r.provider === "claude")) return;
+    if (!tiers.length && !Object.values(accounts || {}).includes("claude")) return;
     panel.hidden = false;
     const list = byId("statsEquivalentRows");
     list.replaceChildren();
-    byId("statsEquivalentNote").textContent = "All Claude models · " + (tiers.length ?
-      "Estimates appear after 3 qualifying account-weeks per plan." : "Waiting for a known plan and continuous quota readings.");
+    byId("statsEquivalentNote").textContent = "Last 90 days · All Claude models · " + (tiers.length ?
+      "Estimates need 3 qualifying account-weeks per plan." : "Waiting for a known plan and continuous quota readings.");
     if (!tiers.length) return;
     const table = el("table");
     table.setAttribute("aria-labelledby", "statsEquivalentTitle");

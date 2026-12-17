@@ -162,7 +162,9 @@ The weekday heatmap shows when requests arrive. Timing histograms and costs foll
 
 **Sustainable pace** (v0.6 preview) scales each schedule uniformly until all demand fits between weekly resets. It includes even brief interruptions. A value of 75% means cutting current demand by 25% would avoid projected gaps. A value above 100% indicates headroom. The long-run daily allowance remains a separate average across complete weeks.
 
-**Claude plan value at API rates** (v0.6 preview) estimates the API cost of consuming a full weekly allowance. It uses the same offline prices as the usage table. Each account-week contributes at most one continuous interval of at least 20 percentage points of consumption. Only complete five-minute buckets inside that interval count. The model filter never narrows the sample. For example, $400 of observed API-priced work over 40 points estimates $1,000 for a full week.
+**Claude plan value at API rates** (v0.6 preview) estimates the API cost of consuming a full weekly allowance. It always uses the last 90 days across all models, even when viewing a single day or model. Provider and account filters still apply. The estimate uses the same offline prices as the usage table. For example, $400 of observed API-priced work over 40 percentage points estimates $1,000 for a full week.
+
+Each account-week contributes at most one continuous interval of at least 20 percentage points of consumption. Only complete five-minute buckets inside that interval count. Recording gaps shorter than one second are tolerated to allow plugin hot reloads. Longer gaps, missing token counts, dropped reports, missing execution IDs, plan changes and weekly resets still separate intervals.
 
 Statistics shows the median, range and model shares by estimated API cost after three qualifying account-weeks per tier. An unknown price invalidates the entire sample. Quota spent outside this proxy can lower the estimate. Rounding and timing can bias it in either direction. Billing, routing, plan weights and the forecast are unaffected.
 
