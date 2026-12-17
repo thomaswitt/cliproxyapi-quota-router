@@ -221,6 +221,7 @@
                 <small><b>Avg. to 100%</b> measures hours from the weekly reset to the first reading at 100%, including idle time. It counts only weeks with a lower reading in the preceding 90 minutes. The count follows the selected dates and accounts. A dash means no qualifying data.</small>
                 <small><b>At pool pace</b> shows hours per full plan at each schedule’s average demand across 168 hours. Both use the same hourly profile. The 5-day average includes two idle days, so it can exceed the uninterrupted runtime on a workday.</small>
                 <small><b>Extra plans</b> cover the forecast demand during gaps across all accounts and models. The calculation includes existing reserves and resets and rounds up once across all gaps. Tier sizes are approximate. Five-hour limits are separate.</small>
+                <small><b>Sustainable pace</b> estimates how much of the current demand each schedule can sustain for 7 days without a weekly quota gap. A value above 100% means there is room for more usage. We round the pace down and the required reduction up to 0.1 percentage points. The first gap uses your current pace and local time.</small>
               </details>
             </section>
             <section id="statsQuota">
@@ -245,6 +246,14 @@
               <h3>Forecast accuracy</h3>
               <div id="statsForecastRows"></div>
               <small>Weekly pool · average absolute error in percentage points by forecast method. Comparisons need the same accounts, plans and reserves. Linear projections stop at the first reset.</small>
+              <details id="statsAdaptive" hidden>
+                <summary>Adaptive forecast <span>Weekdays and weekends</span></summary>
+                <small>The adaptive profile learns separate hourly rates for weekdays and weekends from the previous 28 days. It uses the current forecast for hours with too little history. Adaptive share measures how much of the forecast used the new rates. Pairs include forecasts that fell back entirely to the current rates.</small>
+                <small>Each pair compares both forecasts with the same observed balance. Lower mean absolute error (MAE) is better. Bias is the average actual balance minus the forecast. Positive bias means more quota remained than predicted. Both errors use pool percentage points.</small>
+                <small>Weekday and weekend groups use the forecast start in UTC. The table shows local start times.</small>
+                <div id="statsAdaptiveRows" class="statsScroll"></div>
+                <small><b>Review guide</b> Allow at least 4 weeks of pairs covering weekdays and weekends. Look for at least 5% lower MAE at two of the three horizons. Ties at zero do not count. MAE should rise by at most 0.5 points at the other horizon and at each weekend horizon. Check adaptive coverage before drawing conclusions. This comparison never changes the live forecast.</small>
+              </details>
             </section>
             <section id="statsFiveHour" hidden>
               <h3>5-hour quota remaining</h3>

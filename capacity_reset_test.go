@@ -53,7 +53,7 @@ func BenchmarkDashboardWithHistory(b *testing.B) {
 		zone *time.Location
 	}{{"overview", nil}, {"statistics", time.UTC}} {
 		b.Run(test.name, func(b *testing.B) {
-			if _, plans := r.dashboardSnapshot(now, test.zone); plans["claude"] == nil {
+			if _, plans := r.dashboardSnapshot(now); plans["claude"] == nil {
 				b.Fatal("need a live projection for this benchmark")
 			}
 			b.ReportAllocs()

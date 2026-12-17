@@ -160,9 +160,15 @@ The weekday heatmap shows when requests arrive. Timing histograms and costs foll
 
 **At pool pace** compares two schedules for the same next 168 hours. **7 days** uses the dashboard forecast. **5 days** keeps that hourly profile from Monday through Friday and pauses demand on Saturday and Sunday in the browser's time zone. Both report hours per full plan at the average demand over the whole forecast, including idle hours. This is a weekly average. The next actual cutoff depends on when usage starts.
 
+**Sustainable pace** (v0.6 preview) scales each schedule uniformly until all demand fits between weekly resets. It includes even brief interruptions. A value of 75% means cutting current demand by 25% would avoid projected gaps. A value above 100% indicates headroom. The long-run daily allowance remains a separate average across complete weeks.
+
 **Extra plans** gives alternatives for the whole provider, independent of the historical dates, account and model filters. Each schedule simulates existing reserves and resets, including weekend resets. Each extra plan starts full, has no reserve and serves only unmet demand. The estimate divides all unmet demand by one plan's share of the original pool and rounds up once. It uses approximate tier weights and excludes five-hour limits. A dash means there is no estimate.
 
 **Availability** counts time in each observed quota state within recording intervals. It stops at gaps and expires a state after 75 minutes. Unused weekly quota is an estimate based on the last reading within 75 minutes before a reset, after the reserve in effect then. Hover over the estimate to see the age of that reading.
+
+**Adaptive forecast** (v0.6 preview) tests separate UTC weekday and weekend hourly profiles in the background. Training uses up to 28 days of recorded quota and historical reserve settings, excluding unknown stretches and depleted pools. Each hour needs two covered hours in its group. Other hours retain the dashboard's rate. The adaptive share counts the projected time with enough coverage. Only new hourly snapshots can enter the comparison.
+
+At 6, 12 and 24 hours, both predictions use the same observed balance, pool mix and five-minute tolerance. Targets close to resets are excluded. MAE measures the average absolute error in pool percentage points. Positive bias means more quota remained than predicted. Review weekday and weekend results after at least four weeks. The production forecast stays in place until a separate decision.
 
 **Saved bindings** always covers the last 60 minutes. Each session and model combination can have its own assignment. **Restored** counts the assignments still in this table that the proxy confirmed after its latest start. **Binding events** follows the date filter and counts completed restorations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
 

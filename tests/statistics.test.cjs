@@ -112,10 +112,57 @@ test("a single plan uses its raw tier, and stale or unidentified pools get no si
   assert.equal(estimate(), undefined);
 });
 
+test("sustainable pace uses each schedule's first local gap and rounds cuts up, including shortfalls under a minute", async () => {
+  const { accounts, plan } = planFixture(Date.now());
+  const first = new Date(Date.now() + 24 * 3600000);
+  first.setHours(15, 7, 0, 0);
+  plan.workweek.gaps = [{ start: first.toISOString(), end: new Date(+first + 30000).toISOString() }];
+  plan.workweek.gap_free_factor = 5 / 12;
+  plan.gap_free_factor = 5 / 22;
+  const { ui, elements } = setup(async url => {
+    const data = url.endsWith("/statistics") ? { enabled: true, available: true, usage: [], quota: [], plan_lifetimes: [] } :
+      url.endsWith("/credentials") ? { files: [{ id: "Max 20x", success: 1 }] } : { accounts, capacity: { claude: plan } };
+    return { ok: true, json: () => data };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const footer = async () => {
+    await report.refresh();
+    const rows = elements.statsPlanRows.children[1].children[2].children;
+    return rows.map(row => row.children.map(cell => cell.textContent));
+  };
+  assert.deepEqual(await footer(), [
+    ["Pool gaps", "1 gap · <0.1 h", "2 gaps · 80.0 h"],
+    ["First gap at current pace", ui.localDay(first) + " 15:07", ui.date(plan.gaps[0].start)],
+    ["Sustainable pace", "41.6%", "22.7%"],
+    ["Required reduction", "58.4%", "77.3%"],
+  ]);
+  plan.gap_free_factor = 0;
+  delete plan.workweek.gap_free_factor;
+  assert.deepEqual((await footer()).slice(2), [
+    ["Sustainable pace", "—", "0%"],
+    ["Required reduction", "—", "100%"],
+  ]);
+  plan.gap_free_factor = 0.0007;
+  plan.workweek = { demand_per_day: 10, unmet: 0, gaps: [], gap_free_factor: 1.2489 };
+  const rows = await footer();
+  assert.equal(rows[1][1], "None");
+  assert.deepEqual(rows.slice(2), [
+    ["Sustainable pace", "124.8%", "<0.1%"],
+    ["Required reduction", "0%", "100%"],
+  ]);
+  delete plan.workweek;
+  plan.gap_free_factor = 0.99999;
+  assert.deepEqual((await footer()).map(row => row[1]), ["—", "—", "—", "—"]);
+  assert.deepEqual((await footer()).slice(2), [
+    ["Sustainable pace", "—", "99.9%"],
+    ["Required reduction", "—", "0.1%"],
+  ]);
+});
+
 test("Statistics refreshes the same live forecast, retaining measured plan life if the live read fails", async () => {
   const { accounts, plan } = planFixture(Date.now());
-  plan.unused = 12;
-  plan.reset_first = { unmet: 70, unused: 2, gap_seconds: 30 };
+  plan.unused = 0.003;
+  plan.reset_first = { unmet: 0.003, unused: 0, gap_seconds: 30 };
   const history = [{ provider: "claude", plan: "Max 20x", weight: 20, windows: 1, total_seconds: 5400 }];
   let outage = false;
   let statusURL;
@@ -139,7 +186,9 @@ test("Statistics refreshes the same live forecast, retaining measured plan life 
   assert.equal(elements.statsRouting.hidden, true);
   const reset = elements.statsResetRows.children;
   assert.match(reset[1].textContent, /1 of 4 recommendations.*2 of 7.*4 priority ties/);
-  assert.equal(reset[2].children[1].children[1].children[3].textContent, "<1m");
+  const scenarios = reset[2].children[1].children;
+  assert.equal(scenarios[0].children[1].textContent, "<0.01 pts");
+  assert.deepEqual(scenarios[1].children.map(c => c.textContent), ["Reset first", "0 pts", "<0.01 pts", "<1m"]);
   assert.equal(rows()[0].children[1].textContent, "1.5 h");
   assert.equal(rows()[0].children[2].textContent, "112.0 h");
   assert.equal(rows()[0].children[3].children[0].textContent, "+1");
@@ -155,9 +204,29 @@ test("Statistics refreshes the same live forecast, retaining measured plan life 
   await report.refresh();
   assert.equal(elements.statsContent.hidden, false);
   assert.equal(elements.statsPlanBasis.hidden, true);
-  assert.equal(elements.statsResetRows.children.length, 2);
+  assert.equal(elements.statsResetRows.children[2].textContent, "7-day simulation unavailable.");
   assert.equal(rows()[0].children[1].textContent, "1.5 h");
   assert.equal(rows()[0].children[3].children[0].textContent, "—");
+});
+
+test("measured resets stay visible without advisor tracking or live simulation", async () => {
+  let since = 0;
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => ({
+    cache_health_since: since,
+    enabled: true, available: true, usage: [], quota: [],
+    quota_summary: [{ provider: "claude", account: "A", seconds: {}, resets: [
+      { at: 1800000000, age_seconds: 50, unused_pct: 0 }, { at: 1800604800, age_seconds: 80, unused_pct: 8 },
+    ] }],
+  }) }));
+  await vm.runInContext('key = "fixture"; provider = "statistics"; usageReport.refresh()', ui);
+  assert.equal(elements.statsReset.hidden, false);
+  const [heading, comparisons, simulation] = elements.statsResetRows.children;
+  assert.equal(heading.children[1].textContent, "1 of 2 measured resets left quota unused");
+  assert.equal(comparisons.textContent, "Comparison tracking was unavailable for this period.");
+  assert.equal(simulation.textContent, "7-day simulation unavailable.");
+  since = 1;
+  await vm.runInContext('usageReport.refresh()', ui);
+  assert.equal(elements.statsResetRows.children[1].textContent, "No eligible comparisons recorded in this period.");
 });
 
 test("hourly and daily slots follow local days across both clock changes", () => {
@@ -478,9 +547,76 @@ test("pool accuracy shows only measured horizons and hides unavailable history",
   await report.refresh();
   assert.equal(elements.statsForecast.hidden, false);
   assert.match(elements.statsForecastRows.children[0].children[1].textContent, /6h · 1.6 pts .*12/);
+  assert.equal(elements.statsAdaptive.hidden, true);
+  assert.equal(elements.statsForecastRows.children[0].children.length, 3);
   data.pool_history = [];
   await report.refresh();
   assert.equal(elements.statsForecast.hidden, true);
+});
+
+test("adaptive scores distinguish full fallback, waiting for pairs and missing history", async () => {
+  const sample = { provider: "claude", at: 1797412800, remaining: 70, adaptive_coverage: 0 };
+  const data = { enabled: true, available: true, usage: [], quota: [], pool_history: [sample], adaptive_scores: null };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const summary = () => elements.statsForecastRows.children[0].children;
+  await report.refresh();
+  assert.equal(elements.statsAdaptive.hidden, false);
+  assert.match(summary()[2].textContent, /24h adaptive share 0% \(full fallback\)/);
+  assert.match(summary()[3].textContent, /Waiting for paired/);
+  assert.equal(elements.statsAdaptiveRows.children.length, 0);
+
+  const pair = { provider: "claude", hours: 6, samples: 1, baseline_mae: 0, candidate_mae: 0,
+    baseline_bias: 0, candidate_bias: 0, coverage: 0, first_at: 1797391200, last_at: 1797391200 };
+  data.adaptive_scores = ["all", "weekday"].map(period => ({ ...pair, period }));
+  delete sample.adaptive_coverage;
+  await report.refresh();
+  assert.doesNotMatch(summary()[2].textContent, /adaptive share/);
+  assert.match(summary()[3].textContent, /6h 0 → 0 pts \(n=1 · full fallback\)/);
+  const rows = elements.statsAdaptiveRows.children[0].children[1].children;
+  assert.deepEqual(rows[1].children.map(c => c.textContent),
+    ["Weekdays", "6h", "1", "0% (full fallback)", "0 → 0", "0 → 0", ui.date(1797391200000)]);
+  assert.deepEqual(rows[2].children.map(c => c.textContent), ["Weekends", "No paired forecasts"]);
+  data.adaptive_scores = [];
+  await report.refresh();
+  assert.equal(elements.statsAdaptive.hidden, true);
+  assert.equal(elements.statsAdaptiveRows.children.length, 0);
+});
+
+test("adaptive comparison uses matched errors by provider, UTC origin group and horizon with local timestamps", async () => {
+  const friday = Date.parse("2026-12-18T23:30:00Z") / 1000, saturday = friday + 3600;
+  const score = { provider: "claude", period: "all", samples: 2, baseline_mae: 1.7, candidate_mae: 1.3,
+    baseline_bias: -0.5, candidate_bias: 0.6, coverage: 0.75, first_at: friday, last_at: saturday };
+  const data = {
+    enabled: true, available: true, usage: [], quota: [],
+    pool_history: [{ provider: "claude", at: saturday + 86400, remaining: 70, adaptive_coverage: 0.625 },
+      { provider: "codex", at: saturday + 86400, remaining: 10 }],
+    forecast_scores: [{ provider: "claude", hours: 6, samples: 40, mae: 3.1, bias: 0 }],
+    adaptive_scores: [
+      ...[6, 12, 24].flatMap(hours => [
+        { ...score, hours },
+        { ...score, hours, period: "weekday", samples: 1, last_at: friday, coverage: 0.5 },
+        { ...score, hours, period: "weekend", samples: 1, first_at: saturday, coverage: 1 },
+      ]),
+      { ...score, hours: 24, provider: "codex", baseline_mae: 0.0025, candidate_mae: 0 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  await vm.runInContext('key = "fixture"; provider = "statistics"; usageReport.refresh()', ui);
+  const [claude, codex] = elements.statsForecastRows.children;
+  assert.match(claude.children[1].textContent, /6h · 3.1 pts .*40/);
+  assert.match(claude.children[2].textContent, /24h adaptive share 62.5%/);
+  assert.match(claude.children[3].textContent, /6h 1.7 → 1.3 pts \(n=2\).*12h.*24h/);
+  assert.match(codex.children[3].textContent, /24h 0.0025 → 0 pts/);
+  const [table, other] = elements.statsAdaptiveRows.children;
+  assert.match(other["aria-label"], /Codex/);
+  const rows = table.children[1].children.map(row => row.children.map(cell => cell.textContent));
+  assert.equal(rows.length, 9);
+  assert.deepEqual(rows[0], ["All", "6h", "2", "75%", "1.7 → 1.3", "-0.5 → +0.6",
+    ui.date(friday * 1000) + " – " + ui.date(saturday * 1000)]);
+  assert.deepEqual(rows[3].slice(0, 4), ["Weekdays", "6h", "1", "50%"]);
+  assert.deepEqual(rows[8].slice(0, 4), ["Weekends", "24h", "1", "100%"]);
+  assert.equal(rows[8].at(-1), ui.date(saturday * 1000));
 });
 
 test("Claude cache health compares matched pause groups and separates no data from measured zero", async () => {

@@ -494,7 +494,7 @@ const usageReport = (() => {
     byId("statsRouteNote").textContent = note + coverage + " Switches record the serving account. A temporary fallback can count twice. Prior limits alone cannot establish the cause.";
   }
 
-  function resetComparison({ routing, quota_summary, filters }, live) {
+  function resetComparison({ routing, quota_summary, filters, edges, cache_health_since }, live) {
     const list = byId("statsResetRows");
     list.replaceChildren();
     // Advisor decisions have no model or selected account dimension.
@@ -507,8 +507,8 @@ const usageReport = (() => {
       const events = (routing || []).filter(r => r.kind === "reset_comparison" && r.provider === provider);
       const accounts = live?.accounts.filter(a => a.provider === provider) ?? [];
       const plan = statisticsPlans([], accounts, live?.data.capacity?.[provider], Date.now()).projection;
-      if (!events.length && !plan?.reset_first) continue;
       const resets = (quota_summary || []).filter(s => s.provider === provider).flatMap(s => s.resets);
+      if (!events.length && !plan?.reset_first && !resets.length) continue;
       const measured = resets.length ? fmt(resets.filter(r => r.unused_pct > 0).length) + " of " +
         fmt(resets.length) + " measured resets left quota unused" : "No measured resets in this period";
       const heading = el("div", undefined, "planHeading");
@@ -521,18 +521,26 @@ const usageReport = (() => {
       if (deferred + count("native_same")) info.push("Host decides · " + fmt(deferred) + " of " +
         fmt(deferred + count("native_same")) + " would differ from the priority leader");
       if (count("tie")) info.push(fmt(count("tie")) + " priority ties excluded");
-      list.append(el("small", info.join(" · ") || "No eligible comparisons recorded in this period."));
+      // Both counters started with the same history writer in v0.6.0-pre1.
+      const since = cache_health_since > edges[0] ? "Tracking since " + stamp(cache_health_since) + ". " : "";
+      const empty = cache_health_since ? "No eligible comparisons recorded in this period." :
+        "Comparison tracking was unavailable for this period.";
+      list.append(el("small", since + (info.join(" · ") || empty)));
       const alt = plan?.reset_first;
-      if (!alt) continue;
+      if (!alt) {
+        list.append(el("small", "7-day simulation unavailable."));
+        continue;
+      }
       const table = el("table");
       const header = table.createTHead().insertRow();
       for (const name of ["Next 7 days · simulated", "Unused at resets", "Unmet demand", "Time in gaps"])
         header.append(el("th", name));
       const body = table.createTBody();
       const seconds = plan.gaps.reduce((s, g) => s + (Date.parse(g.end) - Date.parse(g.start)) / 1000, 0);
+      const points = n => (n > 0 && n < 0.01 ? "<0.01" : fmt(n)) + " pts";
       for (const [label, scenario, duration] of [["Priority first", plan, seconds], ["Reset first", alt, alt.gap_seconds]]) {
         const row = body.insertRow();
-        row.append(el("th", label), el("td", fmt(scenario.unused) + " pts"), el("td", fmt(scenario.unmet) + " pts"),
+        row.append(el("th", label), el("td", points(scenario.unused)), el("td", points(scenario.unmet)),
           el("td", duration > 0 ? (duration < 60 ? "<1m" : timeUntil(duration * 1000, 0)) : "None"));
       }
       list.append(table);
@@ -565,6 +573,46 @@ const usageReport = (() => {
       tr.append(cell);
     }
     byId("statsAvailabilityRows").replaceChildren(table);
+  }
+
+  function planFooter(table, projection, hours) {
+    const foot = table.createTFoot();
+    function metric(label) {
+      const row = foot.insertRow();
+      const title = el("th", label);
+      title.scope = "row";
+      title.colSpan = 2;
+      row.append(title);
+      return (text = "—", tone) => {
+        const cell = el("td", text, tone);
+        cell.colSpan = 2;
+        row.append(cell);
+      };
+    }
+    const gaps = metric("Pool gaps"), first = metric("First gap at current pace");
+    const pace = metric("Sustainable pace"), reduction = metric("Required reduction");
+    for (const scenario of [projection.workweek, projection]) {
+      const intervals = scenario?.gaps;
+      if (intervals?.length) {
+        const duration = intervals.reduce((sum, g) => sum + (Date.parse(g.end) - Date.parse(g.start)), 0);
+        gaps(intervals.length + (intervals.length === 1 ? " gap · " : " gaps · ") + hours(duration / 3600000), "metric-warn");
+        first(date(intervals[0].start));
+      } else {
+        gaps(intervals ? "None" : "—", intervals && "metric-good");
+        first(intervals ? "None" : "—");
+      }
+      const factor = scenario?.gap_free_factor;
+      if (!Number.isFinite(factor) || factor < 0) {
+        pace();
+        reduction();
+        continue;
+      }
+      // Round down once in tenths of a percentage point so the cut rounds up.
+      const tenths = Math.floor(factor * 1000);
+      const tone = factor >= 1 ? "metric-good" : factor === 0 ? "metric-bad" : "metric-warn";
+      pace(factor > 0 && !tenths ? "<0.1%" : pct(tenths / 10), tone);
+      reduction(pct(Math.max(0, 1000 - tenths) / 10), tone);
+    }
   }
 
   function planLifetime({ plan_lifetimes = [], filters, accounts }, live) {
@@ -619,22 +667,7 @@ const usageReport = (() => {
           tr.append(el("td", pace), extra);
         }
       }
-      if (projection) {
-        const row = table.createTFoot().insertRow();
-        const title = el("th", "Pool gaps");
-        title.colSpan = 2;
-        row.append(title);
-        for (const gaps of [projection.workweek?.gaps, projection.gaps]) {
-          const cell = el("td", "—");
-          cell.colSpan = 2;
-          if (gaps) {
-            const duration = gaps.reduce((sum, g) => sum + (Date.parse(g.end) - Date.parse(g.start)), 0);
-            cell.textContent = gaps.length ? gaps.length + (gaps.length === 1 ? " gap · " : " gaps · ") + hours(duration / 3600000) : "None";
-            cell.className = gaps.length ? "metric-warn" : "metric-good";
-          }
-          row.append(cell);
-        }
-      }
+      if (projection) planFooter(table, projection, hours);
       list.append(header, table);
       if (!plans.some(t => t.windows))
         list.append(el("small", "No measured time to 100% for these dates and accounts."));
@@ -642,7 +675,49 @@ const usageReport = (() => {
     section.hidden = !list.children.length;
   }
 
-  function forecasts({ pool_history, forecast_scores }) {
+  function adaptiveShare(v) {
+    if (v === 0) return "0% (full fallback)";
+    if (v < 0.0001) return "<0.01%";
+    if (v > 0.9999 && v < 1) return ">99.99%";
+    return pct(v * 100);
+  }
+
+  function adaptiveComparison(item, provider, scores) {
+    byId("statsAdaptive").hidden = false;
+    const error = n => n !== 0 && Math.abs(n) < 0.01 ? n.toPrecision(2) : fmt(n);
+    const mae = s => error(s.baseline_mae) + " → " + error(s.candidate_mae);
+    const signed = n => (n > 0 ? "+" : "") + error(n);
+    const lines = scores.filter(s => s.period === "all").map(s =>
+      s.hours + "h " + mae(s) + " pts (n=" + fmt(s.samples) + (s.coverage === 0 ? " · full fallback" : "") + ")");
+    item.append(el("small", lines.length ? "Paired MAE · current → adaptive · " + lines.join("   /   ") :
+      "Waiting for paired forecast readings."));
+    if (!scores.length) return;
+    const table = el("table");
+    table.setAttribute("aria-label", provider + " paired forecast errors in pool percentage points");
+    const header = table.createTHead().insertRow();
+    for (const name of [provider, "Ahead", "Pairs", "Adaptive share", "MAE · current → adaptive", "Bias · current → adaptive", "Forecast starts"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    for (const [period, label] of [["all", "All"], ["weekday", "Weekdays"], ["weekend", "Weekends"]]) {
+      const rows = scores.filter(s => s.period === period);
+      if (!rows.length) {
+        const empty = el("td", "No paired forecasts");
+        empty.colSpan = 6;
+        body.insertRow().append(el("th", label), empty);
+      }
+      for (const s of rows) {
+        const range = stamp(s.first_at) + (s.last_at !== s.first_at ? " – " + stamp(s.last_at) : "");
+        body.insertRow().append(el("th", label), el("td", s.hours + "h"), el("td", fmt(s.samples)),
+          el("td", adaptiveShare(s.coverage)), el("td", mae(s)),
+          el("td", signed(s.baseline_bias) + " → " + signed(s.candidate_bias)), el("td", range));
+      }
+    }
+    byId("statsAdaptiveRows").append(table);
+  }
+
+  function forecasts({ pool_history, forecast_scores, adaptive_scores }) {
+    byId("statsAdaptive").hidden = true;
+    byId("statsAdaptiveRows").replaceChildren();
     byId("statsForecast").hidden = !pool_history?.length;
     if (!pool_history?.length) return;
     const list = byId("statsForecastRows");
@@ -653,10 +728,15 @@ const usageReport = (() => {
       const horizon = s => (s.mode ? s.mode + " · " : "") + s.hours + "h";
       const lines = scores.map(s => horizon(s) + " · " + s.mae.toFixed(1) + " pts (n=" + fmt(s.samples) + ")");
       const item = el("div");
-      item.append(el("strong", sample.provider === "claude" ? "Claude" : "Codex"),
-        el("span", " · " + (lines.join("   /   ") || "Waiting for comparable readings")),
-        el("small", "Last snapshot " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "")));
-      if (scores.length) item.title = scores.map(s => horizon(s) + " · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
+      const provider = sample.provider === "claude" ? "Claude" : "Codex";
+      const current = el("span", " · " + (lines.join("   /   ") || "Waiting for comparable readings"));
+      if (scores.length) current.title = scores.map(s => horizon(s) + " · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
+      const covered = Number.isFinite(sample.adaptive_coverage);
+      item.append(el("strong", provider), current,
+        el("small", "Last snapshot " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "") +
+          (covered ? " · 24h adaptive share " + adaptiveShare(sample.adaptive_coverage) : "")));
+      const pairs = (adaptive_scores || []).filter(r => r.provider === sample.provider && r.samples > 0);
+      if (covered || pairs.length) adaptiveComparison(item, provider, pairs);
       list.append(item);
     }
   }

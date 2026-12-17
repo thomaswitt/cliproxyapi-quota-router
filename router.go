@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.6.0-pre1"
+const pluginVersion = "0.6.0-pre2"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
@@ -717,16 +717,17 @@ func (r *router) overview(now time.Time) any {
 }
 
 func (r *router) overviewWithWorkweek(now time.Time, workweek *time.Location) any {
-	status, plans := r.dashboardSnapshot(now, workweek)
+	status, plans := r.dashboardSnapshot(now)
 	if workweek != nil {
 		for _, p := range plans {
 			p.compareResets()
+			p.compareSchedules(workweek)
 		}
 	}
 	return status
 }
 
-func (r *router) dashboardSnapshot(now time.Time, workweek *time.Location) (map[string]any, map[string]*capacityPlan) {
+func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*capacityPlan) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	rows := make([]row, 0, len(r.inventory))
@@ -770,7 +771,7 @@ func (r *router) dashboardSnapshot(now time.Time, workweek *time.Location) (map[
 	if status == "" && r.config.Enabled && r.hostProxy == nil {
 		status = "Waiting for host proxy settings"
 	}
-	plans := r.trends.capacity(rows, now, workweek)
+	plans := r.trends.capacity(rows, now)
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
 		"settings": map[string]bool{

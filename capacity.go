@@ -17,6 +17,7 @@ type capacityPlan struct {
 	Remaining         float64                    `json:"remaining"`
 	DemandPerDay      float64                    `json:"demand_per_day"`
 	SustainablePerDay float64                    `json:"sustainable_per_day"`
+	GapFreeFactor     *float64                   `json:"gap_free_factor,omitempty"`
 	Unmet             float64                    `json:"unmet"`
 	Unused            float64                    `json:"unused"`
 	Points            []capacityPoint            `json:"points"`
@@ -56,9 +57,10 @@ func (p *capacityPlan) rate(at time.Time) float64 { return p.hourly[at.Hour()] }
 
 // Average demand per calendar day and uncovered demand over the same 168h.
 type capacityScenario struct {
-	DemandPerDay float64       `json:"demand_per_day"`
-	Unmet        float64       `json:"unmet"`
-	Gaps         []capacityGap `json:"gaps"`
+	DemandPerDay  float64       `json:"demand_per_day"`
+	GapFreeFactor *float64      `json:"gap_free_factor,omitempty"`
+	Unmet         float64       `json:"unmet"`
+	Gaps          []capacityGap `json:"gaps"`
 }
 
 // Each account resets at most once in the seven-day projection. Limits are
@@ -242,14 +244,19 @@ func observedDemand(h *quotaHistory, members []capacityMember, now time.Time) de
 		d.spent[0] = rate * d.elapsed[0].Hours()
 		return d
 	}
+	h.sweepDemand(members, now.Add(-week), now, d.observe)
+	return d
+}
+
+func (h *quotaHistory) sweepDemand(members []capacityMember, since, now time.Time, observe func(time.Time, time.Time, float64)) {
 	series := make([][]quotaPoint, len(members))
 	rates := make([][]float64, len(members))
 	for i, m := range members {
 		series[i] = h.series[seriesKey{m.key, "weekly"}]
-		rates[i] = h.intervalRates(m, series[i], now.Add(-week))
+		rates[i] = h.intervalRates(m, series[i], since)
 	}
 next:
-	for at := now.Add(-week); at.Before(now); {
+	for at := since; at.Before(now); {
 		until := now
 		var pace float64
 		available := false
@@ -270,7 +277,7 @@ next:
 				continue
 			}
 			if len(s) < 2 || s[1].At.After(now) {
-				return d
+				return
 			}
 			x, y := s[0], s[1]
 			if x.At.After(at) {
@@ -295,11 +302,10 @@ next:
 			}
 		}
 		if available {
-			d.observe(at, until, pace)
+			observe(at, until, pace)
 		}
 		at = until
 	}
-	return d
 }
 
 func poolGroups(rows []row) map[string][]row {
@@ -312,10 +318,10 @@ func poolGroups(rows []row) map[string][]row {
 	return groups
 }
 
-func (h *quotaHistory) capacity(rows []row, now time.Time, workweek *time.Location) map[string]*capacityPlan {
+func (h *quotaHistory) capacity(rows []row, now time.Time) map[string]*capacityPlan {
 	plans := make(map[string]*capacityPlan)
 	for provider, group := range poolGroups(rows) {
-		if p := planCapacityWithWorkweek(h, group, now, workweek); p != nil {
+		if p := planCapacity(h, group, now); p != nil {
 			plans[provider] = p
 		}
 	}
@@ -323,10 +329,6 @@ func (h *quotaHistory) capacity(rows []row, now time.Time, workweek *time.Locati
 }
 
 func planCapacity(h *quotaHistory, rows []row, now time.Time) *capacityPlan {
-	return planCapacityWithWorkweek(h, rows, now, nil)
-}
-
-func planCapacityWithWorkweek(h *quotaHistory, rows []row, now time.Time, workweek *time.Location) *capacityPlan {
 	now = now.UTC()
 	var members []capacityMember
 	var weight float64
@@ -393,15 +395,60 @@ func planCapacityWithWorkweek(h *quotaHistory, rows []row, now time.Time, workwe
 		return nil
 	}
 	p.members = slices.Clone(members)
-	if workweek != nil {
-		// Run both schedules from identical balances. The comparison never
-		// writes to the main projection's windows or changes forecast history.
-		alt := p.scenario()
-		total := alt.project(slices.Clone(members), p.rate, workweek, false)
-		p.Workweek = &capacityScenario{DemandPerDay: total / 7, Unmet: alt.Unmet, Gaps: alt.Gaps}
-	}
 	p.project(members, p.rate, nil, false)
 	return p
+}
+
+// Only Statistics requests these simulations, after releasing the router lock.
+func (p *capacityPlan) compareSchedules(workweek *time.Location) {
+	alt := p.scenario()
+	total := alt.project(slices.Clone(p.members), p.rate, workweek, false)
+	p.Workweek = &capacityScenario{DemandPerDay: total / 7, Unmet: alt.Unmet, Gaps: alt.Gaps,
+		GapFreeFactor: p.gapFreeFactor(total, alt.Gaps, workweek)}
+	p.GapFreeFactor = p.gapFreeFactor(p.DemandPerDay*7, p.Gaps, nil)
+}
+
+// At any given time the spending order is independent of demand. Increasing
+// demand can only leave less quota on each account until it resets.
+func (p *capacityPlan) gapFreeFactor(demand float64, gaps []capacityGap, workweek *time.Location) *float64 {
+	if demand <= 0 || len(p.members) == 0 {
+		return nil
+	}
+	budget := p.Remaining
+	for _, reset := range p.Resets {
+		// If any demand precedes the first usable point, even the smallest
+		// positive factor leaves a gap. Do not let rounding hide that gap.
+		if budget == 0 && len(gaps) > 0 && gaps[0].Start.Before(reset.At) {
+			return &budget
+		}
+		budget += reset.Added
+	}
+	low, high := 0.0, budget/demand
+	members := make([]capacityMember, len(p.members))
+	fits := func(scale float64) bool {
+		copy(members, p.members)
+		trial := p.scenario()
+		trial.project(members, func(at time.Time) float64 { return scale * p.rate(at) }, workweek, false)
+		return trial.Unmet == 0
+	}
+	if high == 0 || fits(high) {
+		return &high
+	}
+	if high >= 1 && fits(1) {
+		low = 1
+	}
+	for range 48 {
+		if high-low <= 1e-10*max(1, low) {
+			break
+		}
+		mid := low + (high-low)/2
+		if fits(mid) {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	return &low
 }
 
 // The reset queue is chronological. Spending follows priority, breaking ties

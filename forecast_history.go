@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS capacity_forecasts (
  hour INTEGER NOT NULL, provider TEXT NOT NULL, horizon INTEGER NOT NULL,
  mode TEXT NOT NULL, projected REAL,
  PRIMARY KEY(hour,provider,horizon)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS adaptive_forecasts (
+ hour INTEGER NOT NULL, provider TEXT NOT NULL, horizon INTEGER NOT NULL,
+ projected REAL, coverage REAL NOT NULL,
+ PRIMARY KEY(hour,provider,horizon)
 ) WITHOUT ROWID;`
 
 type poolReading struct {
@@ -130,6 +135,9 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 	}
 	defer tx.Rollback()
 	cutoff := now.Add(-storeRetention).Unix() / 3600
+	if _, err := tx.Exec("DELETE FROM adaptive_forecasts WHERE hour<?", cutoff); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM capacity_forecasts WHERE hour<?", cutoff); err != nil {
 		return err
 	}
@@ -156,6 +164,11 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 		if p.plan == nil || written == 0 {
 			continue
 		}
+		profile, err := learnAdaptive(tx, p)
+		if err != nil {
+			return err
+		}
+		candidate := p.plan.adaptiveProjection(profile)
 		for _, hours := range []int{6, 12, 24} {
 			point := p.plan.Points[hours]
 			var projected any = point.Remaining
@@ -169,6 +182,14 @@ func (s *historyStore) savePools(readings []poolReading, now time.Time) error {
 			}
 			if _, err := tx.Exec("INSERT INTO capacity_forecasts(hour,provider,horizon,mode,projected) VALUES(?,?,?,?,?)",
 				p.at.Unix()/3600, p.provider, hours, p.plan.Mode, projected); err != nil {
+				return err
+			}
+			var alternative any
+			if projected != nil {
+				alternative = candidate.Points[hours].Remaining
+			}
+			if _, err := tx.Exec("INSERT INTO adaptive_forecasts(hour,provider,horizon,projected,coverage) VALUES(?,?,?,?,?)",
+				p.at.Unix()/3600, p.provider, hours, alternative, adaptiveCoverage(profile, p.plan.Start, point.At)); err != nil {
 				return err
 			}
 		}
@@ -244,16 +265,20 @@ func (s *statisticsReport) readForecasts(ctx context.Context, tx *sql.Tx, edges 
 		}
 		s.ForecastScores = append(s.ForecastScores, f)
 	}
-	return scores.Err()
+	if err := scores.Err(); err != nil || !exists {
+		return err
+	}
+	return s.readAdaptive(ctx, tx, lo, hi, provider)
 }
 
 type forecastSample struct {
-	Provider  string  `json:"provider"`
-	At        int64   `json:"at"`
-	Remaining float64 `json:"remaining"`
-	Rate      float64 `json:"rate"`
-	Observed  int64   `json:"observed_seconds"`
-	Reset     int64   `json:"next_reset"`
-	Empty     int64   `json:"empty_at,omitempty"`
-	Oldest    int64   `json:"oldest_age"`
+	AdaptiveCoverage *float64 `json:"adaptive_coverage,omitempty"`
+	Provider         string   `json:"provider"`
+	At               int64    `json:"at"`
+	Remaining        float64  `json:"remaining"`
+	Rate             float64  `json:"rate"`
+	Observed         int64    `json:"observed_seconds"`
+	Reset            int64    `json:"next_reset"`
+	Empty            int64    `json:"empty_at,omitempty"`
+	Oldest           int64    `json:"oldest_age"`
 }

@@ -1149,16 +1149,20 @@ label input {
 }
 .statsScroll tfoot { font-weight: 600; }
 .statsScroll tr > :last-child { padding-right: 0; }
-#statsPlans .planHeading {
+.statsChart .planHeading {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: 3px 12px;
   font-size: 14px;
 }
-#statsPlans table + .planHeading { margin-top: 16px; }
-#statsPlans details { margin-top: 6px; font-size: 13px; }
-#statsPlans details small { margin-top: 5px; }
+.statsChart table + .planHeading { margin-top: 16px; }
+.statsChart details, #statsAdaptive { margin-top: 6px; font-size: 13px; }
+.statsChart details small, #statsAdaptive small, #statsResetRows > small {
+  display: block;
+  margin-top: 5px;
+}
+#statsAdaptiveRows table { margin-block: 10px; }
 #statsPlans table { font-variant-numeric: tabular-nums; table-layout: fixed; }
 #statsPlans thead th.planSchedule {
   color: var(--ink);

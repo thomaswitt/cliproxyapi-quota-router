@@ -147,6 +147,7 @@ type statisticsReport struct {
 	PlanLifetimes    []planLifetime    `json:"plan_lifetimes"`
 	PoolHistory      []forecastSample  `json:"pool_history"`
 	ForecastScores   []forecastScore   `json:"forecast_scores"`
+	AdaptiveScores   []adaptiveScore   `json:"adaptive_scores"`
 	Routing          []map[string]any  `json:"routing"`
 	RoutingSince     int64             `json:"routing_since"`
 	OutcomeCoverage  string            `json:"outcome_coverage,omitempty"`

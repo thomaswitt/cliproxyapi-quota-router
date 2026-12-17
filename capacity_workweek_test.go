@@ -3,9 +3,80 @@ package main
 import (
 	"math"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 )
+
+func checkFactor(t *testing.T, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Fatal("missing sustainable pace")
+	}
+	if math.Abs(*got-want) > 1e-8 {
+		t.Fatalf("got factor %.12g, want %.12g", *got, want)
+	}
+}
+
+func TestGapFreePaceCountsBriefShortfallsAndPreservesCurrentDemand(t *testing.T) {
+	now := time.Date(2026, 12, 14, 8, 15, 0, 0, time.UTC)
+	a := capacityFixture(now, "a", 30, 20, 70*time.Hour+6*time.Minute)
+	b := capacityFixture(now, "b", 30, 5, 70*time.Hour+6*time.Minute)
+	p := planCapacity(nil, []row{a, b}, now)
+	if p.GapFreeFactor != nil || len(p.Gaps) != 1 || p.Gaps[0].End.Sub(p.Gaps[0].Start) != 6*time.Minute {
+		t.Fatal("expected a six-minute gap and no comparison for normal polling")
+	}
+	p.compareSchedules(time.UTC)
+	checkFactor(t, p.GapFreeFactor, 70/70.1)
+	checkFactor(t, p.Workweek.GapFreeFactor, 70/70.1)
+	for _, zone := range []*time.Location{nil, time.UTC} {
+		last := 0.0
+		for i := 0; i <= 25; i++ {
+			trial := p.scenario()
+			trial.project(slices.Clone(p.members), func(at time.Time) float64 {
+				return p.rate(at) * float64(i) / 10
+			}, zone, false)
+			if trial.Unmet < last {
+				t.Fatal("higher demand reduced unmet demand")
+			}
+			last = trial.Unmet
+			if i == 10 && zone == nil && !reflect.DeepEqual(trial.Gaps, p.Gaps) {
+				t.Fatal("factor one must reproduce the baseline")
+			}
+		}
+	}
+	if p.gapFreeFactor(0, nil, nil) != nil || (&capacityPlan{}).gapFreeFactor(168, nil, nil) != nil {
+		t.Fatal("cannot estimate pace for zero demand or missing members")
+	}
+}
+
+func TestGapFreePaceEmptyUntilFirstReset(t *testing.T) {
+	for _, day := range []int{14, 19} { // Monday, Saturday
+		now := time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC)
+		p := planCapacityWithWorkweek(nil, []row{capacityFixture(now, "a", 100, 1, 12*time.Hour)}, now, time.UTC)
+		if *p.GapFreeFactor != 0 || (day == 14 && *p.Workweek.GapFreeFactor != 0) {
+			t.Fatal("empty pool cannot sustain any positive pace before the reset")
+		}
+		if day == 19 {
+			checkFactor(t, p.Workweek.GapFreeFactor, 100.0/120)
+		}
+	}
+}
+
+func TestGapFreePaceCanExceedOne(t *testing.T) {
+	now := time.Date(2026, 12, 14, 8, 15, 0, 0, time.UTC)
+	p := planCapacity(nil, []row{capacityFixture(now, "a", 0, 20, 84*time.Hour)}, now)
+	p.compareSchedules(time.UTC)
+	checkFactor(t, p.GapFreeFactor, 100.0/84)
+}
+
+func planCapacityWithWorkweek(h *quotaHistory, rows []row, now time.Time, workweek *time.Location) *capacityPlan {
+	p := planCapacity(h, rows, now)
+	if p != nil {
+		p.compareSchedules(workweek)
+	}
+	return p
+}
 
 func TestCapacityWorkweekKeepsWeekendResetAndRestoresReserve(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC) // Friday
@@ -18,6 +89,9 @@ func TestCapacityWorkweekKeepsWeekendResetAndRestoresReserve(t *testing.T) {
 		t.Fatal("expected seven-day demand of 168 with 5 + 80 points available")
 	}
 	w := p.Workweek
+	checkFactor(t, p.GapFreeFactor, 5.0/22)
+	checkFactor(t, w.GapFreeFactor, 5.0/12)
+	p.GapFreeFactor = nil
 	p.Workweek = nil
 	if !reflect.DeepEqual(full, p) {
 		t.Fatal("workweek comparison changed the standard forecast or account cutoffs")
@@ -65,6 +139,7 @@ func TestCapacityWorkweekSplitsGapsAtLocalMidnight(t *testing.T) {
 			t.Fatal("expected the pool to be empty through the forecast horizon")
 		}
 		w := p.Workweek
+		checkFactor(t, w.GapFreeFactor, 0)
 		want := float64(168 - tc.weekendHours)
 		if w.Unmet != want || math.Abs(w.DemandPerDay*7-want) > 1e-8 || len(w.Gaps) != 2 ||
 			!w.Gaps[0].Start.Equal(now) || !w.Gaps[0].End.Equal(sat) ||
