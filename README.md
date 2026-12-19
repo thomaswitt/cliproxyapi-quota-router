@@ -115,7 +115,9 @@ The 60-second chart colors concurrent requests by model. Each column shows the m
 
 ## Quota forecast
 
-The weekly headline, capacity chart, account cards and **Weekly quota coverage** share a single simulation per provider. The top bar covers the next seven days. Green means at least one account has usable weekly quota. Red stripes mark gaps when the entire pool is empty. The list below gives the duration and local times of each gap. A gap that reaches the end of the forecast may last longer.
+The weekly balance, capacity chart, account cards and **Quota coverage** share a single weekly simulation per provider. The top bar covers the next seven days. Green means at least one account has usable weekly quota. Red stripes mark gaps when the entire pool is out of weekly quota. The list below gives the duration and local times of each weekly gap. A gap that reaches the end of the forecast may last longer.
+
+**Five-hour limits** can interrupt service even with weekly quota left. Amber stripes show the affected accounts and any resulting pool gap. A separate five-hour strip enlarges those gaps. The headline prioritizes the first interruption and gives the earliest expected return for a five-hour gap. A confirmed rejection or a 100% reading stays in effect until reset unless superseded. Missing or stale positive readings leave coverage uncertain. A provider explicitly reporting no window counts separately.
 
 Each account has a thinner bar. Green returns at the white reset mark if the renewed allowance is usable. It ends when the simulation expects the account to reach its next reserve or limit. Gray indicates no usable quota and dots indicate an unknown forecast. Hover over a green segment for its dates. The account's recent pace is available on the current segment.
 
@@ -135,7 +137,9 @@ Expand **7-day capacity** below Forecast to see a provider’s projected balance
 
 The simulation applies reserve changes from their recorded times. It starts with the average over the observed period. After 24 observed hours, it repeats a 24-hour demand profile across all seven forecast days. For each UTC clock hour it divides measured consumption by time covered across the available days. Two nights and one workday therefore still predict one night and one workday per cycle. Partial hours contribute proportionally. Each hour includes one hour at the mean to smooth sparse data, and missing hours use the mean. The profile is scaled to preserve the estimated daily total. Dates appear in local time.
 
-The simulation draws from the highest-priority account first, breaking ties by earliest reset. When a reserve or limit is reached, the next account takes over immediately. Each allowance returns at its reported reset. The first interval when no account can meet demand determines the weekly headline. Actual session bindings, model restrictions and five-hour limits can change the order or interrupt service earlier. The dashboard shows five-hour warnings separately.
+The simulation draws from the highest-priority account first, breaking ties by earliest reset. When a reserve or limit is reached, the next account takes over immediately. Each allowance returns at its reported reset. The weekly projection and its accuracy scores assume uninterrupted demand. A temporary stop can delay weekly depletion.
+
+For the next five hours, a second pass tracks both allowances separately. It transfers recent five-hour demand to the next available account, using relative plan weights as an approximation. It stops spending during a pool gap and checks for earlier recovery at each reset. Only reported five-hour windows are projected. Without a shared weekly projection, the plugin checks for overlapping known limits and individual estimates. Actual session bindings and model restrictions can change availability. The projection leaves routing unchanged.
 
 ### Forecast history and restarts
 

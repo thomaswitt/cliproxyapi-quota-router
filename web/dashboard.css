@@ -654,6 +654,18 @@ summary span {
 }
 .lane i { border-radius: 2px; }
 .lane .projected { background: var(--green); }
+.lane .shortGap, .coverageKey .shortKey::before {
+  background: repeating-linear-gradient(125deg, var(--amber) 0 4px, #cf924c 4px 8px);
+}
+.lane .shortGap { min-width: 2px; }
+.capacityChart .shortGap { fill: var(--amber); opacity: .8; }
+.shortTimeline {
+  margin-top: 16px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.shortTimeline .lane { margin: 6px 0; }
+.shortTimeline .chartScale { font-size: 12px; }
 .lane .unestimated {
   height: 0;
   top: 50%;

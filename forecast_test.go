@@ -375,15 +375,23 @@ func TestProviderGapRequiresOverlapAndCoverage(t *testing.T) {
 			t.Fatal("false gap", p)
 		}
 	}
-	b.Forecast.FiveHour = &windowForecast{LimitAt: now, Reset: now.Add(70 * time.Minute)}
+	b.FiveHour = &sessionSample{Rejected: true, At: now, Reset: now.Add(70 * time.Minute)}
+	plan := plans["claude"]
+	plan.members = []capacityMember{
+		{key: "a", left: 1, reset: a.Forecast.Weekly.Reset, weight: 0.5, limit: 100},
+		{key: "b", left: 2, reset: b.Forecast.Weekly.Reset, weight: 0.5, limit: 100},
+	}
+	for i := range plan.hourly {
+		plan.hourly[i] = 5
+	}
 	p = summarizeForecast([]row{a, b}, "memory", now, plans).Providers["claude"]
 	if !p.FiveHourGap || !p.EmptyAt.Equal(now.Add(12*time.Minute)) {
 		t.Fatal("five-hour interruption lost")
 	}
-	a.Forecast.FiveHour = b.Forecast.FiveHour
-	a.Forecast.Weekly.LimitAt = now
-	_, until, ok := projectedBlock(a, now)
-	if !ok || !until.Equal(a.Forecast.FiveHour.Reset) {
+	a.FiveHour = b.FiveHour
+	a.Current = &sample{Used: 100, At: now, Reset: a.Forecast.Weekly.Reset}
+	p = summarizeForecast([]row{a, b}, "memory", now, nil).Providers["claude"]
+	if !p.FiveHourGap || !p.Until.Equal(a.FiveHour.Reset) {
 		t.Fatal("both limits must clear")
 	}
 }
@@ -709,11 +717,11 @@ func TestElapsedPredictionCannotReplaceMissingWindow(t *testing.T) {
 	}
 	a := row{account: account{Provider: "claude"}}
 	a.Forecast.Weekly = projectWindow(points, sample{99, reset, at}, 100, false, now)
-	if _, _, complete := projectedBlock(a, now); complete {
+	if hasForecast(a, now) {
 		t.Fatal("prediction substituted for confirmed exhaustion")
 	}
 	a.Forecast.Weekly = projectWindow(nil, sample{100, reset, at}, 100, false, now)
-	if _, _, complete := projectedBlock(a, now); !complete {
+	if !hasForecast(a, now) {
 		t.Fatal("measured exhaustion ignored")
 	}
 }

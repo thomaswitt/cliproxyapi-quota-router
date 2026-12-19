@@ -75,7 +75,8 @@
               <div id="capacityPlans"></div>
               <small>
                 The projection spends usable weekly quota in priority order, moving demand to the next account at each limit or reserve.
-                Session bindings, model restrictions and five-hour limits can change actual usage.
+                Amber shows temporary five-hour limits at recent demand, weighted by plan size.
+                Only reported five-hour windows are projected. Resets, session bindings and model restrictions can change availability.
               </small>
             </details>
           </section>
@@ -84,10 +85,11 @@
           <div id="accounts"></div>
           <section id="windows" aria-labelledby="windowTitle">
             <div class="coverageHead">
-              <h2 id="windowTitle">Weekly quota coverage <span>Next 7 days</span></h2>
+              <h2 id="windowTitle">Quota coverage <span>Next 7 days</span></h2>
               <div class="coverageKey">
-                <span class="usableKey">Usable</span>
-                <span class="gapKey">Pool gap</span>
+                <span class="usableKey">Weekly quota</span>
+                <span class="shortKey">5-hour limit</span>
+                <span class="gapKey">Weekly gap</span>
                 <span class="resetKey">Weekly reset</span>
               </div>
             </div>

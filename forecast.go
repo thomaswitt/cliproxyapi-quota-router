@@ -327,12 +327,13 @@ func (a *row) canStart(now time.Time) bool {
 }
 
 type providerForecast struct {
-	FiveHourGap bool      `json:"five_hour_gap,omitempty"`
-	Accounts    int       `json:"accounts"`
-	Estimated   int       `json:"estimated"`
-	Complete    bool      `json:"complete"`
-	EmptyAt     time.Time `json:"empty_at,omitzero"`
-	Until       time.Time `json:"until,omitzero"`
+	ShortTerm   *fiveHourOutlook `json:"short_term,omitempty"`
+	FiveHourGap bool             `json:"five_hour_gap,omitempty"`
+	Accounts    int              `json:"accounts"`
+	Estimated   int              `json:"estimated"`
+	Complete    bool             `json:"complete"`
+	EmptyAt     time.Time        `json:"empty_at,omitzero"`
+	Until       time.Time        `json:"until,omitzero"`
 }
 
 type forecastSummary struct {
@@ -341,73 +342,41 @@ type forecastSummary struct {
 	Providers      map[string]*providerForecast `json:"providers"`
 }
 
-// Once one window blocks an account, spending on its other window may stop.
-// Only project to the first limit. If both are already blocked, both must clear.
-func projectedBlock(a row, now time.Time) (time.Time, time.Time, bool) {
-	w, h := a.Forecast.Weekly, a.Forecast.FiveHour
-	known := a.Forecast.covers(a.observation, now)
-	var start, end time.Time
-	for _, window := range []*windowForecast{w, h} {
-		if window == nil || window.LimitAt.IsZero() {
-			continue
-		}
-		if start.IsZero() || window.LimitAt.Before(start) {
-			start, end = window.LimitAt, window.Reset
-		} else if window.LimitAt.Equal(start) && window.Reset.After(end) {
-			end = window.Reset
-		}
-	}
-	return start, end, known || (w != nil && w.Reached) || (h != nil && h.Reached)
+func hasForecast(a row, now time.Time) bool {
+	return a.Forecast.covers(a.observation, now) || weeklyHoldUntil(a, now).After(now) ||
+		confirmedFiveHour(a.FiveHour, now) || a.Forecast.Weekly != nil && a.Forecast.Weekly.Reached
 }
 
-// A five-hour interruption can precede the shared plan's first weekly gap.
-// The short-term weekly estimates used for routing never predict pool outages.
+// Keep weekly demand, snapshot scoring and routing independent of the
+// short-lived forecast. The headline reports the first interruption.
 func summarizeForecast(rows []row, storage string, now time.Time, plans map[string]*capacityPlan) forecastSummary {
 	summary := forecastSummary{storage, int(riskHorizon.Minutes()), map[string]*providerForecast{}}
-	for _, a := range rows {
-		if !a.inPool() {
-			continue
-		}
-		p := summary.Providers[a.Provider]
-		if p == nil {
-			p = &providerForecast{Complete: true}
-			summary.Providers[a.Provider] = p
-		}
-		p.Accounts++
-		if w := a.Forecast.Weekly; w != nil && !w.Reached {
-			a.Forecast.Weekly = &windowForecast{Reset: w.Reset}
-		}
-		if plan := plans[a.Provider]; plan != nil {
-			if w := plan.Windows[a.Forecast.PoolKey]; w != nil {
-				a.Forecast.Weekly = &windowForecast{LimitAt: w.LimitAt, Reset: w.Reset, Reached: w.Remaining == 0}
+	for provider, group := range poolGroups(rows) {
+		plan := plans[provider]
+		p := &providerForecast{Accounts: len(group)}
+		summary.Providers[provider] = p
+		for _, a := range group {
+			if hasForecast(a, now) {
+				p.Estimated++
 			}
 		}
-		start, end, known := projectedBlock(a, now)
-		if fh := a.Forecast.FiveHour; fh != nil && !start.IsZero() && fh.LimitAt.Equal(start) {
-			p.FiveHourGap = true
-		}
-		if known {
-			p.Estimated++
-		} else {
-			p.Complete = false
-		}
-		if p.Accounts == 1 || start.After(p.EmptyAt) {
-			p.EmptyAt = start
-		}
-		if p.Accounts == 1 || end.Before(p.Until) {
-			p.Until = end
-		}
-	}
-	for provider, p := range summary.Providers {
-		if !p.Complete || !p.FiveHourGap || p.EmptyAt.IsZero() || !p.EmptyAt.Before(p.Until) {
-			p.EmptyAt, p.Until = time.Time{}, time.Time{}
-			p.FiveHourGap = false
-		}
-		if plan := plans[provider]; plan != nil {
-			p.Estimated, p.Complete = p.Accounts, true
-			if len(plan.Gaps) > 0 && (!p.FiveHourGap || !p.EmptyAt.Before(plan.Gaps[0].Start)) {
+		if plan != nil {
+			p.Estimated = p.Accounts
+			if len(plan.Gaps) > 0 {
 				p.EmptyAt, p.Until = plan.Gaps[0].Start, plan.Gaps[0].End
-				p.FiveHourGap = false
+			}
+		}
+		p.Complete = p.Estimated == p.Accounts
+		p.ShortTerm = shortTermOutlook(group, now.UTC(), plan)
+		if gaps := p.ShortTerm.Gaps; len(gaps) > 0 {
+			first := gaps[0]
+			if p.EmptyAt.IsZero() || first.Start.Before(p.EmptyAt) {
+				p.EmptyAt, p.Until = first.Start, first.End
+				p.FiveHourGap = true
+			} else if first.Start.Equal(p.Until) {
+				// A weekly reset cannot restore service during a shorter hold.
+				p.Until = first.End
+				p.FiveHourGap = true
 			}
 		}
 	}

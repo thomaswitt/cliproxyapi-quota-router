@@ -589,17 +589,77 @@ function weeklyPool(accounts, now, display = {}, plan) {
   const covered = plan.observed_hours * 3600;
   const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
   const gap = plan.gaps[0];
-  if (!gap) return balance + " · enough for 7 days" + history;
+  if (!gap) return balance + (display.weeklyOnly ? " · no weekly gap forecast" : " · enough for 7 days") + history;
   const start = Date.parse(gap.start);
   display.tone = start <= now + 60 * minute ? "metric-bad" : "metric-warn";
-  return balance + " · estimated to run out " + date(start) + history;
+  return balance + (display.weeklyOnly ? " · weekly gap at full demand " : " · estimated to run out ") + date(start) + history;
+}
+
+// The host and plugin snapshots arrive separately. Discard a superseded
+// short forecast everywhere, even when the weekly balance still matches.
+function currentOutlook(pool, accounts, now) {
+  const outlook = pool.short_term;
+  const at = Date.parse(outlook?.at);
+  if (!(at <= now && now - at < 5 * minute)) return;
+  const members = accounts.filter(poolMember);
+  if (members.length !== pool.accounts) return;
+  for (const a of members) {
+    const w = a.five_hour;
+    if (a.quota_changed || a.requiresSignIn) return;
+    if (w && Date.parse(w.reset) > at && Date.parse(w.reset) <= now) return;
+    if (freshReading(w, at) && !freshReading(w, now) && !w.rejected && w.used < 100) return;
+    const b = outlook.blocks?.[a.forecast?.pool_key];
+    if (b && (!w || Math.abs(Date.parse(b.end) - Date.parse(w.reset)) > 1000 ||
+      b.confirmed !== Boolean(w.rejected || w.used >= 100))) return;
+  }
+  return outlook;
+}
+
+function interruptionText(gap, now, outlook) {
+  const start = Date.parse(gap.start);
+  const estimated = start > Date.parse(outlook.at) || Object.values(outlook.blocks || {}).some(
+    b => !b.confirmed && Date.parse(b.start) <= start && Date.parse(b.end) > start);
+  return (estimated ? "Estimated 5-hour pool gap " : "5-hour pool gap ") +
+    (start <= now ? "now" : "from " + date(start)) + " · earliest return " + date(gap.end);
 }
 
 function poolForecast(pool, accounts, now, display = {}, plan) {
+  display.weeklyOnly = !!pool.short_term;
   const weekly = weeklyPool(accounts, now, display, plan);
   display.warning = "";
+  display.gap = false;
+  const outlook = (!plan || display.capacity) && currentOutlook(pool, accounts, now);
+  if (outlook) {
+    if (display.capacity) display.capacity = { ...plan, short_term: outlook };
+    const gap = outlook.gaps?.[0];
+    const blocks = accounts.map(a => ({ a, b: outlook.blocks?.[a.forecast?.pool_key] }))
+      .filter(({ b }) => b).sort((x, y) => Date.parse(x.b.start) - Date.parse(y.b.start));
+    if (gap) {
+      const firstWeekly = display.capacity?.gaps[0];
+      const joined = pool.five_hour_gap && firstWeekly?.end === gap.start && pool.until === gap.end;
+      display.gap = joined || !firstWeekly || Date.parse(gap.start) <= Date.parse(firstWeekly.start);
+      display.warning = joined
+        ? "Weekly and 5-hour limits " + (Date.parse(pool.empty_at) <= now ? "now" : "from " + date(pool.empty_at)) +
+          " · earliest return " + date(pool.until)
+        : interruptionText(gap, now, outlook);
+      if (display.gap) display.tone = Date.parse(joined ? pool.empty_at : gap.start) <= now + 60 * minute
+        ? "metric-bad" : "metric-warn";
+    } else if (blocks.length) {
+      const { a, b } = blocks.find(({ b }) => !b.confirmed) || blocks[0];
+      display.warning = label(a) + (b.confirmed ? " · 5-hour limit until " + date(b.end)
+        : " · estimated 5-hour limit " + date(b.start));
+    }
+    if (outlook.unknown)
+      display.warning += (display.warning ? " · " : "") + "5-hour estimate missing for " +
+        outlook.unknown + (outlook.unknown === 1 ? " account" : " accounts");
+    if (outlook.mixed && blocks.some(({ b }) => !b.confirmed)) display.warning += " · mixed plans, approximate";
+    if (outlook.unknown && display.tone !== "metric-bad") display.tone = "metric-warn";
+  } else if (pool.short_term && display.capacity) {
+    display.warning = "Awaiting updated 5-hour readings";
+    display.tone = "metric-warn";
+  }
   const start = Date.parse(pool.empty_at), end = Date.parse(pool.until);
-  if ((!plan || display.capacity) && pool.complete && pool.five_hour_gap &&
+  if (!pool.short_term && (!plan || display.capacity) && pool.complete && pool.five_hour_gap &&
       end > now && start < end && !accounts.some(staleEstimate))
     display.warning = "5-hour limits may interrupt service " + (start <= now ? "now" : "from " + date(start)) + " until " + date(end);
   if (weekly) return weekly;
@@ -643,6 +703,8 @@ function capacityChart(plan) {
   const path = points.map((point) => `${x(point.at)},${100 - point.remaining}`).join(" ");
   shape("polygon", { points: `0,100 ${path} 1008,100` }, "fill");
   shape("polyline", { points: path }, "balance");
+  for (const gap of plan.short_term?.gaps || [])
+    shape("rect", { x: x(gap.start), width: Math.max(2, x(gap.end) - x(gap.start)), height: 100 }, "shortGap");
   for (const reset of plan.resets)
     shape("line", { x1: x(reset.at), x2: x(reset.at), y2: 100 }, "reset");
   const dates = el("figcaption", undefined, "chartScale");
@@ -659,7 +721,7 @@ function capacityPanel(provider, plan) {
   for (const [title, value, tone] of [
     ["Demand / day", plan.demand_per_day, plan.demand_per_day > plan.sustainable_per_day ? "metric-warn" : "metric-good"],
     ["Sustainable / day", plan.sustainable_per_day],
-    ["Unmet demand", plan.unmet, plan.unmet > 0 ? "metric-bad" : "metric-good"],
+    ["Unmet weekly demand", plan.unmet, plan.unmet > 0 ? "metric-bad" : "metric-good"],
     ["Unused at resets", plan.unused, plan.unused > 0 ? "metric-warn" : "metric-good"],
   ]) {
     const box = el("div");
@@ -667,9 +729,11 @@ function capacityPanel(provider, plan) {
     rates.append(box);
   }
   section.append(rates, capacityChart(plan), el("small", "Hourly balance as a share of the full weekly pool. Dashed lines mark resets. Red shading marks demand gaps."));
+  for (const gap of plan.short_term?.gaps || [])
+    section.append(el("small", interruptionText(gap, Date.parse(plan.start), plan.short_term), "warn"));
   for (const gap of plan.gaps) {
     const end = Date.parse(gap.end) === Date.parse(plan.end) ? "forecast end" : date(gap.end);
-    const row = el("p", "Gap from ", "metric-bad");
+    const row = el("p", "Weekly gap at full demand from ", "metric-bad");
     row.append(el("time", date(gap.start)), " to ", el("span", end), " · ", el("span", pct(gap.unmet) + " unmet"));
     section.append(row);
   }
@@ -806,9 +870,10 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     if (display.capacity) plans.set(name, display.capacity);
     line.append(
       el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
-      el("span", text, display.tone),
+      el("span", display.gap ? display.warning : text, display.tone),
     );
-    if (display.warning) line.append(el("small", display.warning, "warn"));
+    if (display.gap) line.append(el("small", text));
+    else if (display.warning) line.append(el("small", display.warning, "warn"));
     if (settings?.[name + "_routing"]) {
       const first = preferredAccount(accounts, now);
       if (first) {
@@ -1340,7 +1405,7 @@ function coverageGaps(group, plan, axis) {
   const bar = lane();
   const accounts = Object.values(plan.windows);
   const count = accounts.filter(w => w.remaining > 0).length;
-  line.append(el("b", count + " of " + accounts.length + " usable now"), bar);
+  line.append(el("b", count + " of " + accounts.length + " with weekly quota"), bar);
   group.append(line);
   const list = el("ol", undefined, "gapList");
   let from = now;
@@ -1354,13 +1419,15 @@ function coverageGaps(group, plan, axis) {
     const duration = stop >= end && mins > 0 ? "≥" + elapsed : elapsed;
     const range = (start === now ? "Now" : date(start)) + " → " +
       (stop >= end ? "forecast end" : date(stop));
-    segment(bar, start, stop, "poolGap", "Pool gap · " + range, duration);
+    segment(bar, start, stop, "poolGap", "Weekly gap at full demand · " + range, duration);
     const item = el("li");
     item.append(el("b", duration), el("span", range));
     list.append(item);
     from = stop;
   }
   segment(bar, from, end, "projected", "Usable weekly quota through " + date(end));
+  for (const gap of plan.short_term?.gaps || [])
+    segment(bar, Date.parse(gap.start), Date.parse(gap.end), "shortGap", interruptionText(gap, now, plan.short_term));
   return list;
 }
 
@@ -1403,6 +1470,12 @@ function accountCoverage(a, plan, axis) {
       segment(bar, next, end, "depleted", "Weekly quota projected to run out " + date(next));
     }
   }
+  const block = plan?.short_term?.blocks?.[a.forecast?.pool_key];
+  if (block) {
+    const text = (block.confirmed ? "5-hour limit" : "Estimated 5-hour limit") +
+      " · " + date(block.start) + " → " + date(block.end);
+    segment(bar, Date.parse(block.start), Date.parse(block.end), "shortGap", text);
+  }
   if (reset > now && reset < end && status !== "Paused") {
     const tick = el("span", undefined, "resetTick");
     tick.style.left = x(reset) + "%";
@@ -1412,6 +1485,25 @@ function accountCoverage(a, plan, axis) {
     bar.append(tick);
   }
   return line;
+}
+
+// A 49-minute hold would occupy less than 0.5% of the weekly chart.
+function shortTimeline(outlook, now) {
+  const section = el("div", undefined, "shortTimeline");
+  const end = Date.parse(outlook.at) + 300 * minute;
+  const axis = coverageScale(now, end);
+  const bar = axis.lane();
+  const labels = el("div", undefined, "chartScale");
+  labels.append(el("span", "Now"), el("span", "Next 5 hours"), el("span", date(end)));
+  section.append(labels, bar);
+  for (const gap of outlook.gaps) {
+    const text = interruptionText(gap, now, outlook);
+    axis.segment(bar, Date.parse(gap.start), Date.parse(gap.end), "shortGap", text);
+    section.append(el("small", text, "warn"));
+  }
+  if (outlook.rate > 0) section.append(el("small", "Recent 5-hour pool pace · " + paceText(outlook.rate) +
+    (outlook.mixed ? " · approximate across plan sizes" : "")));
+  return section;
 }
 
 function drawTimeline(orderedAccounts, now, plans = new Map()) {
@@ -1426,7 +1518,11 @@ function drawTimeline(orderedAccounts, now, plans = new Map()) {
     const name = el("h3", provider === "claude" ? "Claude pool" : "Codex pool");
     if (plan) {
       const n = plan.gaps.length;
-      name.append(el("span", n ? n + (n === 1 ? " gap" : " gaps") : "No gaps", n ? "metric-bad" : "metric-good"));
+      const temporary = plan.short_term?.gaps?.length;
+      const uncertain = plan.short_term?.unknown;
+      const status = n ? n + (n === 1 ? " weekly gap" : " weekly gaps") : temporary ? "5-hour gap" :
+        uncertain ? "Partial 5-hour forecast" : "No weekly gaps";
+      name.append(el("span", status, n ? "metric-bad" : temporary || uncertain ? "metric-warn" : ""));
     } else {
       name.append(el("span", accounts.some(hasModelTraffic) ? "No projection" : "No usage yet"));
     }
@@ -1434,7 +1530,12 @@ function drawTimeline(orderedAccounts, now, plans = new Map()) {
     group.append(header);
     const gaps = plan && coverageGaps(group, plan, axis);
     for (const a of accounts) group.append(accountCoverage(a, plan, axis));
-    if (gaps?.childElementCount) group.append(gaps);
+    if (gaps?.childElementCount) {
+      if (plan.short_term?.gaps?.length)
+        group.append(el("small", "Weekly gaps assume uninterrupted demand. A 5-hour pause can delay weekly depletion."));
+      group.append(gaps);
+    }
+    if (plan?.short_term?.gaps?.length) group.append(shortTimeline(plan.short_term, now));
     groups.push(group);
   }
   byId("windows").hidden = !groups.length;
@@ -1520,11 +1621,14 @@ function mergeQuotaWindows(account, file, now) {
     const fresh = freshReading(sample, now);
     const estimate = account.forecast?.[windowMinutes === 300 ? "five_hour" : "weekly"];
     const matches = fresh && matchesEstimate(estimate, original, sample, now);
-    return { sample, source, fresh, estimate: matches ? estimate : undefined };
+    const changed = sample !== original && (!original || original.used !== sample.used ||
+      !!original.rejected !== !!sample.rejected || Math.abs(Date.parse(original.reset) - Date.parse(sample.reset)) > 1000);
+    return { sample, source, fresh, changed, estimate: matches ? estimate : undefined };
   }
   const fiveHour = merge(300, account.five_hour, account.five_hour_source, account.five_hour_absent_at);
   const weekly = merge(10080, account.sample, account.sample_source, account.weekly_absent_at);
   return {
+    quota_changed: fiveHour.changed || weekly.changed,
     five_hour: fiveHour.sample, five_hour_source: fiveHour.source, five_hour_fresh: fiveHour.fresh,
     weekly: weekly.sample, weekly_source: weekly.source, weekly_fresh: weekly.fresh,
     five_hour_estimate: fiveHour.estimate, weekly_estimate: weekly.estimate,

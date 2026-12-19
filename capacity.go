@@ -451,6 +451,19 @@ func (p *capacityPlan) gapFreeFactor(demand float64, gaps []capacityGap, workwee
 	return &low
 }
 
+func spendFirst(a, b *capacityMember, at time.Time, resetFirst bool) bool {
+	if !resetFirst && a.priority != b.priority {
+		return a.priority > b.priority
+	}
+	if a.reset.After(at) != b.reset.After(at) {
+		return a.reset.After(at)
+	}
+	if a.reset.Equal(b.reset) {
+		return a.priority > b.priority
+	}
+	return a.reset.Before(b.reset)
+}
+
 // The reset queue is chronological. Spending follows priority, breaking ties
 // by the next expiry. A renewed account can serve again immediately.
 func (p *capacityPlan) project(members []capacityMember, rate func(time.Time) float64, workweek *time.Location, resetFirst bool) float64 {
@@ -460,17 +473,7 @@ func (p *capacityPlan) project(members []capacityMember, rate func(time.Time) fl
 	}
 	rank := func(at time.Time) {
 		sort.SliceStable(order, func(i, j int) bool {
-			a, b := order[i], order[j]
-			if !resetFirst && a.priority != b.priority {
-				return a.priority > b.priority
-			}
-			if a.reset.After(at) != b.reset.After(at) {
-				return a.reset.After(at)
-			}
-			if a.reset.Equal(b.reset) {
-				return a.priority > b.priority
-			}
-			return a.reset.Before(b.reset)
+			return spendFirst(order[i], order[j], at, resetFirst)
 		})
 	}
 	rank(p.Start)

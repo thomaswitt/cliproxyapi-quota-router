@@ -897,7 +897,7 @@ test("pool coverage separates providers and lists both a resolved and open-ended
   ui.drawTimeline([a, b], now, new Map([["claude", plan]]));
   const [claude, codex] = elements.timeline.children;
   const [header, pool, account, list] = claude.children;
-  assert.equal(header.children[0].children[0].textContent, "2 gaps");
+  assert.equal(header.children[0].children[0].textContent, "2 weekly gaps");
   assert.equal(list.children.length, 2);
   assert.equal(list.children[0].children[1].textContent, "Now → " + ui.date(reset));
   assert.equal(list.children[1].children[0].textContent, "≥18h 00m");
@@ -913,7 +913,7 @@ test("pool coverage separates providers and lists both a resolved and open-ended
   delete win.next_limit_at;
   ui.drawTimeline([a], now, new Map([["claude", plan]]));
   assert.equal(elements.timeline.children.length, 1);
-  assert.equal(elements.timeline.children[0].children[0].children[0].children[0].textContent, "No gaps");
+  assert.equal(elements.timeline.children[0].children[0].children[0].children[0].textContent, "No weekly gaps");
   assert.equal(green(elements.timeline.children[0].children[1]).style.width, "100%");
 });
 
@@ -1312,4 +1312,112 @@ test("traffic lights distinguish spendable balance and the rate of adverse event
   assert.match(tone(), /metric-good/);
   row.weekly.used = 100;
   assert.match(tone(), /weeklyExhausted/);
+});
+
+test("the 5-hour headline, daily detail and enlarged strip use the same gap and clear on a newer host reading", () => {
+  const { ui, elements } = createDashboard();
+  const a = connection("team", 1, {
+    hostRequests: true, sample: { used: 80, at, reset }, forecast: { pool_key: "member" },
+    five_hour: { rejected: true, at: "2026-12-10T11:00:00Z", reset },
+  });
+  const plan = { ...projection(), gaps: [] };
+  const gap = { start: at, end: reset };
+  const pool = { accounts: 1, complete: true, five_hour_gap: true, empty_at: at, until: reset,
+    short_term: { at, blocks: { member: { ...gap, confirmed: true } }, gaps: [gap], unknown: 0 } };
+  const render = () => {
+    const { plans } = ui.drawForecast({ providers: { claude: pool } }, [a], now, settings, 0, {}, {}, { claude: plan });
+    ui.drawTimeline([a], now, plans);
+    return elements.forecastPools.children[0].children;
+  };
+  const line = render();
+  assert.equal(line[1].className, "metric-bad");
+  assert.doesNotMatch(line[1].textContent, /enough for/);
+  assert.equal(line[1].textContent, "5-hour pool gap now · earliest return " + ui.date(reset));
+  assert.match(line[2].textContent, /no weekly gap forecast/);
+  const [header, bar, member, strip] = elements.timeline.children[0].children;
+  assert.equal(header.children[0].children[0].textContent, "5-hour gap");
+  const mark = row => row.children[1].children.find(s => s.className === "shortGap");
+  assert.equal(mark(bar).title, line[1].textContent);
+  assert.match(mark(member).title, /5-hour limit/);
+  assert.equal(mark(strip).title, line[1].textContent);
+  assert.equal(mark(strip).style.width, "60%");
+  assert.equal(strip.children[2].textContent, line[1].textContent);
+  elements.capacity.open = true;
+  elements.capacity.ontoggle();
+  const svg = elements.capacityPlans.children[0].children[2].children[1];
+  assert.ok(svg.children.some(s => s.class === "shortGap"));
+  assert.equal(plan.gaps.length, 0);
+
+  plan.gaps = [{ start: new Date(now + 30 * 60_000).toISOString(), end: reset, unmet: 1 }];
+  const overlap = render();
+  assert.equal(overlap[1].textContent, line[1].textContent);
+  assert.match(overlap[2].textContent, /weekly gap at full demand/);
+  assert.match(elements.timeline.children[0].children[3].textContent, /can delay weekly depletion/);
+  plan.gaps = [];
+
+  const observed = claude({
+    "anthropic-ratelimit-unified-5h-reset": seconds,
+    "anthropic-ratelimit-unified-5h-utilization": "0.5",
+  });
+  Object.assign(a, ui.mergeQuotaWindows(a, { quota: observed }, now));
+  assert.equal(a.quota_changed, true);
+  assert.doesNotMatch(render()[1].textContent, /pool gap/);
+  assert.equal(elements.forecastPools.children[0].children[2].textContent, "Awaiting updated 5-hour readings");
+  assert.equal(mark(elements.timeline.children[0].children[1]), undefined);
+  assert.equal(elements.timeline.children[0].children.length, 3);
+});
+
+test("the first interruption takes precedence and an overlapping limit survives the weekly reset", () => {
+  const { ui, elements } = createDashboard();
+  const after = minutes => new Date(now + minutes * 60_000).toISOString();
+  const a = connection("team", 1, {
+    hostRequests: true, sample: { used: 100, at, reset: after(30) }, forecast: { pool_key: "member" },
+    five_hour: { used: 100, at, reset: after(120) },
+  });
+  const plan = projection();
+  plan.windows.member.remaining = plan.remaining = 0;
+  plan.windows.member.reset = plan.resets[0].at = after(30);
+  plan.gaps = [{ start: at, end: after(30), unmet: 1 }];
+  const pool = { accounts: 1, complete: true, five_hour_gap: true, empty_at: at, until: after(120),
+    short_term: { at, blocks: { member: { start: at, end: after(120), confirmed: true } },
+      gaps: [{ start: after(30), end: after(120) }] } };
+  const render = () => {
+    ui.drawForecast({ providers: { claude: pool } }, [a], now, settings, 0, {}, {}, { claude: plan });
+    return elements.forecastPools.children[0].children;
+  };
+  const joined = render();
+  assert.equal(joined[1].textContent, "Weekly and 5-hour limits now · earliest return " + ui.date(after(120)));
+  assert.equal(joined[1].className, "metric-bad");
+  a.sample.used = 80;
+  plan.windows.member.remaining = plan.remaining = 20;
+  plan.gaps[0].start = pool.empty_at = after(6);
+  pool.until = after(30);
+  pool.five_hour_gap = false;
+  a.five_hour.used = 90;
+  pool.short_term.blocks.member.confirmed = false;
+  pool.short_term.gaps[0].start = pool.short_term.blocks.member.start = after(44);
+  const separate = render();
+  assert.match(separate[1].textContent, new RegExp("weekly gap at full demand " + ui.date(after(6))));
+  assert.match(separate[2].textContent, new RegExp("Estimated 5-hour pool gap from " + ui.date(after(44))));
+});
+
+test("incomplete or expired five-hour coverage never promises uninterrupted service", () => {
+  const plan = { ...projection(), gaps: [] };
+  const pool = { accounts: 1, complete: true, short_term: { at, unknown: 1 } };
+  const a = connection("backup", 1, { sample: { used: 80, at, reset }, forecast: { pool_key: "member" } });
+  const display = {};
+  ui.poolForecast(pool, [a], now, display, plan);
+  assert.match(display.warning, /5-hour estimate missing for 1 account/);
+  assert.equal(display.tone, "metric-warn");
+  const older = new Date(now - 4 * 60_000).toISOString();
+  a.five_hour = { at: older, reset, used: 65 };
+  pool.short_term = { at, blocks: { member: { start: plan.points[1].at, end: reset, confirmed: false } }, mixed: true };
+  ui.poolForecast(pool, [a], now, display, plan);
+  assert.match(display.warning, /backup · estimated 5-hour limit .*mixed plans/);
+  ui.poolForecast(pool, [a], now + 60_000, display, plan);
+  assert.match(display.warning, /Awaiting updated/);
+  assert.equal(display.capacity.short_term, undefined);
+  ui.poolForecast(pool, [a], now + 300_000, display, plan);
+  assert.equal(display.warning, "");
+  assert.equal(display.capacity, undefined);
 });
