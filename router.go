@@ -295,6 +295,7 @@ func (r *router) scanInventory() {
 		r.mu.Lock()
 		r.inventoryError = "Unable to load connections"
 		r.inventoryReady = false
+		r.resolveRequests(nil, time.Now())
 		r.notifyQuotaWaiters()
 		r.mu.Unlock()
 		return
@@ -551,6 +552,7 @@ func decision(p rule, s *sample, now time.Time) (string, bool) {
 // Both replaceInventory and setAttempt run under the router's write lock.
 func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	r.pruneQuotaWaits(now)
+	r.resolveRequests(inventory, now)
 	for key, f := range r.trends.usage.failures {
 		if now.Sub(f.completed) >= time.Hour {
 			delete(r.trends.usage.failures, key)
@@ -681,8 +683,11 @@ func (r *router) intercept(requestID, id, model string, now time.Time) any {
 func (r *router) interceptWithBinding(requestID, id, model string, meta bindingMetadata, now time.Time) any {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var observed *requestObservation
 	if !meta.Count && r.config.saveBindings() {
 		r.recordCoverage(id, model, now)
+		// request.complete can arrive while awaitQuota releases the lock.
+		observed = r.observeRequest(requestID, id, model, now)
 	}
 	arrived := now
 	gate, override, grant := r.admission(id, meta, now)
@@ -690,7 +695,7 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 		var abort bool
 		now, abort = r.awaitQuota(requestID, id, meta, now)
 		if abort {
-			return quotaRejection("unknown", false, 5)
+			return observed.quotaRejection("unknown", false, 5)
 		}
 		gate, override, grant = r.admission(id, meta, now)
 	}
@@ -698,7 +703,7 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 	if gate == "unknown" {
 		// Missing information is not a release or a committed rebind.
 		r.setAttempt(requestID, attempt{}, now)
-		return quotaRejection(gate, false, r.retrySeconds(id, now))
+		return observed.quotaRejection(gate, false, r.retrySeconds(id, now))
 	}
 	point := r.bindingForAttempt(meta, id, now)
 	if previous := r.active[requestID]; previous.ID != id && !point.At.IsZero() && previous.binding.Key == point.Key {
@@ -728,20 +733,26 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 	}
 	r.saveBinding(point, false)
 	r.setAttempt(requestID, attempt{}, now)
-	return quotaRejection(gate, override || (policy.Limit != nil && *policy.Limit == 100), 0)
+	return observed.quotaRejection(gate, override || (policy.Limit != nil && *policy.Limit == 100), 0)
 }
 
-func quotaRejection(gate string, exhausted bool, retrySeconds int) any {
+func (o *requestObservation) quotaRejection(gate string, exhausted bool, retrySeconds int) any {
 	headers := http.Header{"Content-Type": {"application/json"}}
 	status := http.StatusTooManyRequests
 	msg := "This connection has reached its weekly reserve."
+	detail := "weekly_reserve_429"
 	if gate == "unknown" {
 		status = http.StatusServiceUnavailable
 		headers.Set("Retry-After", fmt.Sprint(retrySeconds))
 		headers.Set("X-Should-Retry", "true")
 		msg = "The proxy has no current weekly quota reading for this connection. Retry shortly."
+		detail = "quota_unknown_503"
 	} else if exhausted {
 		msg = "This connection has exhausted its weekly quota."
+		detail = "weekly_exhausted_429"
+	}
+	if o != nil {
+		o.rejection = detail
 	}
 	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": "weekly_quota_" + gate, "message": msg}})
 	return map[string]any{"Terminate": true, "TerminateScope": "credential", "StatusCode": status, "ResponseBody": body, "ResponseHeaders": headers}
@@ -999,6 +1010,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 			return nil, err
 		}
 		r.mu.Lock()
+		r.recordRequestOutcome(req.RequestID, req.Outcome, req.StatusCode, time.Now())
 		a := r.active[req.RequestID]
 		if wait, ok := r.budgets[req.RequestID]; ok {
 			if req.RequestedModel != "" {

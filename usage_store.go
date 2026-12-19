@@ -87,6 +87,7 @@ func migrateUsage(tx *sql.Tx) error {
 	for _, field := range []struct{ table, name, definition string }{
 		{"usage_runs", "cache_tracking", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_runs", "cache_context_tracking", "INTEGER NOT NULL DEFAULT 0"},
+		{"usage_runs", "request_tracking", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_visits", "completed_ns", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_visits", "cache_ttl", "TEXT NOT NULL DEFAULT 'unknown'"},
 	} {
@@ -193,8 +194,8 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking,cache_tracking,cache_context_tracking)
-		VALUES (?,?,?,?,?,?,1,1) ON CONFLICT(run) DO UPDATE SET
+	result, err := tx.Exec(`INSERT INTO usage_runs(run,started_ns,through_ns,sequence,dropped,restore_tracking,cache_tracking,cache_context_tracking,request_tracking)
+		VALUES (?,?,?,?,?,?,1,1,1) ON CONFLICT(run) DO UPDATE SET
 		through_ns=excluded.through_ns, sequence=excluded.sequence, dropped=excluded.dropped
 		WHERE usage_runs.sequence < excluded.sequence`,
 		batch.run[:], batch.start.UnixNano(), batch.through.UnixNano(), batch.seq, batch.dropped, batch.restoreTracking)

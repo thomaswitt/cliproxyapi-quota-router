@@ -241,6 +241,10 @@ sqlite3 -readonly -header -column "$HOME/.local/share/cliproxyapi/weekly-quota-r
 
 ### Routing history
 
+**Final proxy outcomes** counts each observed generation request once when CLIProxyAPI reports completion. A reserve rejection can end with HTTP 429 before any provider attempt. A successful fallback after a quota block counts once as a success. The table separates reserve and exhaustion rejections, missing quota readings (503), and other errors. The error rate divides errors by successes plus errors. Cancellations and unknown outcomes contribute only to the total.
+
+Filters use the last monitored account and the requested model. Separate client retries count again. The proxy cannot verify delivery to a worker. Requests that never reach account selection or lack a completion report are outside this count. Tracking starts with v0.7.0 and requires SQLite history. Existing runs remain marked as untracked. Only aggregate counts go into `routing_5m`. The plugin discards the in-memory request digest after completion or expiry.
+
 **Request recovery and quota coverage** counts successful responses after waiting for a quota check, successful fallbacks after waiting and successful retries by the last provider error. A retry requires distinct executions on one proxy trace with the same provider, model and session field, with the retry starting within a minute of failure. Only the aggregate error class is retained. A client starting another request cannot be matched. Waits and retries can overlap.
 
 Five-hour coverage is sampled before each generation attempt and separates current readings, explicit absence and missing or stale data. For accounts with a weekly reserve the report also groups readings by age. Coverage and waits use the requested model. Retry statistics use the response model where available, so aliases can affect model filters.

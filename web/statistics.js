@@ -243,7 +243,7 @@ const usageReport = (() => {
     summary.replaceChildren();
     for (const [label, value, note, tone] of [
       ["Tokens", compact.format(sum.total), fmt(sum.total) + " incl. cache"],
-      ["Attempts", fmt(sum.attempts), fmt(sum.failed) + " failed", failureTone(sum.failed, sum.attempts)],
+      ["Provider attempts", fmt(sum.attempts), fmt(sum.failed) + " failed", failureTone(sum.failed, sum.attempts)],
       ["Cache read share", share(sum), compact.format(sum.read) + " tokens read"],
       ["Est. API cost", estimated(sum), fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts priced"],
     ]) {
@@ -406,6 +406,65 @@ const usageReport = (() => {
         if (!(cell.colSpan > 1)) cell.setAttribute("data-label", header.children[i].textContent);
       }
     }
+  }
+
+  function observedShare(part, total) {
+    if (!total) return "—";
+    const rate = 100 * part / total;
+    if (rate > 0 && rate < 0.01) return "<0.01%";
+    if (rate > 99.99 && rate < 100) return ">99.99%";
+    return pct(rate);
+  }
+
+  function requestOutcomes({ routing, request_outcome_since, request_outcome_partial, edges, coverageBySlot }) {
+    const records = (routing || []).filter(r => r.kind === "request_outcome");
+    const list = byId("statsRequestRows"), note = byId("statsRequestNote");
+    byId("statsRequests").hidden = false;
+    list.replaceChildren();
+    list.hidden = !records.length;
+    const notes = [];
+    if (request_outcome_since > edges[0]) notes.push("Tracking since " + stamp(request_outcome_since) + ".");
+    else if (!request_outcome_since && !records.length) notes.push("Proxy outcome tracking was unavailable for this period.");
+    else if (request_outcome_partial || coverageBySlot.some(state => state === "missing" || state === "partial"))
+      notes.push("Recording covered only part of this period.");
+    if (!records.length && request_outcome_since) notes.push("No proxy outcomes recorded for these filters.");
+    note.textContent = notes.join(" ");
+    if (!records.length) return;
+    const errors = {
+      weekly_reserve_429: "weekly reserve (429)", weekly_exhausted_429: "weekly quota exhausted (429)",
+      quota_unknown_503: "missing quota (503)", other_429: "other 429", other_503: "other 503",
+      rejected: "other rejections", failed: "other failures",
+    };
+    const table = el("table"), header = table.createTHead().insertRow();
+    table.setAttribute("aria-labelledby", "statsRequestTitle");
+    for (const name of ["Provider", "Requests", "Succeeded", "Errors", "Error rate", "Canceled", "Unknown"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    list.append(table);
+    for (const provider of ["claude", "codex"]) {
+      const counts = new Map(), count = key => counts.get(key) || 0;
+      let total = 0;
+      for (const row of records) {
+        if (row.provider !== provider) continue;
+        total += row.events;
+        counts.set(row.detail, count(row.detail) + row.events);
+      }
+      if (!total) continue;
+      const recovered = count("succeeded_after_gate"), succeeded = count("succeeded") + recovered;
+      const failed = Object.keys(errors).reduce((n, key) => n + count(key), 0);
+      const known = succeeded + failed, canceled = count("canceled");
+      const tone = failureTone(failed, known);
+      const name = provider === "claude" ? "Claude" : "Codex";
+      const tr = body.insertRow(), th = el("th", name);
+      th.scope = "row";
+      tr.append(th, el("td", fmt(total)), el("td", fmt(succeeded)), el("td", fmt(failed), tone),
+        el("td", observedShare(failed, known), tone),
+        el("td", fmt(canceled)), el("td", fmt(total - known - canceled)));
+      const parts = Object.entries(errors).filter(([key]) => count(key)).map(([key, label]) => fmt(count(key)) + " " + label);
+      if (recovered) parts.push(fmt(recovered) + " succeeded after a quota block");
+      if (parts.length) list.append(el("small", name + " · " + parts.join(" · ")));
+    }
+    stackLabels(table, header, body);
   }
 
   function cacheHealth({ usage, edges, cache_health, cache_health_since, cache_contexts, cache_context_since }) {
@@ -604,7 +663,7 @@ const usageReport = (() => {
   }
 
   function routing({ routing, routing_since, outcome_coverage, edges }) {
-    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded"].includes(r.kind));
+    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded", "request_outcome"].includes(r.kind));
     byId("statsRouting").hidden = !routing?.length;
     if (!routing?.length) return;
     const count = (kind, detail) => routing.reduce((n, r) =>
@@ -1091,7 +1150,7 @@ const usageReport = (() => {
     const info = [];
     if (!enabled) info.push("SQLite history is paused.");
     if (!available) info.push("No SQLite history available.");
-    else if (!usage.length) info.push("No attempts recorded for these filters and dates.");
+    else if (!usage.length) info.push("No provider attempts recorded for these filters and dates.");
     else if (from > edges[0] + 300) info.push("Usage history starts " + stamp(from) + ".");
     if (run_dropped) info.push("Some usage reports were dropped during recording. Totals may be incomplete.");
     notice(info.join(" "));
@@ -1100,6 +1159,7 @@ const usageReport = (() => {
     byId("statsExport").disabled = !usage.length;
     if (!available) return;
     options(report);
+    requestOutcomes(report);
     if (usage.length) {
       totals(report.sum);
       chart();

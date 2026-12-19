@@ -72,7 +72,8 @@ func TestQuotaWaitAccounting(t *testing.T) {
 			}
 		}
 		key.bucket = historyBucket(time.Now())
-		if got[routingKey{key, "", "quota_wait", "succeeded"}] != 1 || len(got) != 3 {
+		if got[routingKey{key, "", "quota_wait", "succeeded"}] != 1 ||
+			got[routingKey{key, "", "request_outcome", "succeeded"}] != 1 || len(got) != 4 {
 			t.Fatalf("success not counted exactly once: %+v", got)
 		}
 	})

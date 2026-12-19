@@ -1202,7 +1202,8 @@ label input {
 }
 .statsChart table + .planHeading { margin-top: 16px; }
 .statsChart details, #statsAdaptive { margin-top: 6px; font-size: 13px; }
-.statsChart details small, #statsAdaptive small, #statsResetRows > small, #statsRecoveryRows > small {
+.statsChart details small, #statsAdaptive small, #statsResetRows > small, #statsRecoveryRows > small,
+#statsRequestRows > small, #statsCacheTTL > small {
   display: block;
   margin-top: 5px;
 }

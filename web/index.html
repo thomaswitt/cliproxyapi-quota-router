@@ -149,6 +149,15 @@
           </div>
           <p id="statsNotice" role="status" hidden></p>
           <div id="statsContent" hidden>
+            <section id="statsRequests" class="statsChart" hidden>
+              <h3 id="statsRequestTitle">Final proxy outcomes</h3>
+              <div id="statsRequestRows" class="statsScroll"></div>
+              <small id="statsRequestNote"></small>
+              <details><summary>Which requests count?</summary>
+                <small>Each recorded proxy completion counts once after account selection. A request can have several provider attempts or a quota block before any attempt. Separate client retries count again. The proxy cannot confirm delivery to the worker.</small>
+                <small>Error rate divides final errors by successes plus errors. Canceled and unknown outcomes count only toward the total. Filters use the last selected account and the requested model.</small>
+              </details>
+            </section>
             <div id="statsUsage">
               <div id="statsTotals"></div>
               <section class="statsChart">

@@ -489,6 +489,71 @@ test("binding events combine accounts by slot and preserve earlier restores acro
   assert.match(elements.statsEventPlot.children[0].textContent, /No binding events/);
 });
 
+test("final proxy outcomes include recovered requests once and exclude cancellations and unknowns from the error rate", async () => {
+  const data = {
+    enabled: true, available: true, usage: [{ ...base, failed: 97 }], quota: [], timing: [],
+    request_outcome_since: Math.floor(new Date().setHours(13, 0, 0, 0) / 1000),
+    routing: [
+      ["succeeded", 900], ["succeeded_after_gate", 50], ["weekly_reserve_429", 10], ["weekly_reserve_429", 5],
+      ["weekly_exhausted_429", 10], ["quota_unknown_503", 5], ["other_429", 10], ["other_503", 5],
+      ["rejected", 2], ["failed", 3], ["canceled", 8], ["unknown", 4],
+    ].map(([detail, events]) => ({ kind: "request_outcome", detail, provider: "claude", events })),
+  };
+  data.routing.push({ provider: "codex", kind: "request_outcome", detail: "canceled", events: 3 });
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsRequests.hidden, false);
+  assert.equal(elements.statsRouting.hidden, true);
+  assert.equal(elements.statsRecovery.hidden, true);
+  assert.match(elements.statsRequestNote.textContent, /Tracking since/);
+  const [table, claude] = elements.statsRequestRows.children;
+  assert.equal(table["aria-labelledby"], "statsRequestTitle");
+  const rows = table.children[1].children;
+  assert.deepEqual(rows[0].children.map(c => c.textContent), ["Claude", "1,012", "950", "50", "5%", "8", "4"]);
+  assert.equal(rows[0].children[4].className, "metric-bad");
+  assert.equal(rows[0].children[4]["data-label"], "Error rate");
+  assert.deepEqual(rows[1].children.map(c => c.textContent), ["Codex", "3", "0", "0", "—", "3", "0"]);
+  assert.match(claude.textContent, /15 weekly reserve \(429\).*10 weekly quota exhausted.*5 missing quota \(503\)/);
+  assert.match(claude.textContent, /10 other 429.*5 other 503.*2 other rejections.*3 other failures.*50 succeeded after a quota block/);
+  assert.equal(elements.statsTotals.children[1].children[0].textContent, "Provider attempts");
+  assert.equal(elements.statsTotals.children[1].children[2].textContent, "97 failed");
+});
+
+test("final proxy outcomes remain visible with only rejections and distinguish empty, partial and legacy history", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [], request_outcome_since: 1,
+    routing: [{ provider: "claude", kind: "request_outcome", detail: "weekly_reserve_429", events: 1 }],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsUsage.hidden, true);
+  assert.equal(elements.statsRequestRows.hidden, false);
+  assert.match(elements.statsNotice.textContent, /No provider attempts/);
+  assert.match(elements.statsRequestNote.textContent, /part of this period/);
+  const row = () => elements.statsRequestRows.children[0].children[1].children[0].children;
+  assert.deepEqual(row().map(c => c.textContent), ["Claude", "1", "0", "1", "100%", "0", "0"]);
+  data.routing.push({ provider: "claude", kind: "request_outcome", detail: "succeeded", events: 100000 });
+  await report.refresh();
+  assert.equal(row()[4].textContent, "<0.01%");
+  assert.equal(row()[4].className, "metric-warn");
+  data.coverage = [[1, 4102444800]];
+  await report.refresh();
+  assert.equal(elements.statsRequestNote.textContent, "");
+  data.request_outcome_partial = true;
+  await report.refresh();
+  assert.match(elements.statsRequestNote.textContent, /part of this period/);
+  data.routing = [];
+  await report.refresh();
+  assert.equal(elements.statsRequestRows.hidden, true);
+  assert.equal(elements.statsRequestRows.children.length, 0);
+  assert.match(elements.statsRequestNote.textContent, /No proxy outcomes/);
+  delete data.request_outcome_since;
+  await report.refresh();
+  assert.match(elements.statsRequestNote.textContent, /unavailable/);
+});
+
 test("recovery counts completed waits separately from retries, coverage and reset exclusions", async () => {
   const data = {
     enabled: true, available: true, usage: [], quota: [], timing: [],

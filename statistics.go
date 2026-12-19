@@ -154,6 +154,8 @@ type statisticsReport struct {
 	AdaptiveScores   []adaptiveScore   `json:"adaptive_scores"`
 	Routing          []map[string]any  `json:"routing"`
 	RoutingSince     int64             `json:"routing_since"`
+	RequestSince     int64             `json:"request_outcome_since"`
+	RequestPartial   bool              `json:"request_outcome_partial"`
 	OutcomeCoverage  string            `json:"outcome_coverage,omitempty"`
 	Enabled          bool              `json:"enabled"`
 	Available        bool              `json:"available"`
@@ -311,6 +313,17 @@ func (s *statisticsReport) choices(ctx context.Context, tx *sql.Tx, labels, prov
 		if !models[model] {
 			s.Models = append(s.Models, model)
 			models[model] = true
+		}
+	}
+	// A terminal gate rejection can be the only trace of a requested
+	// model. Keep it selectable even when no provider attempt ran.
+	for _, row := range s.Routing {
+		if row["kind"] == "request_outcome" {
+			s.Accounts[row["account"].(string)] = row["provider"].(string)
+			if model := row["model"].(string); model != "" && !models[model] {
+				s.Models = append(s.Models, model)
+				models[model] = true
+			}
 		}
 	}
 	slices.Sort(s.Models)

@@ -41,6 +41,7 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	requests        map[[32]byte]*requestObservation
 	failures        map[[32]byte]retryFailure
 	outcomes        bool
 	routing         map[routingKey]int64
@@ -99,16 +100,21 @@ func (r *router) enqueueUsage(a account, model, requestID string, at, now time.T
 	h.pending = append(h.pending, d)
 }
 
+func inventoryByDigest(inventory map[string]account) map[string]account {
+	byKey := make(map[string]account, len(inventory))
+	for _, a := range inventory {
+		byKey[accountKey(account{ID: a.ID})] = a
+	}
+	return byKey
+}
+
 // A hot reload may replay callbacks before the host's first inventory is
 // ready. Only persist them once the account is confirmed to be monitored.
 func (h *usageHistory) resolve(inventory map[string]account) {
 	if len(h.waiting) == 0 {
 		return
 	}
-	byKey := make(map[string]account, len(inventory))
-	for _, a := range inventory {
-		byKey[accountKey(account{ID: a.ID})] = a
-	}
+	byKey := inventoryByDigest(inventory)
 	for _, d := range h.waiting {
 		if a, ok := byKey[d.key.account]; ok {
 			d.key.provider, d.key.account = a.Provider, accountKey(a)

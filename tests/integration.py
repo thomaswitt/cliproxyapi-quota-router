@@ -605,6 +605,18 @@ def run(source, folder, serve):
                     ).fetchone()[0]
 
             eventually(lambda: saved_waits() == 15)
+            if official:
+                # Both streaming and non-streaming requests failed before
+                # execution. The mixed 503 -> 429 chain ends in just one 429.
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    endpoints = dict(db.execute(
+                        "SELECT detail, sum(events) FROM routing_5m "
+                        "WHERE kind = 'request_outcome' GROUP BY detail"
+                    ))
+                assert endpoints == {
+                    "quota_unknown_503": 2, "weekly_reserve_429": 2, "succeeded": 15
+                }, endpoints
+                print("PASS: terminal responses match HTTP 503, 429 and 15 successes.", flush=True)
             rule({"limit": 20})
             eventually(lambda: status()["personal.json"]["gate"] == "limit")
             assert_quota_refusal(429, "weekly_quota_limit")
@@ -768,6 +780,10 @@ def run(source, folder, serve):
         assert usage["tracked_requests"] == 1 and usage["session_switches"] == 0
         assert usage["ttft_samples"] == 0 and usage["p95_ttft_ms"] is None
         Provider.five_hour_used["team"] = 61
+        if initial_official:
+            # Native fill-first must try the reserved higher-priority
+            # credential. Advice would skip it before reaching the gate.
+            switches(claude_routing=False, history_enabled=True)
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             results = [
                 pool.submit(message, True, model) for model in (MODEL, SONNET, MODEL)
@@ -785,6 +801,8 @@ def run(source, folder, serve):
             Provider.release.set()
             for result in results:
                 assert b"message_stop" in result.result()
+        if initial_official:
+            switches(claude_routing=True, history_enabled=True)
         eventually(
             lambda: (
                 (team := status()["team.json"]) and not team["active"] and team["last"]
@@ -845,6 +863,15 @@ def run(source, folder, serve):
         assert report["available"] and report["enabled"] and report["through"]
         assert report["quota"] and report["timing"]
         assert report["cache_health_since"] and isinstance(report["cache_health"], list)
+        if initial_official:
+            assert report["request_outcome_since"] > 0
+            def completed_requests():
+                stats = json.loads(api(MANAGEMENT + "/statistics", "POST", report_range)[0])
+                rows = [r for r in stats["routing"] if r["kind"] == "request_outcome"]
+                return rows if sum(r["events"] for r in rows) >= 4 else None
+            completed = eventually(completed_requests)
+            assert sum(row["events"] for row in completed) == 4, completed
+            assert sum(row["events"] for row in completed if row["detail"] == "succeeded_after_gate") == 3, completed
         assert report["plan_equivalents"] == []
         for field in ("success", "failed", "total_tokens", "cache_read_tokens"):
             assert sum(r[field] for r in report["usage"]) == sum(r[field] for r in stored)

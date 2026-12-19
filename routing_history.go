@@ -40,6 +40,18 @@ func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels m
 		edges[0]*int64(time.Second), edges[len(edges)-1]*int64(time.Second)).Scan(&s.RoutingSince, &s.OutcomeCoverage); err != nil {
 		return err
 	}
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('usage_runs') WHERE name='request_tracking')").Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		if err := tx.QueryRowContext(ctx, `SELECT
+			coalesce(min(started_ns) FILTER (WHERE request_tracking=1)/1000000000,0),
+			count(*) FILTER (WHERE request_tracking=0)>0
+			FROM usage_runs WHERE through_ns>=? AND started_ns<?`,
+			edges[0]*int64(time.Second), edges[len(edges)-1]*int64(time.Second)).Scan(&s.RequestSince, &s.RequestPartial); err != nil {
+			return err
+		}
+	}
 	rows, err := statisticsRows(ctx, tx, labels, `SELECT provider,account,model,previous,kind,detail,sum(events) AS events
  FROM routing_5m WHERE bucket>=? AND bucket<? GROUP BY provider,account,model,previous,kind,detail
  ORDER BY kind,events DESC,provider,account,model,previous,detail`, edges, false)
