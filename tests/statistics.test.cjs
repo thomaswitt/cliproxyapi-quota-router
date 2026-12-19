@@ -766,6 +766,7 @@ test("Claude cache health compares matched pause groups and separates no data fr
   const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
   await report.refresh();
   assert.equal(elements.statsCacheHealth.hidden, false);
+  assert.equal(elements.statsCacheTTL.hidden, true);
   assert.match(elements.statsCacheNote.textContent, /Tracking started/);
   const table = elements.statsCacheRows.children[0];
   assert.equal(table["aria-labelledby"], "statsCacheTitle");
@@ -784,6 +785,40 @@ test("Claude cache health compares matched pause groups and separates no data fr
   data.usage = [{ ...base, provider: "codex" }];
   await report.refresh();
   assert.equal(elements.statsCacheHealth.hidden, true);
+});
+
+test("cache TTL reports gap share and possible expiry without treating 5m as a problem", async () => {
+  const child = { child: true, eligible: 10, large: 1, large_tokens: 50000, short_tokens: 50000, long_tokens: 0,
+    previous_ttl: "5m", evidence: "possible_expiry", idle: true };
+  const data = {
+    enabled: true, available: true, usage: [base], quota: [], timing: [], cache_health_since: 1,
+    cache_health: [{ idle: true, switched: false, eligible: 24, large: 3, written_tokens: 120000, large_tokens: 120000 }],
+    cache_contexts: [
+      { ...child, model: "opus" }, { ...child, model: "sonnet" },
+      { ...child, child: false, eligible: 4, model: "opus", short_tokens: 5000, long_tokens: 15000, large_tokens: 20000 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  const panel = elements.statsCacheTTL;
+  assert.equal(panel.hidden, false);
+  const rows = () => panel.children[0].children[1].children.map(row => row.children.map(cell => cell.textContent));
+  assert.deepEqual(rows()[0], ["With parent", "20", "100,000", "—", "0%", "20 · 100%", "2 · 100,000 tokens"]);
+  assert.deepEqual(rows()[1], ["No parent link", "4", "5,000", "15,000", "75%", "4 · 100%", "1 · 20,000 tokens"]);
+  assert.equal(panel.children.some(c => c.className === "metric-warn"), false);
+  assert.match(panel.children[1].textContent, /Comparable follow-ups.*First turns are excluded.*forks/);
+  const sample = data.cache_contexts[0];
+  Object.assign(sample, { evidence: "same_account", idle: false, long_tokens: 1 });
+  await report.refresh();
+  assert.deepEqual(rows()[0].slice(4), ["<0.01%", "10 · 50%", "1 · 50,000 tokens"]);
+  data.cache_contexts = [{ ...child, evidence: "overlap", idle: false, short_tokens: 0 }];
+  await report.refresh();
+  assert.deepEqual(rows()[0], ["With parent", "10", "—", "—", "—", "0 · 0%", "0"]);
+  assert.deepEqual(rows()[1], ["No parent link", "No comparable follow-ups"]);
+  delete data.cache_contexts;
+  await report.refresh();
+  assert.equal(panel.hidden, true);
 });
 
 test("Claude write context separates parent links, prior TTL and the current write split", async () => {

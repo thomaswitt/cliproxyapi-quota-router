@@ -1219,7 +1219,7 @@ label input {
   font-weight: 600;
 }
 #statsEquivalentNote { display: block; margin-top: 6px; }
-@media (max-width: 640px) {
+@media (max-width: 820px) {
   .statsStack thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
   .statsStack :is(tbody, tr, td, th) { display: block; }
   .statsStack tbody th { padding: 8px 0 4px; font-weight: 650; }

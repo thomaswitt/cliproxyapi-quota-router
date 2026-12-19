@@ -474,6 +474,7 @@ const usageReport = (() => {
     const note = byId("statsCacheNote"), container = byId("statsCacheRows");
     const expanded = !!container.children[1]?.open;
     container.replaceChildren();
+    byId("statsCacheTTL").hidden = true;
     if (!cache_health_since) {
       note.textContent = "Cache health tracking was unavailable for this period.";
       return;
@@ -515,7 +516,46 @@ const usageReport = (() => {
     }
     if (cache_context_since > edges[0] && cache_context_since !== cache_health_since)
       note.textContent = (note.textContent + " Write context since " + stamp(cache_context_since) + ".").trim();
+    cacheTTL(cache_contexts);
     container.append(cacheContextTable(cache_contexts, expanded));
+  }
+
+  // A missing subagentPromptCacheTtl can be intentional. For short-lived
+  // agents, pricier 1h writes can outweigh all savings from longer reuse.
+  // Show the gap distribution and evidence of expiry without recommending a TTL.
+  function cacheTTL(contexts) {
+    const list = byId("statsCacheTTL");
+    const table = el("table"), header = table.createTHead().insertRow();
+    table.setAttribute("aria-label", "Claude cache write tokens by session and TTL");
+    for (const name of ["Session", "Follow-ups", "5m tokens", "1h tokens", "1h share", "Start gap ≥5m", "Possible expiry¹"])
+      header.append(el("th", name));
+    const body = table.createTBody();
+    list.replaceChildren(table);
+    list.hidden = false;
+    for (const child of [true, false]) {
+      const rows = contexts.filter(c => c.child === child);
+      const sum = key => rows.reduce((n, r) => n + r[key], 0);
+      const n = sum("eligible"), short = sum("short_tokens"), long = sum("long_tokens");
+      const tr = body.insertRow(), th = el("th", child ? "With parent" : "No parent link");
+      th.scope = "row";
+      tr.append(th);
+      if (!n) {
+        const empty = el("td", "No comparable follow-ups");
+        empty.colSpan = 6;
+        tr.append(empty);
+        continue;
+      }
+      const idle = rows.filter(c => c.idle).reduce((n, c) => n + c.eligible, 0);
+      const possible = rows.filter(c => c.evidence === "possible_expiry");
+      const writes = possible.reduce((n, c) => n + c.large, 0);
+      const tokens = possible.reduce((n, c) => n + c.large_tokens, 0);
+      tr.append(el("td", fmt(n)), el("td", short ? fmt(short) : "—"), el("td", long ? fmt(long) : "—"),
+        el("td", observedShare(long, short + long)), el("td", fmt(idle) + " · " + observedShare(idle, n)),
+        el("td", writes ? fmt(writes) + " · " + fmt(tokens) + " tokens" : "0"));
+    }
+    stackLabels(table, header, body);
+    list.append(el("small", "Comparable follow-ups only. First turns are excluded. Parent links include subagents and forks. The 1h share uses tokens with a reported TTL."),
+      el("small", "¹ Large writes on the same account after at least 5 minutes idle following a 5-minute write. Actual cache misses and savings are unknown."));
   }
 
   function cacheContextTable(contexts, expanded) {
