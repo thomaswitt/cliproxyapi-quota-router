@@ -2,16 +2,21 @@ package main
 
 import (
 	"math"
+	"slices"
 	"time"
 )
 
 type fiveHourOutlook struct {
-	At      time.Time                `json:"at"`
-	Blocks  map[string]fiveHourBlock `json:"blocks,omitempty"`
-	Gaps    []interruption           `json:"gaps,omitempty"`
-	Unknown int                      `json:"unknown"`
-	Mixed   bool                     `json:"mixed,omitempty"`
-	Rate    float64                  `json:"rate,omitempty"`
+	At           time.Time                 `json:"at"`
+	Blocks       map[string]fiveHourBlock  `json:"blocks,omitempty"`
+	Available    map[string][]interruption `json:"available,omitempty"`
+	Gaps         []interruption            `json:"gaps,omitempty"`
+	Unknown      int                       `json:"unknown"`
+	Mixed        bool                      `json:"mixed,omitempty"`
+	Rate         float64                   `json:"rate,omitempty"`
+	MissingKeys  []string                  `json:"missing_keys,omitempty"`
+	PossibleGaps []interruption            `json:"possible_gaps,omitempty"`
+	Options      *fiveHourOptions          `json:"options,omitempty"`
 }
 
 type interruption struct {
@@ -27,6 +32,7 @@ type fiveHourBlock struct {
 type shortMember struct {
 	capacityMember
 	fiveLeft   float64
+	fiveFull   float64
 	fiveReset  time.Time
 	weeklyHold time.Time
 }
@@ -72,15 +78,38 @@ func (o *fiveHourOutlook) withoutPlan(rows []row) {
 	}
 }
 
-// Weekly and five-hour percentage points are separate budgets. Carry the
-// observed short-term demand across a handoff, scaling by relative plan
-// size. A quiet fallback contributes its balance without diluting the pace.
+func (o *fiveHourOutlook) missing(key string) {
+	o.Unknown++
+	o.MissingKeys = append(o.MissingKeys, key)
+}
+
+func shortWeight(a row) float64 {
+	if w := a.Forecast.FiveHourWeight; w > 0 {
+		return w
+	}
+	return float64(a.Plan.Weight)
+}
+
+// Weekly and five-hour percentage points use separate denominators. A
+// measured short-window weight must never change the weekly allowance.
 func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOutlook {
 	o := &fiveHourOutlook{At: now, Blocks: make(map[string]fiveHourBlock)}
 	accounts := make(map[string]row, len(rows))
+	var weeklyTotal, shortTotal, pooled float64
+	teamWeight := 5.0
 	for _, a := range rows {
 		key := a.Forecast.PoolKey
 		accounts[key] = a
+		weeklyTotal += float64(a.Plan.Weight)
+		shortTotal += shortWeight(a)
+		if a.Forecast.FiveHourTeamWeight > 0 {
+			teamWeight = a.Forecast.FiveHourTeamWeight
+		} else if a.Plan.Name == "Team" && a.Plan.Weight == 5 {
+			teamWeight = shortWeight(a)
+		}
+		if a.Forecast.FiveHourPoolRate != 0 {
+			pooled = a.Forecast.FiveHourPoolRate
+		}
 		weekly := weeklyHoldUntil(a, now)
 		h := a.FiveHour
 		if confirmedFiveHour(h, now) {
@@ -89,24 +118,18 @@ func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOu
 			}
 			continue
 		}
-		if weekly.After(now) {
+		if plan != nil || weekly.After(now) {
 			continue
 		}
-		if a.Gate == "unknown" {
-			o.Unknown++
-			continue
-		}
-		switch fiveHourCoverage(a.observation, now) {
-		case "unknown":
-			o.Unknown++
-		case "measured":
-			if plan == nil {
-				f := a.Forecast.FiveHour
-				if f == nil {
-					o.Unknown++
-				} else if !f.LimitAt.IsZero() && f.LimitAt.Before(f.Reset) {
-					o.Blocks[key] = fiveHourBlock{interruption{f.LimitAt, f.Reset}, false}
-				}
+		coverage := fiveHourCoverage(a.observation, now)
+		if a.Gate == "unknown" || coverage == "unknown" {
+			o.missing(key)
+		} else if coverage == "measured" {
+			f := a.Forecast.FiveHour
+			if f == nil {
+				o.Unknown++
+			} else if !f.LimitAt.IsZero() && f.LimitAt.Before(f.Reset) {
+				o.Blocks[key] = fiveHourBlock{interruption{f.LimitAt, f.Reset}, false}
 			}
 		}
 	}
@@ -114,56 +137,120 @@ func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOu
 		o.withoutPlan(rows)
 		return o
 	}
+	end := now.Add(fiveHours)
 	members := make([]shortMember, len(plan.members))
 	var weight float64
-	var measured int
+	var available int
 	for i, m := range plan.members {
 		a := accounts[m.key]
 		s := &members[i]
 		s.capacityMember = m
-		s.fiveLeft = math.Inf(1)
 		s.weeklyHold = a.WeeklyBlockedUntil
-		h := a.FiveHour
-		if confirmedFiveHour(h, now) {
-			s.fiveLeft, s.fiveReset = 0, h.Reset
-		} else if fiveHourCoverage(a.observation, now) == "measured" {
-			s.fiveLeft, s.fiveReset = (100-*h.Used)*m.weight, h.Reset
-			if m.left > 0 && !s.weeklyHold.After(now) {
-				if a.Gate != "unknown" {
-					measured++
-				}
-				if f := a.Forecast.FiveHour; f != nil {
-					o.Rate += m.weight * f.Rate
-					// The estimate starts at the reading, not at each redraw.
-					s.fiveLeft -= m.weight * f.Rate * now.Sub(h.At).Hours()
-					if s.fiveLeft <= 0 {
-						o.Blocks[m.key] = fiveHourBlock{interruption{now, h.Reset}, false}
-					}
-				}
-			}
+		if !s.weeklyHold.Before(end) || (m.left <= 0 && (!m.reset.Before(end) || m.limit <= 0)) {
+			continue
 		}
-		if m.left > 0 {
-			if weight != 0 && weight != m.weight {
-				o.Mixed = true
-			}
-			weight = m.weight
+		s.fiveFull = 100
+		if shortTotal > 0 {
+			s.fiveFull *= shortWeight(a) / shortTotal
+		}
+		if weight != 0 && weight != s.fiveFull {
+			o.Mixed = true
+		}
+		weight = s.fiveFull
+		if o.applyShortBalance(s, a, pooled) {
+			available++
 		}
 	}
-	if o.Rate == 0 {
-		o.Unknown += measured
+	if pooled > 0 {
+		o.Rate = pooled
 	}
-	o.simulate(plan, members)
+	if o.Rate <= 0 {
+		// Even without a short pace a *confirmed* hold can coincide with
+		// depletion of the other accounts' weekly balances. Test this with
+		// every unconfirmed account allowed to serve at zero short cost.
+		o.Unknown += available
+		for i := range members {
+			m := &members[i]
+			if !confirmedFiveHour(accounts[m.key].FiveHour, now) {
+				m.fiveLeft = m.fiveFull
+			}
+		}
+	} else if o.Unknown != 0 {
+		o.withoutPlan(rows)
+		worst := &fiveHourOutlook{At: now, Rate: o.Rate, Blocks: make(map[string]fiveHourBlock)}
+		worst.simulate(plan, members, 1, time.Time{})
+		o.PossibleGaps = worst.Gaps
+		return o
+	} else {
+		o.Available = make(map[string][]interruption)
+	}
+	if len(rows) > 0 && rows[0].Provider == "claude" && weeklyTotal > 0 && shortTotal > 0 && o.Rate > 0 {
+		deficits := o.simulate(plan, slices.Clone(members), 1, time.Time{})
+		o.Options = o.options(plan, members, deficits, weeklyTotal, shortTotal, teamWeight)
+	} else {
+		o.simulate(plan, members, 1, time.Time{})
+	}
 	return o
 }
 
-// Each step ends at a reset, a change in weekly pace or the selected
-// account's first cutoff. Never predict a second unobserved short window.
-func (o *fiveHourOutlook) simulate(p *capacityPlan, members []shortMember) {
+// A fresh, explicitly absent window contributes one full budget. A stale
+// reading contributes zero to the conditional projection until a known reset.
+// Return whether this account needs a pace estimate now.
+func (o *fiveHourOutlook) applyShortBalance(m *shortMember, a row, pooled float64) bool {
+	h := a.FiveHour
+	if h != nil && !h.At.After(o.At) && h.Reset.After(o.At) {
+		m.fiveReset = h.Reset
+	}
+	if confirmedFiveHour(h, o.At) {
+		return false
+	}
+	coverage := fiveHourCoverage(a.observation, o.At)
+	if a.Gate == "unknown" || coverage == "unknown" {
+		o.missing(m.key)
+		if a.Gate == "unknown" {
+			m.fiveReset = time.Time{}
+		}
+		return false
+	}
+	active := m.left > 0 && !m.weeklyHold.After(o.At)
+	if coverage == "absent" {
+		m.fiveLeft = m.fiveFull
+		return active
+	}
+	m.fiveLeft = (100 - *h.Used) * m.fiveFull / 100
+	if f := a.Forecast.FiveHour; active && f != nil && pooled >= 0 {
+		rate := f.Rate * m.fiveFull / 100
+		if pooled == 0 {
+			o.Rate += rate
+		}
+		// Account-specific age correction only, not a second source of pool demand.
+		m.fiveLeft -= rate * o.At.Sub(h.At).Hours()
+		if m.fiveLeft <= 0 {
+			o.Blocks[m.key] = fiveHourBlock{interruption{o.At, h.Reset}, false}
+		}
+	}
+	return active
+}
+
+// Within the next five hours a known reset restores exactly one full
+// short budget. Each spend step ends at a reset, hour or budget cutoff.
+// Trials stop at the first unmet interval and never mutate the published plan.
+func (o *fiveHourOutlook) simulate(p *capacityPlan, members []shortMember, scale float64, reduceUntil time.Time) []shortDeficit {
+	var deficits []shortDeficit
+	trial := !reduceUntil.IsZero()
 	end := o.At.Add(fiveHours)
 	for at := o.At; at.Before(end); {
 		until := at.Truncate(time.Hour).Add(time.Hour)
 		if until.After(end) {
 			until = end
+		}
+		weekly, short := p.rate(at), o.Rate
+		if at.Before(reduceUntil) {
+			weekly *= scale
+			short *= scale
+			if until.After(reduceUntil) {
+				until = reduceUntil
+			}
 		}
 		var next *shortMember
 		held := false
@@ -173,7 +260,7 @@ func (o *fiveHourOutlook) simulate(p *capacityPlan, members []shortMember) {
 				m.left = m.limit * m.weight
 			}
 			if m.fiveReset.Equal(at) {
-				m.fiveLeft = math.Inf(1)
+				m.fiveLeft = m.fiveFull
 			}
 			for _, edge := range []time.Time{m.reset, m.fiveReset, m.weeklyHold} {
 				if edge.After(at) && edge.Before(until) {
@@ -190,40 +277,56 @@ func (o *fiveHourOutlook) simulate(p *capacityPlan, members []shortMember) {
 			}
 		}
 		if next == nil {
-			if held {
-				o.addGap(at, until)
+			if short > 0 || weekly > 0 {
+				deficits = append(deficits, shortDeficit{at, until, weekly})
+				if trial {
+					return deficits
+				}
+			}
+			if !trial && held {
+				o.Gaps = appendGap(o.Gaps, at, until)
 			}
 			at = until
 			continue
 		}
-		weekly := p.rate(at)
 		hours := until.Sub(at).Hours()
 		if weekly > 0 {
 			hours = min(hours, next.left/weekly)
 		}
-		if o.Rate > 0 {
-			hours = min(hours, next.fiveLeft/o.Rate)
+		if short > 0 {
+			hours = min(hours, next.fiveLeft/short)
 		}
 		stop := at.Add(max(time.Nanosecond, time.Duration(math.Round(hours*float64(time.Hour)))))
+		// Record every eligible account, including idle backups. A reset
+		// can open a second interval that a later cutoff closes again.
+		if !trial && o.Available != nil {
+			for i := range members {
+				m := &members[i]
+				if m.left > 0 && m.fiveLeft > 0 && !m.weeklyHold.After(at) {
+					o.Available[m.key] = appendGap(o.Available[m.key], at, stop)
+				}
+			}
+		}
 		next.left -= weekly * hours
-		next.fiveLeft -= o.Rate * hours
+		next.fiveLeft -= short * hours
 		if next.left <= 1e-10 {
 			next.left = 0
 		}
 		if next.fiveLeft <= 1e-10 {
 			next.fiveLeft = 0
-			if stop.Before(next.fiveReset) && (next.left > 0 || next.reset.Before(next.fiveReset)) {
+			if !trial && stop.Before(next.fiveReset) && (next.left > 0 || next.reset.Before(next.fiveReset)) {
 				o.Blocks[next.key] = fiveHourBlock{interruption{stop, next.fiveReset}, false}
 			}
 		}
 		at = stop
 	}
+	return deficits
 }
 
-func (o *fiveHourOutlook) addGap(start, end time.Time) {
-	if n := len(o.Gaps); n > 0 && o.Gaps[n-1].End.Equal(start) {
-		o.Gaps[n-1].End = end
-	} else {
-		o.Gaps = append(o.Gaps, interruption{start, end})
+func appendGap(gaps []interruption, start, end time.Time) []interruption {
+	if n := len(gaps); n > 0 && gaps[n-1].End.Equal(start) {
+		gaps[n-1].End = end
+		return gaps
 	}
+	return append(gaps, interruption{start, end})
 }

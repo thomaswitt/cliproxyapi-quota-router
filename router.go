@@ -807,6 +807,7 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 		return rows[i].Priority > rows[j].Priority
 	})
 	r.trends.setPoolRates(rows, now)
+	r.trends.setFiveHourRates(rows, now)
 	rankForecasts(rows, r.config, now)
 	providerHistory := make(map[string][]int, len(r.providerHistory))
 	providerModels := make(map[string]map[string][]int, len(r.providerHistory))
@@ -821,6 +822,11 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 		status = "Waiting for host proxy settings"
 	}
 	plans := r.trends.capacity(rows, now)
+	forecast := summarizeForecast(rows, r.trends.storage, now, plans)
+	if p := forecast.Providers["claude"]; p != nil {
+		calibration := r.trends.teamWeights(now)
+		p.TeamCalibration = &calibration
+	}
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
 		"reserve_clients": r.reserveNames(),
@@ -836,7 +842,7 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 		"binding_restores":            maps.Clone(r.restore.matches),
 		"binding_restore_load_failed": r.restore.failed,
 		"affinity_preferences":        maps.Clone(r.preferences),
-		"forecast":                    summarizeForecast(rows, r.trends.storage, now, plans),
+		"forecast":                    forecast,
 		"capacity":                    plans,
 		"usage_history_dropped":       r.trends.usage.dropped,
 		"history_by_provider":         providerHistory,

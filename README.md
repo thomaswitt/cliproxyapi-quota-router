@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.7.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.7.0) targets macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Quota coverage** shows weekly gaps and temporary five-hour limits. Open **Statistics** to compare final proxy outcomes with provider attempts and review Claude cache writes by lifetime.
+The [v0.7.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.7.0) targets macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Quota timeline** shows when accounts can serve requests again. Open **Statistics** to compare request results with provider attempts and review Claude cache writes by lifetime.
 
 **Session restore.** [CLIProxyAPI v8.1.30](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.30) and later can [restore eligible account assignments across restarts](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) with this release. Use v8.1.31 for scoped reserve access. Move previous libraries outside the plugin directory before restarting the host.
 
@@ -52,7 +52,7 @@ plugins:
 
 ## Using a reserve
 
-Click **Set reserve** or the existing reserve on an account. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Release for all this week** unlocks the rest of the allowance for every client until the provider’s weekly reset. **Restore reserve** ends the override immediately.
+Open a row under **Connections** and click **Set reserve** or the existing reserve. Leave it blank for unrestricted routing, enter **20** to keep 20%, or **100** to pause new requests. **Release for all this week** unlocks the rest of the allowance for every client until the provider’s weekly reset. **Restore reserve** ends the override immediately.
 
 Before you confirm, the dialog estimates how much additional time the release buys and how much of the gap remains until the next pool reset. It replays the weekly forecast for that provider without changing access. For a scoped release, it assumes all demand is marked and can use the full grant. A 15-minute grant only counts extra quota consumed before expiry. Session mode assumes one continuous session that claims access in the first 15 minutes. A missing forecast leaves the estimate unavailable.
 
@@ -70,7 +70,7 @@ print(hashlib.sha256(b"cli-proxy-api:caller-scope:v1\0" + key.encode()).hexdiges
 PY
 ```
 
-In the account card, choose **Reserve access…**, the client name, a duration and a whole percentage to keep for emergencies. Registration alone grants no access. Choose 15 minutes, until the weekly reset, or one session. The first marked host session to need the reserve within 15 minutes claims a single-session grant. It expires after one hour without another admitted reserve request. All dashboard grants end at reset, on restart or when the applicable reserve or client changes. **Revoke access** stops new admissions. Requests already in flight can finish.
+In the account dialog, choose **Reserve access…**, the client name, a duration and a whole percentage to keep for emergencies. Registration alone grants no access. Choose 15 minutes, until the weekly reset, or one session. The first marked host session to need the reserve within 15 minutes claims a single-session grant. It expires after one hour without another admitted reserve request. All dashboard grants end at reset, on restart or when the applicable reserve or client changes. **Revoke access** stops new admissions. Requests already in flight can finish.
 
 Set one of these values for the individual Claude Code process. Leave it out of global worker settings.
 
@@ -105,43 +105,51 @@ Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `reques
 
 The dashboard keeps active accounts at the top. Each keeps its place for 60 seconds after its last request finishes unless it becomes blocked or disabled. New activity joins the group without moving existing members. Other available accounts follow by priority, then blocked accounts by their earliest retry after all applicable limits clear. Higher priority breaks ties. Connections without a known retry time appear last. The display order has no effect on routing.
 
-The lights, cards and timeline share this order. A light shows the domain unless multiple visible accounts share it. Green means serving, blue means up next and lavender means fallback. Yellow indicates a five-hour limit and red indicates exhausted weekly quota. Red takes precedence if both limits apply. Amber marks other blocks, including the weekly reserve. Gray means disabled.
+The **Connections** table shows each account’s status, remaining allowances and next reset. An amber clock marks an older positive reading. Select a row to inspect measurement times, refresh that account, edit its reserve or see recent activity. Hover over the refresh icon or focus it for the next automatic check.
 
-Expand a limit on the account card to see when it was measured and how long it may last. Hover over the refresh icon or focus it to see the next automatic check. Dates use YYYY-MM-DD in your local time zone.
+The live traffic summary beside **Connections** opens the full model chart. Dates use YYYY-MM-DD in your local time zone.
 
 The 60-second chart colors concurrent requests by model. Each column shows the model mix at that second’s peak, and the legend shows how many are running now. Provider tabs filter the chart, 15-minute usage statistics and weekly quota coverage.
 
-![Weekly quota coverage for three example Claude accounts with an 18-hour gap before the next reset](docs/dashboard.png)
+![Four example Claude accounts with a five-hour limit blocking requests until 10:55 and a possible second interruption at 11:41](docs/dashboard.png)
 
 ## Quota forecast
 
-The weekly balance, capacity chart, account cards and **Quota coverage** share a single weekly simulation per provider. The top bar covers the next seven days. Green means at least one account has usable weekly quota. Red stripes mark gaps when the entire pool is out of weekly quota. The list below gives the duration and local times of each weekly gap. A gap that reaches the end of the forecast may last longer.
+The first card shows when requests can resume and how long the wait may last. A later interruption can follow the first reset. The weekly card shows how much of the full weekly allowance remains after reserves and whether the next seven days of demand fit after resets. **Breakdown** shows how each account contributes.
 
-Hover over the forecast to see when the plugin calculated it. Account cards may already show a newer reading from CLIProxyAPI. The forecast and Statistics use the readings that produced the simulation. A new reset time, a newly reached limit or reserve, or a cleared block invalidates the affected forecast until the next consistent update.
+**Quota timeline** below **Connections** opens on **Next 24 hours**. Choose **Next 7 days** to see resets by weekday. The top bar summarizes the provider. The rows below show when each account could serve requests, including idle backups.
 
-**Five-hour limits** can interrupt service even with weekly quota left. Amber stripes show the affected accounts and any resulting pool gap. A separate five-hour strip enlarges those gaps. The headline prioritizes the first interruption and gives the earliest expected return for a five-hour gap. A confirmed rejection or a 100% reading stays in effect until reset unless superseded. Missing or stale positive readings leave coverage uncertain. A provider explicitly reporting no window counts separately.
+- Green means both the five-hour and weekly forecasts show available quota. Amber stripes mark five-hour limits. A short gap can occur even when the weekly balance is positive.
+- The dashed line marks the end of the five-hour forecast. Blue-gray shows weekly quota alone. Red stripes signal a weekly shortage across all accounts. White marks show weekly resets.
+- Dots indicate incomplete data. Confirmed five-hour rejections and 100% readings hold through reset unless superseded. After traffic stops, a known reset can still be shown even when there is too little recent usage to estimate how long the new allowance will last.
 
-Each account has a thinner bar. Green returns at the white reset mark if the renewed allowance is usable. It ends when the simulation expects the account to reach its next reserve or limit. Gray indicates no usable quota and dots indicate an unknown forecast. Hover over a green segment for its dates. The account's recent pace is available on the current segment.
+Hover over the forecast to see when the plugin calculated it. Connection details may already show a newer reading from CLIProxyAPI. The forecast and Statistics use the readings that produced the simulation. A new reset time, a newly reached limit or reserve, or a cleared block invalidates the affected forecast until the next consistent update.
 
 **Forecast routing** uses the [session binding advisor](docs/affinity-preference.md) in CLIProxyAPI RPC schema 14 or later and requires native session affinity. Standard builds through v8.1.28 show **Forecast only**. From v8.1.29 the host can ask for a recommendation when it needs a new binding and report its decision. Existing usable bindings take precedence. Turning off a provider's routing switch restores native selection for new bindings and leaves existing sessions alone.
 
-The **Preferred** badge marks the forecast's recommendation for new sessions. **Up next** shows the host's priority order. Hover over either badge or focus it with the keyboard for details. **Serving now** shows actual traffic. The card summarizes account availability in a single status line, taking model cooldowns into account.
+The **Preferred** badge marks the forecast's recommendation for new sessions. **Up next** shows the host's priority order. Hover over either badge or focus it with the keyboard for details. The active count shows requests in progress. The status also accounts for model cooldowns.
 
-Routing and five-hour warnings use a short-term estimate for each account. It needs at least three five-minute buckets covering ten minutes or more, an increase in usage, and a reading less than five minutes old. It uses changes in the provider's reported utilization over the last 24 hours, with a one-hour half-life. A reset, a decrease in utilization, or a gap of at least an hour starts a new trend. This estimate does not set the weekly cutoff in the dashboard.
+Routing uses a short-term estimate for each account. It needs at least three five-minute buckets covering ten minutes or more, an increase in usage, and a reading less than five minutes old. It uses changes in the provider's reported utilization over the last 24 hours, with a one-hour half-life. A reset, a decrease in utilization, or a gap of at least an hour starts a new trend. This estimate does not set the weekly cutoff in the dashboard.
 
-The weekly pool estimate combines usage across accounts of one provider. It subtracts reserves and excludes disabled or paused accounts. A positive balance expires at reset or after 75 minutes, whichever comes first. A confirmed 100% utilization counts as zero remaining through its weekly reset unless superseded by a new reading. The account keeps its weight in the pool. When a saved balance contributes to the forecast, expand the entry under **Forecast settings** to see the account, measurement time and last known balance. A saved reading cannot unlock a reserve. The dashboard uses the relative Claude rate limit tiers from CLIProxyAPI as approximate weights for both consumption and capacity. If comparable tiers or shared readings are missing, the dashboard omits weekly predictions.
+The weekly pool estimate combines usage across accounts of one provider. It subtracts reserves and excludes disabled or paused accounts. A positive balance expires at reset or after 75 minutes, whichever comes first. A confirmed 100% utilization counts as zero remaining through its weekly reset unless superseded by a new reading. The account keeps its weight in the pool. Open **Breakdown** for individual balances, reserves, weights and contributions. The denominator includes depleted accounts. For example, with six Max 20x and one Team 5x, a Max account at 42% and a Team account at 68% contribute (42 × 20 + 68 × 5) / 125 = 9.44% of the full pool if all other balances are exhausted or reserved. A saved reading cannot unlock a reserve. The dashboard uses the relative Claude rate limit tiers from CLIProxyAPI as approximate weights for both consumption and capacity. If comparable tiers or shared readings are missing, the dashboard omits weekly predictions.
 
 The pool uses up to seven days of readings in a rolling window. It needs three five-minute buckets covering at least ten minutes. Unchanged readings overnight count as quiet time. A gap over 90 minutes on a spendable account, an interval crossing a reset or a fully depleted pool leaves demand unknown. Simultaneous use adds consumption while overlapping time counts once. A one-point correction within a week contributes its net change.
 
 ### Seven-day capacity (0.5.0)
 
-Expand **7-day capacity** below Forecast to see a provider’s projected balance, weekly resets, unused quota and periods of unmet demand. The chart and daily rates use percentage points of the full weighted weekly pool. A 14-point day consumes roughly one seventh of that pool. Sustainable demand is the normal weekly allowance after reserves divided by seven. A one-week reserve release increases only the current balance.
+Open **Forecast details** below the timeline to see a provider’s projected balance, weekly resets, unused quota and periods of unmet demand. The chart and daily rates use percentage points of the full weighted weekly pool. A 14-point day consumes roughly one seventh of that pool. Sustainable demand is the normal weekly allowance after reserves divided by seven. A one-week reserve release increases only the current balance.
 
 The simulation applies reserve changes from their recorded times. It starts with the average over the observed period. After 24 observed hours, it repeats a 24-hour demand profile across all seven forecast days. For each UTC clock hour it divides measured consumption by time covered across the available days. Two nights and one workday therefore still predict one night and one workday per cycle. Partial hours contribute proportionally. Each hour includes one hour at the mean to smooth sparse data, and missing hours use the mean. The profile is scaled to preserve the estimated daily total. Dates appear in local time.
 
 The simulation draws from the highest-priority account first, breaking ties by earliest reset. When a reserve or limit is reached, the next account takes over immediately. Each allowance returns at its reported reset. The weekly projection and its accuracy scores assume uninterrupted demand. A temporary stop can delay weekly depletion.
 
-For the next five hours, a second pass tracks both allowances separately. It transfers recent five-hour demand to the next available account, using relative plan weights as an approximation. It stops spending during a pool gap and checks for earlier recovery at each reset. Only reported five-hour windows are projected. Without a shared weekly projection, the plugin checks for overlapping known limits and individual estimates. Actual session bindings and model restrictions can change availability. The projection leaves routing unchanged.
+### Five-hour coverage
+
+The short-term forecast tracks both allowances for the next five hours. Its pace uses the last 60 minutes of observed consumption across the whole provider pool with a 30-minute half-life. Handoffs retain the outgoing account’s usage. Concurrent accounts add their consumption but share the same elapsed time. At least ten minutes of observations are required and the most recent interval must end within ten minutes. Measurements more than 15 minutes apart, resets and large downward corrections break an interval.
+
+A reset restores one full short allowance. A fresh report that no window is open starts with a full allowance. A stale positive reading can produce a **Possible gap** if that account cannot serve. **Plan options** identifies the missing reading and withholds sizing when the estimate is uncertain. With sufficient evidence, it simulates how many full Max or Team plans could cover the interruptions, or how much to reduce demand until recovery. The weekly scenarios remain separate. Actual session bindings and model restrictions can affect availability.
+
+Every 15 minutes the local history writer estimates Team 5x capacity relative to Max 20x from the last 14 days. It compares median API value per percentage point of the short allowance, using the same offline token prices as Statistics. Each account-window needs at least three aligned five-minute intervals and 40 points of measured consumption. At least three windows per tier must qualify, with two thirds of each group within 25% of its median. Until the estimates are consistent, or after two hours without a successful check, the short-term model uses the nominal 5:20 ratio. The estimate never changes weekly weights, routing or reserves.
 
 ### Forecast history and restarts
 
@@ -189,13 +197,13 @@ The 15-minute usage details include cache reads, cache creation, tracked request
 
 ## Usage history
 
-Open **Statistics** at the right of the provider tabs. Choose a preset or a custom range within the last 90 local calendar days. A single day gives hourly bars. Longer periods give daily bars. Filter by provider, account and model, group the table by model, account or day, or export the filtered usage as CSV with UTC interval boundaries. The report reloads on filter changes and once a minute while visible.
+Open **Statistics** at the right of the provider tabs. **Overview** shows request results and requests per recorded minute. **Usage & API cost**, **Cache & sessions**, **Routing** and **Plans** share the same date and filter controls. Each view has a separate detail dialog. Choose a preset or a custom range within the last 90 local calendar days. A single day gives hourly bars. Longer periods give daily bars. Filter by provider, account and model, group the table by model, account or day, or export the filtered usage as CSV with UTC interval boundaries. The report reloads on filter changes and once a minute while visible.
 
 The weekday heatmap shows when requests arrive. Timing histograms and costs follow the same filters as the counters. Quota and binding records cover all models. Routing filters refer to the destination and exclude events missing a selected dimension. Forecast accuracy covers the selected provider’s entire pool. Recording diagnostics such as dropped reports apply across filters.
 
 **Cache Health** compares successful Claude follow-ups less than an hour apart with usable session, model and token data. The table separates requests with a parent link (including subagents and forks) from those without one. It shows five-minute and one-hour write tokens, the one-hour share of writes with a reported lifetime, and the share of requests starting at least five minutes apart. First turns are excluded. Frequent follow-ups can make five-minute writes the economical choice.
 
-Expand **Write context** to inspect account changes, models and previous write lifetimes. A large write has positive cache creation at least as large as fresh input plus cache reads. Possible expiry counts large writes on the same account after at least five minutes since completion of a five-minute-only write. The counts cannot establish cache misses or savings.
+Open the details in **Cache & sessions** to inspect account changes, models and previous write lifetimes. A large write has positive cache creation at least as large as fresh input plus cache reads. Possible expiry counts large writes on the same account after at least five minutes since completion of a five-minute-only write. The counts cannot establish cache misses or savings.
 
 **Reset routing** compares new-session choices when at least two eligible accounts have sufficient runway and known weekly resets. It separates actual recommendations, deferrals to the host and ties. Skipped evaluations show the first step that left fewer than two comparable candidates. Reasons include availability, missing reset times, short runway, unknown five-hour windows, stale weekly readings and insufficient history. The host calls the advisor only with multiple candidates and omits earlier model exclusions. The next seven days compare spending by priority with spending by earliest reset. Both scenarios use the same demand and reserves. Weekly simulations omit session affinity, model restrictions and five-hour limits. Routing is unchanged.
 
@@ -221,7 +229,7 @@ At 6, 12 and 24 hours, both predictions use the same observed balance, pool mix 
 
 **Saved bindings** covers up to 60 minutes. Each session and model combination can have its own assignment. **Restored** counts saved assignments the proxy confirmed after its latest start. On schema 16, confirmation happens before inference, so a failed request can still have a confirmed restore. **Binding events** follows the date filter and counts confirmations and observed account switches, including those whose bindings have since expired. A dash indicates missing restore tracking.
 
-Weekly balances turn amber at 25 percentage points and red at 10. Account cards subtract any active reserve when choosing a color. Low five-hour balances stay amber. For failures and account switches, green means zero, amber means below 5% and red means at least 5% of attempts or comparable requests. The colors only affect the display.
+Weekly balances turn amber at 25 percentage points and red at 10. Account details subtract any active reserve when choosing a color. Low five-hour balances stay amber. For failures and account switches, green means zero, amber means below 5% and red means at least 5% of attempts or comparable requests. The colors only affect the display.
 
 The [offline price table](web/pricing.js) uses the [LiteLLM snapshot pinned by ccusage](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/flake.lock) on 2026-12-15. It estimates the equivalent cost at base USD API rates. Subscription charges, historical price changes, long-context tiers and speed modifiers are excluded. As in [ccusage's aggregate calculation](https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/docs/guide/cost-modes.md), writes without a reported lifetime use the standard short rate. Missing prices or token counts leave the estimate incomplete. The dashboard shows how many requests were priced.
 
@@ -245,7 +253,7 @@ sqlite3 -readonly -header -column "$HOME/.local/share/cliproxyapi/weekly-quota-r
 
 ### Routing history
 
-**Final proxy outcomes** counts each observed generation request once when CLIProxyAPI reports completion. A reserve rejection can end with HTTP 429 before any provider attempt. A successful fallback after a quota block counts once as a success. The table separates reserve and exhaustion rejections, missing quota readings (503), and other errors. The error rate divides errors by successes plus errors. Cancellations and unknown outcomes contribute only to the total.
+**Request results** counts each observed generation request once when CLIProxyAPI reports completion. A client retry starts a new request. Provider retries within one request count as separate attempts. A reserve rejection can end with HTTP 429 before any provider attempt. A successful fallback after a quota block counts once as a success. The table separates reserve and exhaustion rejections, missing quota readings (503), and other errors. The error rate divides errors by successes plus errors. Cancellations and unknown outcomes contribute only to the total.
 
 Filters use the last monitored account and the requested model. Separate client retries count again. The proxy cannot verify delivery to a worker. Requests that never reach account selection or lack a completion report are outside this count. Tracking starts with v0.7.0 and requires SQLite history. Existing runs remain marked as untracked. Only aggregate counts go into `routing_5m`. The plugin discards the in-memory request digest after completion or expiry.
 
@@ -253,7 +261,7 @@ Filters use the last monitored account and the requested model. Separate client 
 
 Five-hour coverage is sampled before each generation attempt and separates current readings, explicit absence and missing or stale data. For accounts with a weekly reserve the report also groups readings by age. Coverage and waits use the requested model. Retry statistics use the response model where available, so aliases can affect model filters.
 
-Statistics groups decisions and HTTP failure categories in five-minute intervals for 90 days. Expand **Decisions, switches and errors** to see how often the advisor suggested a change, what the host reported and which attempts succeeded. Schema 15 and later connect reports to usage via a short-lived selection digest held in memory. Reports can arrive late or go missing. Older hosts cannot confirm decisions.
+Statistics groups decisions and HTTP failure categories in five-minute intervals for 90 days. Open **Routing details** to see how often the advisor suggested a change, what the host reported and which attempts succeeded. Schema 15 and later connect reports to usage via a short-lived selection digest held in memory. Reports can arrive late or go missing. Older hosts cannot confirm decisions.
 
 - `routing_5m` separates evaluations, host outcomes, matched executions, failovers, restore lookups, returning assignments, serving-account switches and failed attempts. A successful return on the same account can happen without a confirmed restore. Silent chats are excluded from return counts.
 - Switches include both accounts and the observed context on the previous account. A retry on the same trace can supply an error class. If evidence is insufficient the context is unknown. A temporary fallback and return can count twice without a permanent change.

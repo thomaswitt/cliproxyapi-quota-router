@@ -209,3 +209,69 @@ func (r *router) recordReturn(p bindingPoint, provider string, now time.Time) {
 	}
 	r.routeEvent(now, provider, p.Account, "", old.Account, "return", detail)
 }
+
+// Request intervals share the outcome filters and the SQLite bucket boundaries.
+// Keep the chart small even for 90 days. The two outside intervals and any
+// internal pauses contribute only their actual recorded time to the rate.
+type requestInterval struct {
+	Start    int64            `json:"start"`
+	End      int64            `json:"end"`
+	Seconds  float64          `json:"seconds"`
+	Outcomes map[string]int64 `json:"outcomes"`
+}
+
+func requestIntervals(runs [][2]int64) []requestInterval {
+	if len(runs) == 0 {
+		return nil
+	}
+	const bucket = int64(5 * time.Minute)
+	const second = int64(time.Second)
+	first, last := runs[0][0]/bucket, runs[len(runs)-1][1]
+	// Use a whole number of five-minute buckets even at a partial edge.
+	buckets := (last-1)/bucket - first + 1
+	step := (buckets + 7) / 8
+	var result []requestInterval
+	for start := first * bucket; start < last; start += step * bucket {
+		end := min(start+step*bucket, last)
+		var observed int64
+		for _, span := range runs {
+			observed += max(0, min(span[1], end)-max(span[0], start))
+		}
+		result = append(result, requestInterval{
+			Start: max(start, runs[0][0]) / second, End: (end-1)/second + 1,
+			Seconds: float64(observed) / float64(second), Outcomes: make(map[string]int64),
+		})
+	}
+	return result
+}
+
+func (s *statisticsReport) readRequestIntervals(ctx context.Context, tx *sql.Tx, filter string, args []any) error {
+	if len(s.RequestIntervals) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `SELECT detail,sum(events) FROM routing_5m
+		WHERE bucket>=? AND bucket<? AND kind='request_outcome'`+filter+` GROUP BY detail`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, interval := range s.RequestIntervals {
+		rows, err := stmt.QueryContext(ctx, append([]any{interval.Start / 300, (interval.End + 299) / 300}, args...)...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var detail string
+			var count int64
+			if err := rows.Scan(&detail, &count); err != nil {
+				rows.Close()
+				return err
+			}
+			interval.Outcomes[detail] = count
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

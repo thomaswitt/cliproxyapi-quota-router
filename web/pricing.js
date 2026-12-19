@@ -5,7 +5,9 @@
 // ccusage's pinned LiteLLM data and its rules for missing write rates:
 // https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/flake.lock
 // https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/docs/guide/cost-modes.md
-const modelRates = new Map([
+// Keep this table valid JSON. The offline 5h calibration reads the same
+// embedded rows as Statistics, without a second copy of the price list.
+const claudePrices = [
   ["claude-haiku-4-5 claude-haiku-4-5-20251001", 1, 5, 0.1, 1.25, 2],
   ["claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125, 0.2],
   ["claude-sonnet-4-5 claude-sonnet-4-5-20250929 claude-sonnet-4-6", 3, 15, 0.3, 3.75, 6],
@@ -16,7 +18,10 @@ const modelRates = new Map([
   ["claude-opus-5-5", 4, 20, 0.2, 5, 8],
   ["claude-fable-5", 10, 50, 1, 12.5, 20],
   ["claude-fable-5-1", 10, 50, 0.25, 12.5, 20],
-  ["claude-fable-5-2", 8, 40, 0.2, 10, 16],
+  ["claude-fable-5-2", 8, 40, 0.2, 10, 16]
+];
+const modelRates = new Map([
+  ...claudePrices,
   ["gpt-5 gpt-5-2025-08-07 gpt-5-codex", 1.25, 10, 0.125, 1.25, 1.25],
   ["gpt-5-mini gpt-5-mini-2025-08-07 gpt-5.1-codex-mini", 0.25, 2, 0.025, 0.25, 0.25],
   ["gpt-5-nano gpt-5-nano-2025-08-07", 0.05, 0.4, 0.005, 0.05, 0.05],

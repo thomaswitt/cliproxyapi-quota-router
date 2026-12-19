@@ -709,7 +709,7 @@ def run(source, folder, serve):
         # Cover the dashboard assets, its two read APIs and at least one five-second inventory tick.
         assets = "/v0/resource/plugins/" + PLUGIN + "/"
         for asset in (
-            "overview", "dashboard.js", "dashboard.css", "pricing.js", "statistics.js"
+            "overview", "dashboard.js", "dashboard.css", "pricing.js", "statistics.js", "statistics.css"
         ):
             api(assets + asset)
         try:

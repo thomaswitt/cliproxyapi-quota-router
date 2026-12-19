@@ -238,19 +238,221 @@ const usageReport = (() => {
     return groups;
   }
 
+  function metrics(id, entries) {
+    const cells = entries.map(([name, value, note, tone]) => {
+      const cell = el("div");
+      cell.append(el("span", name), el("strong", value, tone));
+      if (note) cell.append(el("small", note));
+      return cell;
+    });
+    byId(id).replaceChildren(...cells);
+  }
+
+  function summaryTable(id, labels, rows) {
+    const table = el("table");
+    const header = table.createTHead().insertRow();
+    header.append(...labels.map(name => el("th", name)));
+    const body = table.createTBody();
+    for (const values of rows) {
+      const tr = body.insertRow();
+      for (const [i, value] of values.entries()) {
+        const cell = el(i ? "td" : "th");
+        if (!i) cell.scope = "row";
+        if (typeof value === "string") cell.textContent = value;
+        else cell.append(value);
+        tr.append(cell);
+      }
+    }
+    stackLabels(table, header, body);
+    byId(id).replaceChildren(table);
+  }
+
+  function modelLabel(name) {
+    return name.replace(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i,
+      (_, family, major, minor) => family[0].toUpperCase() + family.slice(1) + " " + major + "." + minor);
+  }
+
+  function modelTag(name) {
+    const tag = el("span", modelLabel(name), "statsKey");
+    tag.style.setProperty("--model-color", modelStyle(name).color);
+    tag.title = name;
+    return tag;
+  }
+
+  function bar(segments, scale) {
+    const track = el("div", undefined, "statsTrack");
+    for (const [amount, color] of segments) {
+      if (!(scale > 0 && amount > 0)) continue;
+      const fill = el("i");
+      fill.style.width = Math.min(100, amount / scale * 100) + "%";
+      fill.style.background = color;
+      track.append(fill);
+    }
+    return track;
+  }
+
+  function comparison(name, fraction, color, note) {
+    const row = el("div", undefined, "statsCompare");
+    row.append(el("span", name), bar([[fraction, color]], 1),
+      el("b", fraction == null ? "—" : observedShare(fraction, 1)));
+    if (note) row.append(el("small", note));
+    return row;
+  }
+
+  const errors = {
+    weekly_reserve_429: "blocked by the weekly reserve",
+    weekly_exhausted_429: "blocked because weekly quota ran out",
+    quota_unknown_503: "blocked because quota could not be checked",
+    other_429: "hit another rate limit (429)", other_503: "failed because the service was unavailable (503)",
+    rejected: "rejected for other reasons", failed: "failed for other reasons",
+  };
+  const outcomes = [
+    ["direct", "Succeeded without a quota block", "var(--green)"],
+    ["recovered", "Succeeded after a quota block", "#8acaff"],
+    ["failed", "Failed", "var(--red)"],
+    ["canceled", "Canceled", "var(--amber)"],
+    ["unknown", "Result unknown", "var(--muted)"],
+  ];
+
+  function outcomeTotals(counts) {
+    const total = Object.values(counts).reduce((sum, n) => sum + n, 0);
+    const failed = Object.keys(errors).reduce((n, key) => n + (counts[key] || 0), 0);
+    const { succeeded: direct = 0, succeeded_after_gate: recovered = 0, canceled = 0 } = counts;
+    const succeeded = direct + recovered, known = succeeded + failed;
+    return { total, direct, recovered, succeeded, failed, known, canceled, unknown: total - known - canceled };
+  }
+
+  function requestSummary(records, note) {
+    const list = byId("statsOutcomeSummary"), period = byId("statsOutcomePeriod");
+    period.textContent = note;
+    list.replaceChildren();
+    if (!records.length) return;
+    const counts = Object.create(null);
+    for (const r of records) counts[r.detail] = (counts[r.detail] || 0) + r.events;
+    const totals = outcomeTotals(counts);
+    const info = el("div"), numbers = el("dl");
+    const headline = el("h4", undefined, totals.failed ? "metric-bad" : "");
+    headline.append(el("strong", totals.known ? fmt(totals.failed) : "—"),
+      el("span", totals.known ? (totals.failed === 1 ? "request failed" : "requests failed") : "No known results"));
+    info.append(headline);
+    const top = Object.keys(errors).filter(key => counts[key]).sort((a, b) => counts[b] - counts[a])[0];
+    if (top && top !== "failed" && top !== "rejected")
+      info.append(el("small", fmt(counts[top]) + " " + errors[top], "failureReason"));
+    const intervals = report.request_intervals || [];
+    if (intervals.length) {
+      const seconds = intervals.reduce((n, i) => n + i.seconds, 0);
+      const duration = seconds < 60 ? "<1 min" : seconds < 3600 ? fmt(Math.floor(seconds / 60)) + " min" :
+        fmt(Math.floor(seconds / 3600)) + "h " + Math.floor(seconds % 3600 / 60) + "m";
+      const times = report.hourly ? " · " + stamp(intervals[0].start).slice(11) + "–" + stamp(intervals.at(-1).end).slice(11) : "";
+      info.append(el("small", duration + " recorded" + times));
+    }
+    for (const [key, name] of [["total", "Total requests"], ["succeeded", "Succeeded"], ["recovered", "↳ After a quota block"],
+      ["canceled", "Canceled"], ["unknown", "Result unknown"]]) {
+      if (!totals[key] && (key === "unknown" || key === "recovered")) continue;
+      const cls = key === "recovered" ? "afterGate" : "";
+      numbers.append(el("dt", name, cls), el("dd", fmt(totals[key]), cls));
+    }
+    info.append(numbers);
+    list.append(info);
+    if (!intervals.length) return;
+    const plot = el("div", undefined, "statsRates"), legend = el("div", undefined, "statsLegend");
+    const rows = intervals.map(i => ({ ...i, ...outcomeTotals(i.outcomes) }));
+    const max = Math.max(...rows.map(i => i.seconds ? i.total * 60 / i.seconds : 0));
+    const unit = el("small", "Requests per minute");
+    unit.title = "Average over the time the proxy was recording in each interval";
+    plot.append(unit);
+    for (const i of rows) {
+      const row = el("div", undefined, "statsRate");
+      const time = stamp(i.start), end = stamp(i.end);
+      const label = report.hourly ? time.slice(11) + "–" + end.slice(11) : time.slice(5);
+      const scale = i.seconds * max / 60;
+      const track = bar(outcomes.map(([key, , color]) => [i[key], color]), scale);
+      if (!i.seconds) track.classList.add("missing");
+      const rate = i.seconds ? i.total * 60 / i.seconds : 0;
+      row.append(el("span", label), track, el("b", !i.seconds ? "—" : rate && rate < .01 ? "<0.01" : fmt(rate)));
+      const hint = [time + " – " + end, fmt(i.seconds) + " seconds recorded",
+        ...outcomes.filter(([key]) => i[key]).map(([key, label]) => label + " · " + fmt(i[key]))].join("\n");
+      row.title = hint;
+      row.setAttribute("aria-label", hint);
+      row.setAttribute("role", "img");
+      plot.append(row);
+    }
+    for (const [key, name, color] of outcomes) {
+      if (totals[key]) legend.append(legendItem(name, color, ""));
+    }
+    plot.append(legend);
+    list.append(plot);
+  }
+
+  function cacheSummary({ sum, cache_health, cache_health_since }) {
+    metrics("statsCacheHead", [
+      ["Input read from cache", share(sum), compact.format(sum.read) + " tokens"],
+      ["5-minute cache", compact.format(sum.short), "tokens written"],
+      ["1-hour cache", compact.format(sum.long), "tokens written"],
+      ["Account switches", observedShare(sum.switches, sum.continuations),
+        fmt(sum.switches) + " of " + fmt(sum.continuations) + " session follow-ups"],
+    ]);
+    const plot = byId("statsCacheBars");
+    plot.replaceChildren();
+    if (!cache_health?.some(r => r.eligible)) {
+      if (!byId("statsCacheHealth").hidden) plot.append(el("small", byId("statsCacheNote").textContent));
+      return;
+    }
+    const since = cache_health_since > report.edges[0] ? " · Since " + stamp(cache_health_since) : "";
+    plot.append(el("small", "Claude follow-ups that wrote at least half the input to cache" + since));
+    for (const switched of [false, true]) {
+      const rows = cache_health.filter(r => r.switched === switched);
+      const n = rows.reduce((sum, row) => sum + row.eligible, 0);
+      const large = rows.reduce((sum, row) => sum + row.large, 0);
+      plot.append(comparison(switched ? "Switched account" : "Same account",
+        n ? large / n : null, switched ? "var(--amber)" : "var(--green)", fmt(large) + " of " + fmt(n)));
+    }
+  }
+
+  function attempts({ sum, timing, routing, usage, cache_context_since }) {
+    const { ms, n } = usagePercentile(timing, "ttft");
+    const retries = (routing || []).filter(r => r.kind === "retry_success");
+    const recovered = retries.reduce((sum, r) => sum + r.events, 0);
+    const rateLimit = retries.reduce((sum, r) => sum + (r.detail === "rate_limit" ? r.events : 0), 0);
+    const timingText = ms == null ? "—" : ms < 1000 ? Math.ceil(ms) + " ms" : fmt(ms / 1000) + " s";
+    metrics("statsAttemptHead", [
+      ["Provider attempts", fmt(sum.attempts), "Includes retries"],
+      ["Failed attempts", fmt(sum.failed), observedShare(sum.failed, sum.attempts) + " of attempts", failureTone(sum.failed, sum.attempts)],
+      ["Successful retries", recovered || cache_context_since ? fmt(recovered) : "—", rateLimit ? fmt(rateLimit) + " after a rate limit" : ""],
+      ["Time to first token", timingText, "95th percentile · " + fmt(n) + " samples"],
+    ]);
+    const rows = Array.from(groupRows(usage, r => r.model), ([name, rows]) => [name, usageTotals(rows)]);
+    rows.sort((a, b) => b[1].attempts - a[1].attempts);
+    summaryTable("statsAttemptRows", ["Model", "Provider attempts", "Failed attempts", "Failure rate"],
+      rows.map(([name, r]) => [modelTag(name), fmt(r.attempts), fmt(r.failed), observedShare(r.failed, r.attempts)]));
+  }
+
   function totals(sum) {
+    metrics("statsUsageHead", [
+      ["Tokens incl. cache", compact.format(sum.total)], ["New input", compact.format(sum.input)],
+      ["Output", compact.format(sum.output)], ["Est. cost at API rates", estimated(sum)],
+    ]);
+    byId("statsPriced").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts with a cost estimate" +
+      (sum.priced < sum.attempts ? " · * Partial estimates" : "");
     const summary = byId("statsTotals");
     summary.replaceChildren();
     for (const [label, value, note, tone] of [
       ["Tokens", compact.format(sum.total), fmt(sum.total) + " incl. cache"],
       ["Provider attempts", fmt(sum.attempts), fmt(sum.failed) + " failed", failureTone(sum.failed, sum.attempts)],
-      ["Cache read share", share(sum), compact.format(sum.read) + " tokens read"],
-      ["Est. API cost", estimated(sum), fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts priced"],
+      ["Input from cache", share(sum), compact.format(sum.read) + " tokens read"],
+      ["Est. cost at API rates", estimated(sum), fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts with a cost estimate"],
     ]) {
       const cell = el("div");
       cell.append(el("span", label), el("strong", value), el("small", note, tone));
+      cell.title = note;
       summary.append(cell);
     }
+    const heading = el("div", undefined, "statsTotalPeriod");
+    const start = Math.max(report.from || 0, report.edges[0]), end = Math.min(report.through || 0, report.edges.at(-1));
+    const duration = end > start ? (report.hourly ? stamp(start).slice(11) + "–" + stamp(end).slice(11)
+      : title(start) + " – " + title(end - 1)) : "";
+    heading.append(el("b", "Usage"), el("span", duration));
+    summary.append(heading);
     const notes = ["USD at base API rates from ccusage (2026-12-15). Subscription fees and request-specific pricing are excluded."];
     if (sum.unknown) notes.push(fmt(sum.unknown) + " attempts without a matching price.");
     if (sum.missing) notes.push(fmt(sum.missing) + " attempts without itemized token counts.");
@@ -275,7 +477,7 @@ const usageReport = (() => {
     for (const [name, rows] of models) {
       const color = modelStyle(name).color;
       const sum = usageTotals(rows);
-      const item = legendItem(name, color, metric === "cost" ? estimated(sum) : compact.format(sum[metric]));
+      const item = legendItem(modelLabel(name), color, metric === "cost" ? estimated(sum) : compact.format(sum[metric]));
       item.title = metric === "cost" ? estimated(sum) : format(sum[metric]);
       legend.append(item);
       for (const [slot, part] of groupRows(rows, r => r.slot)) {
@@ -283,9 +485,11 @@ const usageReport = (() => {
         if (value) slots[slot].push({ value, color, name });
       }
     }
-    byId("statsChartTitle").textContent = hourly ? "Hourly usage" : "Daily usage";
+    while (slots.length && report.coverageBySlot[slots.length - 1] === "future" && !slots.at(-1).length) slots.pop();
+    byId("statsChartUnit").textContent = ({ total: "Tokens", cost: "Estimated cost at API rates", attempts: "Provider attempts" })[metric] +
+      (hourly ? " per hour" : " per day");
     plotBars(byId("statsPlot"), slots, format, metric === "cost" ? amount : compact.format,
-      metric === "cost" ? "No priced usage in this period." : "No recorded tokens in this period.");
+      metric === "cost" ? "No cost estimate for this period." : metric === "attempts" ? "No attempts recorded." : "No tokens recorded.");
   }
 
   function plotBars(plot, slots, format, tickLabel, empty, events = false) {
@@ -300,7 +504,7 @@ const usageReport = (() => {
     for (const n of [max, max / 2, 0])
       scale.append(el("span", events && !Number.isInteger(n) ? "" : tickLabel(n)));
     const columns = el("div", undefined, "statsColumns");
-    const step = hourly ? 4 : Math.ceil(slots.length / 6);
+    const step = Math.max(1, Math.ceil(slots.length / 7));
     slots.forEach((items, i) => {
       const column = el("div", undefined, "statsColumn");
       const label = hourly ? stamp(edges[i]) : title(edges[i]);
@@ -343,7 +547,7 @@ const usageReport = (() => {
     sorted.sort(([a, x], [b, y]) => group === "day" ? b.localeCompare(a) : y.total - x.total);
     const table = el("table");
     const header = table.createTHead().insertRow();
-    for (const name of [labels[group], "Attempts", "Failed", "New input", "Output", "Cache write", "Cache read", "Total", "Read share", "Est. API cost"])
+    for (const name of [labels[group], "Attempts", "Failed", "New input", "Output", "Cache write", "Cache read", "Total", "Input from cache", "Est. cost at API rates"])
       header.append(el("th", name));
     const body = table.createTBody();
     function line(parent, label, values) {
@@ -360,13 +564,18 @@ const usageReport = (() => {
     for (const [name, values] of sorted) line(body, name, values);
     line(table.createTFoot(), "Total", sum);
     byId("statsTable").replaceChildren(table);
+    byId("statsBreakdownTitle").textContent = "By " + labels[group].toLowerCase();
+    summaryTable("statsCompactRows",
+      [labels[group], "Token share", "New input", "Output", "Cache write", "Cache read", "Est. cost at API rates"],
+      sorted.map(([name, v]) => [group === "model" ? modelTag(name) : name, observedShare(v.total, sum.total),
+        compact.format(v.input), compact.format(v.output), compact.format(v.write), compact.format(v.read), estimated(v)]));
   }
 
   function details({ sum, timing }) {
     function duration(metric) {
       const { n, ms } = usagePercentile(timing, metric);
       const value = ms == null ? "—" : ms < 1000 ? Math.ceil(ms) + " ms" : fmt(ms / 1000) + " s";
-      return value + " (n=" + fmt(n) + ")";
+      return value + " (" + fmt(n) + " samples)";
     }
     const panels = byId("statsDetails");
     panels.replaceChildren();
@@ -378,21 +587,21 @@ const usageReport = (() => {
       panels.append(section);
     }
     const writes = [
-      ["Cache reads", fmt(sum.read)],
-      ["5-minute writes", fmt(sum.short)],
-      ["1-hour writes", fmt(sum.long)],
+      ["Read from cache", fmt(sum.read)],
+      ["Written for 5 min", fmt(sum.short)],
+      ["Written for 1 hour", fmt(sum.long)],
     ];
     if (sum.write > sum.short + sum.long)
       writes.push(["Other writes", fmt(sum.write - sum.short - sum.long)]);
     panel("Cache tokens", writes);
-    panel("Session continuity", [
-      ["Comparable requests", fmt(sum.continuations)],
+    panel("Session follow-ups", [
+      ["Comparable follow-ups", fmt(sum.continuations)],
       ["Account switches", fmt(sum.switches), failureTone(sum.switches, sum.continuations)],
-      ["Tokens written on switches", fmt(sum.switchWrites)],
+      ["Cache tokens written on switches", fmt(sum.switchWrites)],
     ]);
     panel("Performance", [
-      ["P95 first token", duration("ttft")],
-      ["P95 duration", duration("latency")],
+      ["First token (95th percentile)", duration("ttft")],
+      ["Total time (95th percentile)", duration("latency")],
       ["Reasoning tokens", fmt(sum.reasoning)],
     ]);
   }
@@ -424,35 +633,26 @@ const usageReport = (() => {
     list.hidden = !records.length;
     const notes = [];
     if (request_outcome_since > edges[0]) notes.push("Tracking since " + stamp(request_outcome_since) + ".");
-    else if (!request_outcome_since && !records.length) notes.push("Proxy outcome tracking was unavailable for this period.");
+    else if (!request_outcome_since && !records.length) notes.push("Request results are unavailable for this period.");
     else if (request_outcome_partial || coverageBySlot.some(state => state === "missing" || state === "partial"))
       notes.push("Recording covered only part of this period.");
-    if (!records.length && request_outcome_since) notes.push("No proxy outcomes recorded for these filters.");
+    if (!records.length && request_outcome_since) notes.push("No requests recorded for these filters.");
     note.textContent = notes.join(" ");
+    requestSummary(records, note.textContent);
     if (!records.length) return;
-    const errors = {
-      weekly_reserve_429: "weekly reserve (429)", weekly_exhausted_429: "weekly quota exhausted (429)",
-      quota_unknown_503: "missing quota (503)", other_429: "other 429", other_503: "other 503",
-      rejected: "other rejections", failed: "other failures",
-    };
     const table = el("table"), header = table.createTHead().insertRow();
     table.setAttribute("aria-labelledby", "statsRequestTitle");
-    for (const name of ["Provider", "Requests", "Succeeded", "Errors", "Error rate", "Canceled", "Unknown"])
+    for (const name of ["Provider", "Requests", "Succeeded", "Failed", "Failure rate", "Canceled", "Result unknown"])
       header.append(el("th", name));
     const body = table.createTBody();
     list.append(table);
     for (const provider of ["claude", "codex"]) {
-      const counts = new Map(), count = key => counts.get(key) || 0;
-      let total = 0;
-      for (const row of records) {
-        if (row.provider !== provider) continue;
-        total += row.events;
-        counts.set(row.detail, count(row.detail) + row.events);
+      const counts = Object.create(null);
+      for (const r of records) {
+        if (r.provider === provider) counts[r.detail] = (counts[r.detail] || 0) + r.events;
       }
+      const { total, recovered, succeeded, failed, known, canceled } = outcomeTotals(counts);
       if (!total) continue;
-      const recovered = count("succeeded_after_gate"), succeeded = count("succeeded") + recovered;
-      const failed = Object.keys(errors).reduce((n, key) => n + count(key), 0);
-      const known = succeeded + failed, canceled = count("canceled");
       const tone = failureTone(failed, known);
       const name = provider === "claude" ? "Claude" : "Codex";
       const tr = body.insertRow(), th = el("th", name);
@@ -460,7 +660,7 @@ const usageReport = (() => {
       tr.append(th, el("td", fmt(total)), el("td", fmt(succeeded)), el("td", fmt(failed), tone),
         el("td", observedShare(failed, known), tone),
         el("td", fmt(canceled)), el("td", fmt(total - known - canceled)));
-      const parts = Object.entries(errors).filter(([key]) => count(key)).map(([key, label]) => fmt(count(key)) + " " + label);
+      const parts = Object.entries(errors).filter(([key]) => counts[key]).map(([key, label]) => fmt(counts[key]) + " " + label);
       if (recovered) parts.push(fmt(recovered) + " succeeded after a quota block");
       if (parts.length) list.append(el("small", name + " · " + parts.join(" · ")));
     }
@@ -472,7 +672,6 @@ const usageReport = (() => {
     section.hidden = !usage.some(row => row.provider === "claude");
     if (section.hidden) return;
     const note = byId("statsCacheNote"), container = byId("statsCacheRows");
-    const expanded = !!container.children[1]?.open;
     container.replaceChildren();
     byId("statsCacheTTL").hidden = true;
     if (!cache_health_since) {
@@ -487,7 +686,7 @@ const usageReport = (() => {
     const table = el("table");
     table.setAttribute("aria-labelledby", "statsCacheTitle");
     const header = table.createTHead().insertRow();
-    for (const name of ["Pause · account", "Follow-ups", "Large writes", "Per 100", "Tokens written", "In large writes"])
+    for (const name of ["Time between starts · account", "Follow-ups", "Large writes", "Per 100 follow-ups", "Tokens written", "Tokens in large writes"])
       header.append(el("th", name));
     const body = table.createTBody();
     for (const idle of [false, true]) {
@@ -511,13 +710,13 @@ const usageReport = (() => {
     stackLabels(table, header, body);
     container.append(table);
     if (!cache_contexts?.length) {
-      note.textContent = (note.textContent + " No write context recorded for these follow-ups.").trim();
+      note.textContent = (note.textContent + " No cache write details for these follow-ups.").trim();
       return;
     }
     if (cache_context_since > edges[0] && cache_context_since !== cache_health_since)
-      note.textContent = (note.textContent + " Write context since " + stamp(cache_context_since) + ".").trim();
+      note.textContent = (note.textContent + " Cache write details since " + stamp(cache_context_since) + ".").trim();
     cacheTTL(cache_contexts);
-    container.append(cacheContextTable(cache_contexts, expanded));
+    container.append(cacheContextTable(cache_contexts));
   }
 
   // A missing subagentPromptCacheTtl can be intentional. For short-lived
@@ -526,17 +725,21 @@ const usageReport = (() => {
   function cacheTTL(contexts) {
     const list = byId("statsCacheTTL");
     const table = el("table"), header = table.createTHead().insertRow();
-    table.setAttribute("aria-label", "Claude cache write tokens by session and TTL");
-    for (const name of ["Session", "Follow-ups", "5m tokens", "1h tokens", "1h share", "Start gap ≥5m", "Possible expiry¹"])
+    table.setAttribute("aria-label", "Claude cache writes by session and cache lifetime");
+    const columns = ["Session", "Follow-ups", "Tokens written for 5 min", "Tokens written for 1 hour", "1-hour share"];
+    for (const name of [...columns, "Starts ≥5 min apart", "Possible expiry¹"])
       header.append(el("th", name));
     const body = table.createTBody();
     list.replaceChildren(table);
     list.hidden = false;
+    const summary = [];
     for (const child of [true, false]) {
       const rows = contexts.filter(c => c.child === child);
       const sum = key => rows.reduce((n, r) => n + r[key], 0);
       const n = sum("eligible"), short = sum("short_tokens"), long = sum("long_tokens");
-      const tr = body.insertRow(), th = el("th", child ? "With parent" : "No parent link");
+      const name = child ? "Subagent or fork" : "No parent session reported";
+      const tr = body.insertRow(), th = el("th", name);
+      if (n) summary.push([name, fmt(n), compact.format(short), compact.format(long), observedShare(long, short + long)]);
       th.scope = "row";
       tr.append(th);
       if (!n) {
@@ -554,24 +757,29 @@ const usageReport = (() => {
         el("td", writes ? fmt(writes) + " · " + fmt(tokens) + " tokens" : "0"));
     }
     stackLabels(table, header, body);
-    list.append(el("small", "Comparable follow-ups only. First turns are excluded. Parent links include subagents and forks. The 1h share uses tokens with a reported TTL."),
-      el("small", "¹ Large writes on the same account after at least 5 minutes idle following a 5-minute write. Actual cache misses and savings are unknown."));
+    byId("statsSessionWrites").hidden = !summary.length;
+    summaryTable("statsSessionRows", columns, summary);
+    list.append(el("small", "Only follow-ups count. A reported parent session indicates a subagent or fork. The 1-hour share counts only tokens with a known cache lifetime."),
+      el("small", "¹ A large write on the same account after at least 5 minutes idle may mean the previous 5-minute cache expired. Actual misses and savings are unknown."));
   }
 
-  function cacheContextTable(contexts, expanded) {
+  const beforeSwitch = {
+    previous_auth_failure: "Access denied (401 or 403)", previous_rate_limit: "Rate limit (429)",
+    previous_upstream_error: "Provider error", previous_weekly_exhausted: "Weekly limit reached",
+    previous_five_hour_exhausted: "5-hour limit reached", previous_reserve: "Weekly reserve reached",
+    unknown: "No clear signal",
+  };
+
+  function cacheContextTable(contexts) {
     const labels = {
-      same_account: "Same · unexplained", overlap: "Same · overlapping requests",
-      possible_expiry: "Same · possible expiry", previous_auth_failure: "Switch · 401 or 403",
-      previous_rate_limit: "Switch · 429", previous_upstream_error: "Switch · server error",
-      previous_weekly_exhausted: "Switch · weekly limit", previous_five_hour_exhausted: "Switch · 5-hour limit",
-      previous_reserve: "Switch · reserve",
+      same_account: "Same account · no clear signal", overlap: "Same account · overlapping calls",
+      possible_expiry: "Same account · cache may have expired",
     };
-    const details = el("details");
-    details.open = expanded;
+    const details = el("div");
     const table = el("table");
-    table.setAttribute("aria-label", "Claude cache write context");
+    table.setAttribute("aria-label", "Claude cache writes by account change and previous cache lifetime");
     const header = table.createTHead().insertRow();
-    for (const name of ["Observation", "Model · session", "Start gap", "Prior TTL", "Large / follow-ups", "Large tokens", "5m / 1h tokens"])
+    for (const name of ["Observation", "Model · session", "Time between starts", "Previous cache lifetime", "Large writes / follow-ups", "Tokens in large writes", "Tokens written for 5 min / 1 hour"])
       header.append(el("th", name));
     const body = table.createTBody();
     let same = 0, total = 0;
@@ -579,18 +787,18 @@ const usageReport = (() => {
       total += c.large_tokens;
       if (["same_account", "overlap", "possible_expiry"].includes(c.evidence)) same += c.large_tokens;
       const tr = body.insertRow();
-      const th = el("th", labels[c.evidence] || "Switch · unknown");
+      const th = el("th", labels[c.evidence] || "Switched · " + (beforeSwitch[c.evidence] || "Unknown"));
       th.scope = "row";
-      tr.append(th, el("td", c.model + (c.child ? " · Child" : " · No parent")),
+      tr.append(th, el("td", c.model + (c.child ? " · Subagent or fork" : " · No parent reported")),
         el("td", c.idle ? "5 to <60 min" : "Under 5 min"), el("td", c.previous_ttl),
         el("td", fmt(c.large) + " / " + fmt(c.eligible)), el("td", fmt(c.large_tokens)),
         el("td", (c.short_tokens ? fmt(c.short_tokens) : "—") + " / " + (c.long_tokens ? fmt(c.long_tokens) : "—")));
     }
     stackLabels(table, header, body);
-    const share = total ? " · " + pct(100 * same / total) + " of large-write tokens on the same account" : "";
-    details.append(el("summary", "Write context" + share), table,
-      el("small", "Prior TTL uses only the preceding successful request’s writes. Possible expiry requires a 5-minute TTL and at least 5 minutes idle after completion. Switches show the previous account’s observed limit or an error on the same retry chain. The actual cause can differ."),
-      el("small", "Child includes forks. No parent means the host supplied no parent link. The last column counts reported 5-minute and 1-hour writes across all comparable follow-ups. A dash means no positive count was reported."));
+    const share = total ? " · " + pct(100 * same / total) + " of tokens in large writes came from follow-ups on the same account" : "";
+    details.append(el("h4", "Cache writes and account switches" + share), table,
+      el("small", "Previous cache lifetime comes from the last successful call. A switch may coincide with a limit on the previous account or an error during the same request. Neither proves why the account changed."),
+      el("small", "The last column counts tokens written on all comparable follow-ups. A dash means the provider reported no positive count."));
     return details;
   }
 
@@ -601,7 +809,7 @@ const usageReport = (() => {
     const note = byId("statsBindingNote");
     if (!bindings.length) {
       container.replaceChildren();
-      note.textContent = "No bindings saved in the last hour.";
+      note.textContent = "No account choices saved in the last hour.";
       return;
     }
     const table = el("table");
@@ -625,21 +833,21 @@ const usageReport = (() => {
     }
     line(table.createTFoot(), "Total", total, recovered, latest);
     container.replaceChildren(table);
-    note.textContent = "One binding per session and model. " + (restore_supported
-      ? "Restored shows how many the proxy recovered since startup."
-      : "This proxy does not report restores.");
+    note.textContent = "One saved account per session and model. " + (restore_supported
+      ? "Restored counts the choices the proxy recovered since startup."
+      : "This proxy does not report which choices it restored.");
   }
 
   function bindingEvents({ usage, restores, edges, hourly, restore_since, restore_partial }) {
     const show = restores && (usage.length || restores.length);
     byId("statsEvents").hidden = !show;
     if (!show) return;
-    byId("statsEventTitle").textContent = hourly ? "Hourly binding events" : "Daily binding events";
+    byId("statsEventTitle").textContent = "Account restores and switches by " + (hourly ? "hour" : "day");
     const slots = edges.slice(0, -1).map(() => []);
     const legend = byId("statsEventLegend");
     legend.replaceChildren();
     for (const [name, rows, key, color] of [
-      [filters.model ? "Restores (all models)" : "Restores", restores, "restored", "#77d5eb"],
+      [filters.model ? "Restored choices (all models)" : "Restored choices", restores, "restored", "#77d5eb"],
       ["Account switches", usage, "session_switches", "#b6a2ff"],
     ]) {
       let total = 0;
@@ -651,7 +859,7 @@ const usageReport = (() => {
       const unavailable = key === "restored" && !total && (!restore_since || restore_since >= edges.at(-1));
       legend.append(legendItem(name, color, unavailable ? "—" : fmt(total)));
     }
-    plotBars(byId("statsEventPlot"), slots, fmt, fmt, "No binding events recorded in this period.", true);
+    plotBars(byId("statsEventPlot"), slots, fmt, fmt, "No restores or account switches recorded in this period.", true);
     byId("statsEventNote").textContent = !restore_since
       ? (restores.length ? "Restore history may be incomplete." : "Restore history is unavailable.")
       : restore_partial ? "Restore tracking was unavailable for part of this period."
@@ -667,7 +875,7 @@ const usageReport = (() => {
     list.replaceChildren();
     if (section.hidden) return;
     const table = el("table"), header = table.createTHead().insertRow();
-    for (const name of ["Provider", "Successful waits", "Fallbacks after waiting", "Successful retries", "5h unknown", "Reserve ≥5m old or missing"])
+    for (const name of ["Provider", "Succeeded after waiting", "Succeeded on a backup after waiting", "Successful retries", "5-hour limit unknown", "Reserve reading ≥5 min old or missing"])
       header.append(el("th", name));
     const body = table.createTBody();
     list.append(table);
@@ -686,55 +894,91 @@ const usageReport = (() => {
         el("td", ratio(weekly - count("reserve_reading", "under_5m"), weekly)));
       const parts = [];
       for (const [kind, label, labels] of [
-        ["quota_wait", "Other waits", { failed: "failed", canceled: "canceled", rejected: "rejected", unknown: "unclassified" }],
-        ["retry_success", "Retried after", null],
-        ["five_hour_reading", "5h", { measured: "measured", absent: "no window reported", unknown: "unknown" }],
-        ["reserve_reading", "Reserve", { under_5m: "<5m", "5m_to_1h": "5m to <1h", at_least_1h: "≥1h", missing: "missing" }],
+        ["quota_wait", "Other wait outcomes", { failed: "failed", canceled: "canceled", rejected: "rejected", unknown: "unknown" }],
+        ["retry_success", "Errors before successful retries", null],
+        ["five_hour_reading", "5-hour limits", { measured: "measured", absent: "no window reported", unknown: "unknown" }],
+        ["reserve_reading", "Age of weekly reading for reserve checks", { under_5m: "<5 min", "5m_to_1h": "5 min to <1 hour", at_least_1h: "≥1 hour", missing: "missing" }],
       ]) {
         const keys = labels ? Object.keys(labels) : [...new Set(rows.filter(r => r.kind === kind).map(r => r.detail))];
-        const details = keys.filter(k => count(kind, k)).map(k => fmt(count(kind, k)) + " " + (labels?.[k] || k.replaceAll("_", " ")));
+        const details = keys.filter(k => count(kind, k)).map(k => (labels?.[k] || k.replaceAll("_", " ")) + " " + fmt(count(kind, k)));
         if (details.length) parts.push(label + " · " + details.join(", "));
       }
       if (parts.length) list.append(el("small", name + " · " + parts.join(" · ")));
     }
     stackLabels(table, header, body);
-    if (filters.model) list.append(el("small", "Waits and coverage use the requested model. Retries use the response model when available. Aliases may differ."));
+    if (filters.model) list.append(el("small", "Waits and quota checks use the requested model. Retries use the model in the response when available. These names can differ."));
     if (cache_context_since > edges[0]) list.append(el("small", "Tracking since " + stamp(cache_context_since) + "."));
+  }
+
+  const decisions = { applied: "Used plugin choice", superseded: "Another choice won", unbound: "No account assigned" };
+  const routingEvents = {
+    evaluation: ["Plugin review", { native: "Left to proxy", suggested: "Recommended top priority", lower_priority: "Recommended lower priority" }],
+    outcome: ["Proxy decision", decisions],
+    lookup: ["Saved account", { suggested: "Suggested for reuse", missing_quota: "Quota unknown", expired: "Expired", blocked: "Blocked", ineligible: "Unavailable for this request" }],
+    return: ["Session resumed", { confirmed: "Restore confirmed", same_account: "Same account", changed: "Different account" }],
+    switch: ["Account switch", beforeSwitch],
+    failure: ["Provider attempt failed", { authentication: "Access denied", cancelled: "Canceled", rate_limit: "Rate limit",
+      other_client: "Other client error", server: "Server error", timeout: "Timeout", unknown: "Unknown error" }],
+    failover: ["Backup succeeded", { bound: "New account assigned", temporary: "Temporary switch", unknown: "Assignment unknown" }],
+    reserve_access: ["Reserve access", { "15m": "15 minutes", session: "Single session", week: "Until weekly reset", until: "Until configured time" }],
+  };
+  function routingLabels(kind, detail) {
+    if (kind === "execution") {
+      const [decision, result] = detail.split("_");
+      if (decisions[decision]) return ["Provider attempt " + result, decisions[decision]];
+    }
+    const [label, observations] = routingEvents[kind] || [];
+    return [label || kind.replaceAll("_", " "), observations?.[detail] || detail.replaceAll("_", " ")];
   }
 
   function routing({ routing, routing_since, outcome_coverage, edges }) {
     routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded", "request_outcome"].includes(r.kind));
     byId("statsRouting").hidden = !routing?.length;
+    byId("statsRoutingSummary").hidden = true;
     if (!routing?.length) return;
     const count = (kind, detail) => routing.reduce((n, r) =>
       n + (r.kind === kind && (!detail || detail === r.detail) ? r.events : 0), 0);
     const evaluated = count("evaluation");
     const suggested = evaluated - count("evaluation", "native");
     const results = count("outcome");
+    if (evaluated || results) {
+      const applied = count("outcome", "applied");
+      byId("statsRoutingSummary").hidden = false;
+      byId("statsReportCoverage").textContent = outcome_coverage === "unavailable" ? "No proxy reports" :
+        outcome_coverage === "partial" ? "Partial proxy reports" : "Reported by the proxy";
+      metrics("statsRoutingHead", [
+        ["Decisions reviewed", fmt(evaluated)], ["Plugin recommendations", fmt(suggested)],
+        ["Proxy reports", outcome_coverage === "unavailable" ? "—" : fmt(results)],
+        ["Used plugin choice", observedShare(applied, results), results ? fmt(applied) + " of " + fmt(results) + " reports" : "",
+          results ? failureTone(results - applied, results) : ""],
+      ]);
+      byId("statsApplied").hidden = !results;
+      byId("statsApplied").replaceChildren(bar([[applied, "var(--green)"], [results - applied, "var(--amber)"]], results));
+    }
     const summary = [];
-    if (evaluated) summary.push(fmt(evaluated) + " evaluated", fmt(suggested) + " recommended");
-    if (results) summary.push(fmt(count("outcome", "applied")) + " applied of " + fmt(results) + " host reports");
-    if (count("return")) summary.push(fmt(count("return") - count("return", "changed")) + " of " + fmt(count("return")) + " returning bindings on the same account");
-    if (count("switch")) summary.push(fmt(count("switch")) + " serving account switches");
-    if (count("failure")) summary.push(fmt(count("failure")) + " failed attempts");
+    if (evaluated) summary.push(fmt(evaluated) + " decisions reviewed", fmt(suggested) + " plugin recommendations");
+    if (results) summary.push("Proxy used the plugin choice in " + fmt(count("outcome", "applied")) + " of " + fmt(results) + " reports");
+    if (count("return")) summary.push(fmt(count("return") - count("return", "changed")) + " of " + fmt(count("return")) + " session returns used the same account");
+    if (count("switch")) summary.push(fmt(count("switch")) + " account switches");
+    if (count("failure")) summary.push(fmt(count("failure")) + " failed provider attempts");
     byId("statsRouteSummary").textContent = summary.join(" · ");
     const table = el("table");
     const header = table.createTHead().insertRow();
-    for (const name of ["Event", "Observation", "Provider", "From", "Account", "Model", "Count"])
+    for (const name of ["Event", "Observation", "Provider", "Previous account", "Account", "Model", "Count"])
       header.append(el("th", name));
     const body = table.createTBody();
     for (const r of routing) {
       const tr = body.insertRow();
-      for (const v of [r.kind, r.detail.replaceAll("_", " "), r.provider, r.previous, r.account, r.model, fmt(r.events)])
+      for (const v of [...routingLabels(r.kind, r.detail), r.provider, r.previous, r.account, r.model, fmt(r.events)])
         tr.append(el("td", v || "—"));
     }
     byId("statsRouteRows").replaceChildren(table);
     const note = routing_since > edges[0] ? "Tracking since " + stamp(routing_since) + ". " : "";
     const coverage = outcome_coverage === "unavailable"
-      ? "The host could not report binding outcomes during this period."
-      : (outcome_coverage === "partial" ? "The host supported outcome reporting for only part of this period. " : "") +
-        "Host reports can be missing or delayed.";
-    byId("statsRouteNote").textContent = note + coverage + " Switches record the serving account. A temporary fallback can count twice. Prior limits alone cannot establish the cause.";
+      ? "The proxy could not report its decisions during this period."
+      : (outcome_coverage === "partial" ? "The proxy could report decisions for only part of this period. " : "") +
+        "Proxy reports can arrive late or be missing.";
+    byId("statsRouteNote").textContent = note + coverage + " Switches count changes between successful calls in a session. Switching back counts again. A prior limit or error does not prove why the account changed.";
   }
 
   function resetComparison({ routing, quota_summary, filters, edges, cache_health_since }, live) {
@@ -761,24 +1005,24 @@ const usageReport = (() => {
       const count = detail => events.reduce((n, r) => n + (r.detail === detail ? r.events : 0), 0);
       const changed = count("different"), deferred = count("native_different");
       const info = [];
-      if (changed + count("same")) info.push(fmt(changed) + " of " + fmt(changed + count("same")) + " recommendations would differ");
-      if (deferred + count("native_same")) info.push("Host decides · " + fmt(deferred) + " of " +
-        fmt(deferred + count("native_same")) + " would differ from the priority leader");
+      if (changed + count("same")) info.push(fmt(changed) + " of " + fmt(changed + count("same")) + " plugin recommendations would change");
+      if (deferred + count("native_same")) info.push("When the proxy decides, " + fmt(deferred) + " of " +
+        fmt(deferred + count("native_same")) + " would differ from the highest-priority account");
       if (count("tie")) info.push(fmt(count("tie")) + " priority ties excluded");
       // Both counters started with the same history writer in v0.6.0-pre1.
       const since = cache_health_since > edges[0] ? "Tracking since " + stamp(cache_health_since) + ". " : "";
-      const empty = cache_health_since ? "No eligible comparisons recorded in this period." :
-        "Comparison tracking was unavailable for this period.";
+      const empty = cache_health_since ? "No decisions qualified for comparison." :
+        "Comparisons were unavailable for this period.";
       list.append(el("small", since + (info.join(" · ") || empty)));
       if (exclusions.length) {
         const reasons = {
-          none_available: "no available account", only_one: "one available account", missing_reset: "missing weekly reset",
-          short_runway: "under 60 min left", five_hour_unknown: "unknown 5h window", weekly_stale: "stale weekly reading",
-          missing_pace: "insufficient pace data",
+          none_available: "no account available", only_one: "only one account available", missing_reset: "weekly reset unknown",
+          short_runway: "under 60 min of quota left", five_hour_unknown: "5-hour limit unknown", weekly_stale: "outdated weekly reading",
+          missing_pace: "too little usage history",
         };
         list.append(el("small", "Skipped · " + exclusions.map(r => fmt(r.events) + " " +
           (reasons[r.detail] || r.detail.replaceAll("_", " "))).join(" · ")));
-        list.append(el("small", "One reason per decision. The host omits single-candidate decisions and earlier model exclusions."));
+        list.append(el("small", "One reason per skipped decision. The proxy excludes accounts that cannot serve the model and skips the plugin when only one choice remains."));
       }
       const alt = plan?.reset_first;
       if (!alt) {
@@ -787,12 +1031,12 @@ const usageReport = (() => {
       }
       const table = el("table");
       const header = table.createTHead().insertRow();
-      for (const name of ["Next 7 days · simulated", "Unused at resets", "Unmet demand", "Time in gaps"])
+      for (const name of ["Next 7 days · simulated", "Quota left at reset", "Quota shortfall", "Time without quota"])
         header.append(el("th", name));
       const body = table.createTBody();
       const seconds = plan.gaps.reduce((s, g) => s + (Date.parse(g.end) - Date.parse(g.start)) / 1000, 0);
       const points = n => (n > 0 && n < 0.01 ? "<0.01" : fmt(n)) + " pts";
-      for (const [label, scenario, duration] of [["Priority first", plan, seconds], ["Reset first", alt, alt.gap_seconds]]) {
+      for (const [label, scenario, duration] of [["Highest priority first", plan, seconds], ["Earliest reset first", alt, alt.gap_seconds]]) {
         const row = body.insertRow();
         row.append(el("th", label), el("td", points(scenario.unused)), el("td", points(scenario.unmet)),
           el("td", duration > 0 ? (duration < 60 ? "<1m" : timeUntil(duration * 1000, 0)) : "None"));
@@ -844,8 +1088,8 @@ const usageReport = (() => {
         row.append(cell);
       };
     }
-    const gaps = metric("Pool gaps"), first = metric("First gap at current pace");
-    const pace = metric("Sustainable pace"), reduction = metric("Required reduction");
+    const gaps = metric("Time without weekly quota"), first = metric("Weekly quota first runs out");
+    const pace = metric("Usage the plans can support"), reduction = metric("Usage cut needed");
     for (const scenario of [projection.workweek, projection]) {
       const intervals = scenario?.gaps;
       if (intervals?.length) {
@@ -870,7 +1114,138 @@ const usageReport = (() => {
     }
   }
 
+  function planCard(title, note) {
+    const card = el("section", undefined, "statsChart");
+    const header = el("div", undefined, "statsHeading");
+    header.append(el("h3", title), el("span", note));
+    card.append(header);
+    byId("statsCapacity").append(card);
+    return card;
+  }
+
+  function spanLabel(start, end, includeDate = false) {
+    const a = date(start), b = date(end);
+    return (includeDate ? a : a.slice(11)) + "–" + (a.slice(0, 10) === b.slice(0, 10) ? b.slice(11) : b);
+  }
+
+  function shortPlans(pool, accounts, valid, now) {
+    const outlook = valid && currentOutlook(pool, accounts, now);
+    const start = Date.parse(outlook?.at);
+    const horizon = start + 300 * minute;
+    const card = planCard("Next 5 hours at current usage", !outlook ? "Claude" :
+      "Claude · " + spanLabel(start, horizon, true));
+    const option = outlook?.options;
+    const calibration = pool?.team_calibration;
+    const capacity = option?.team_weight ?? calibration?.weight;
+    const footer = el("div", undefined, "statsPlanFoot");
+    if (option) footer.append(el("small", "Includes existing reserves · New plans start full"));
+    if (capacity > 0) {
+      const basis = calibration?.applied ? "Measured" : "Assumed";
+      const weight = el("small", basis + " 5h capacity · Team 5x ≈ " + pct(100 * capacity / 20) + " of Max 20x");
+      if (calibration?.at) {
+        weight.textContent += " · " + fmt(calibration.team_windows) + " Team / " + fmt(calibration.max_windows) + " Max windows";
+        weight.title = "Last 14 days · At least 3 consistent windows per plan required";
+      }
+      footer.append(weight);
+    }
+    const gaps = option?.gaps ?? outlook?.gaps ?? [];
+    const duration = g => Date.parse(g.end) - Date.parse(g.start);
+    const gapText = g => {
+      const current = Date.parse(g.start) <= now && now < Date.parse(g.end);
+      if (Date.parse(g.end) >= horizon)
+        return (current ? "Now" : date(g.start).slice(11)) + " through at least " + date(horizon).slice(11);
+      if (current) return "Now until " + date(g.end).slice(11);
+      return duration(g) < minute ? "under 1 min near " + date(g.start).slice(11) : spanLabel(g.start, g.end);
+    };
+    if (gaps.length) {
+      const row = el("div", undefined, "statsGaps");
+      row.append(el("span", "Expected downtime · " + gaps.map(gapText).join(" · "), "preliminary"));
+      const resets = accounts.map(a => [a, outlook.blocks?.[a.forecast?.pool_key]?.end])
+        .filter(([, end]) => end && Date.parse(end) > now)
+        .sort((a, b) => Date.parse(a[1]) - Date.parse(b[1]));
+      if (resets.length) row.append(el("small", resets.map(([a, end]) =>
+        label(a) + " resets at " + date(end).slice(11)).join(" · ")));
+      card.append(row);
+    }
+    if (!option) {
+      const missing = accounts.filter(a => a.forecast?.pool_key && outlook?.missing_keys?.includes(a.forecast.pool_key)).map(label);
+      const possible = outlook?.possible_gaps;
+      const fallback = !outlook ? "Waiting for updated quotas" : outlook.unknown ? "Some 5h balances are missing" :
+        !(outlook.rate > 0) ? "Not enough recent usage data" : "No estimate available";
+      if (possible?.length) {
+        const condition = missing.length ? "If " + missing.join(", ") + (missing.length === 1 ? " is" : " are") + " unavailable" :
+          "If the accounts with missing data are unavailable";
+        card.append(el("p", condition + " · Possible downtime " + possible.map(gapText).join(" · "), "metric-warn"));
+      }
+      const reason = missing.length ? "Waiting for a 5h quota update" + (possible?.length ? "" : " for " + missing.join(", ")) : fallback;
+      card.append(el("small", reason + " · Cannot estimate how many plans to add"));
+      if (capacity > 0) card.append(footer);
+      return;
+    }
+    const row = el("div", undefined, "statsSolution"), plans = el("div");
+    const additional = n => n < 0 ? ">64" : "+" + fmt(n);
+    if (gaps.length) {
+      plans.append(el("small", "Extra plans to cover this demand"),
+        el("strong", additional(option.extra_max) + " Max 20x", "metric-warn"),
+        el("span", " or ≈" + additional(option.extra_team) + " Team 5x"));
+    } else plans.append(el("strong", "No extra plans needed"), el("span", "No downtime expected"));
+    row.append(plans);
+    if (option.gap_free_factor >= .01 && option.gap_free_factor < 1 && option.reduce_until &&
+        !gaps.some(g => Date.parse(g.start) <= now && now < Date.parse(g.end))) {
+      const cut = Math.ceil(100 * (1 - option.gap_free_factor) - 1e-8);
+      const reduction = el("div");
+      reduction.append(el("small", "With existing plans · until " + date(option.reduce_until).slice(11)),
+        el("b", "Reduce usage by " + pct(cut)), el("small", " to ~" + pct(Math.floor(option.gap_free_factor * 1000) / 10) + " of current usage"));
+      row.append(reduction);
+    }
+    card.append(row, footer);
+  }
+
+  function weeklyPlans(plans, projection, provider) {
+    const note = provider === "claude" ? "Claude pool" : "Codex pool";
+    const card = planCard("Weekly quota · next 7 days", note + (projection ?
+      " · " + date(projection.start).slice(0, 10) + " – " + date(projection.end).slice(0, 10) + " · after reserves" : ""));
+    if (!projection) {
+      card.append(el("small", "Weekly forecast unavailable"));
+      return;
+    }
+    const grid = el("div", undefined, "statsScenarios");
+    card.append(grid);
+    for (const [key, scenario, days, schedule] of [
+      ["daily", projection, "7 days", "Mon–Sun"], ["workweek", projection.workweek, "5 days", "Mon–Fri"],
+    ]) {
+      const item = el("div"), header = el("div", undefined, "statsSchedule");
+      header.append(el("b", days), el("small", " · " + schedule),
+        el("span", key === "daily" ? "Daily use" : "Weekends off"));
+      item.append(header);
+      grid.append(item);
+      const tiers = plans.filter(t => t[key]);
+      if (!tiers.length) {
+        item.append(el("small", "No estimate available"));
+        continue;
+      }
+      const row = el("div", undefined, "statsWeekCost");
+      const extra = tiers.map(t => "+" + fmt(t[key].extra) + " " + planLabel(t.name, t.weight));
+      const demand = tiers[0][key].extra;
+      row.append(el("strong", demand ? extra.join(" or ") : "No extra plans needed", demand ? "metric-warn" : ""));
+      const factor = scenario?.gap_free_factor;
+      if (Number.isFinite(factor) && factor >= 0) {
+        const pace = el("small", "Can support ");
+        pace.append(el("b", (factor > 0 && factor < .01 ? "<0.01" : fmt(factor)) + "× current usage"));
+        row.append(pace);
+      }
+      item.append(row);
+      if (scenario?.gaps?.length)
+        item.append(el("small", "Without weekly quota · " + spanLabel(scenario.gaps[0].start, scenario.gaps[0].end, true), "metric-warn"));
+      item.append(el("small", "How much of the week one plan covers"));
+      for (const t of tiers)
+        item.append(comparison(planLabel(t.name, t.weight), t[key].hours / 168, t.name === "Team" ? "var(--green)" : "#b5a4ec"));
+    }
+  }
+
   function planLifetime({ plan_lifetimes = [], filters, accounts }, live) {
+    const measured = [];
+    byId("statsCapacity").replaceChildren();
     const section = byId("statsPlans");
     const list = byId("statsPlanRows");
     const basis = byId("statsPlanBasis");
@@ -880,11 +1255,14 @@ const usageReport = (() => {
     for (const provider of ["claude", "codex"]) {
       if (filters.provider && filters.provider !== provider ||
           filters.account && accounts?.[filters.account] !== provider) continue;
+      const members = live?.accounts.filter(a => a.provider === provider) ?? [];
+      const now = Date.now(), raw = live?.data.capacity?.[provider];
       const { plans, projection } = statisticsPlans(
-        plan_lifetimes.filter(r => r.provider === provider),
-        live?.accounts.filter(a => a.provider === provider) ?? [],
-        live?.data.capacity?.[provider], Date.now());
+        plan_lifetimes.filter(r => r.provider === provider), members, raw, now);
+      const pool = live?.data.forecast?.providers?.[provider];
+      if (provider === "claude" && pool) shortPlans(pool, members, !raw || projection, now);
       if (!plans.length) continue;
+      weeklyPlans(plans, projection, provider);
       const header = el("div", undefined, "planHeading");
       header.append(el("strong", provider === "claude" ? "Claude" : "Codex"));
       if (projection) {
@@ -894,7 +1272,7 @@ const usageReport = (() => {
       const table = el("table");
       const head = table.createTHead();
       const labels = head.insertRow(), metrics = head.insertRow();
-      for (const name of ["Plan", "Avg. to 100%"]) {
+      for (const name of ["Plan", "Time to run out"]) {
         const label = el("th", name);
         label.rowSpan = 2;
         labels.append(label);
@@ -904,13 +1282,18 @@ const usageReport = (() => {
         label.colSpan = 2;
         label.append(el("small", schedule));
         labels.append(label);
-        metrics.append(el("th", "At pool pace"), el("th", "Extra plans"));
+        metrics.append(el("th", "One plan lasts"), el("th", "Extra plans"));
       }
       const body = table.createTBody();
       for (const t of plans) {
         const tr = body.insertRow();
         const name = planLabel(t.name, t.weight);
         const observed = t.windows ? hours(t.seconds / t.windows / 3600) : "—";
+        if (t.windows) {
+          const samples = el("span", fmt(t.windows));
+          if (t.windows < 3) samples.append(el("span", "Preliminary", "preliminary"));
+          measured.push([name, samples, observed]);
+        }
         const avg = el("td", observed);
         if (t.windows) avg.append(el("small", " (n=" + fmt(t.windows) + ")"));
         tr.append(el("th", name), avg);
@@ -925,12 +1308,16 @@ const usageReport = (() => {
       if (projection) planFooter(table, projection, hours);
       list.append(header, table);
       if (!plans.some(t => t.windows))
-        list.append(el("small", "No measured time to 100% for these dates and accounts."));
+        list.append(el("small", "No complete measurements of time to run out for these dates and accounts."));
     }
     section.hidden = !list.children.length;
+    byId("statsMeasured").hidden = !measured.length;
+    byId("statsMeasuredDates").textContent = byId("statsDates").textContent;
+    summaryTable("statsMeasuredRows", ["Plan", "Weeks measured", "Avg. time to run out"], measured);
   }
 
   function planValue({ plan_equivalents, filters, accounts }, live) {
+    byId("statsValue").hidden = true;
     const panel = byId("statsEquivalent");
     panel.hidden = true;
     if (!plan_equivalents || (filters.provider && filters.provider !== "claude") ||
@@ -945,12 +1332,16 @@ const usageReport = (() => {
     const list = byId("statsEquivalentRows");
     list.replaceChildren();
     byId("statsEquivalentNote").textContent = "Last 90 days · All Claude models · " +
-      (tiers.some(t => t.n) ? "Estimated API cost for a full weekly allowance." : "Waiting for a qualifying account-week.");
+      (tiers.some(t => t.n) ? "Estimated API cost for a full weekly allowance." : "No weeks with enough data yet.");
     if (!tiers.length) return;
+    byId("statsValue").hidden = false;
+    summaryTable("statsValueRows", ["Plan", "Weeks measured", "Est. cost at API rates", "Estimate"],
+      tiers.map(t => [t.name, fmt(t.n), t.n ? amount(t.median) : "—",
+        !t.n ? "Not enough data yet" : t.n < 3 ? el("span", "Preliminary", "preliminary") : "Median"]));
     const table = el("table");
     table.setAttribute("aria-labelledby", "statsEquivalentTitle");
     const header = table.createTHead().insertRow();
-    for (const name of ["Plan", "Account-weeks", "Median / week", "Range", "Model mix by API cost"]) header.append(el("th", name));
+    for (const name of ["Plan", "Weeks measured", "Median / week", "Range", "Model mix by API cost"]) header.append(el("th", name));
     const body = table.createTBody();
     for (const t of tiers) {
       const row = body.insertRow(), mix = el("td");
@@ -970,7 +1361,7 @@ const usageReport = (() => {
   }
 
   function adaptiveShare(v) {
-    if (v === 0) return "0% (full fallback)";
+    if (v === 0) return "0% (live forecast only)";
     if (v < 0.0001) return "<0.01%";
     if (v > 0.9999 && v < 1) return ">99.99%";
     return pct(v * 100);
@@ -982,20 +1373,20 @@ const usageReport = (() => {
     const mae = s => error(s.baseline_mae) + " → " + error(s.candidate_mae);
     const signed = n => (n > 0 ? "+" : "") + error(n);
     const lines = scores.filter(s => s.period === "all").map(s =>
-      s.hours + "h " + mae(s) + " pts (n=" + fmt(s.samples) + (s.coverage === 0 ? " · full fallback" : "") + ")");
-    item.append(el("small", lines.length ? "Paired MAE · current → adaptive · " + lines.join("   /   ") :
-      "Waiting for paired forecast readings."));
+      s.hours + "h " + mae(s) + " pts (n=" + fmt(s.samples) + (s.coverage === 0 ? " · live forecast only" : "") + ")");
+    item.append(el("small", lines.length ? "Average forecast error · live → test · " + lines.join("   /   ") :
+      "Waiting for both forecasts to cover the same period."));
     if (!scores.length) return;
     const table = el("table");
     table.setAttribute("aria-label", provider + " paired forecast errors in pool percentage points");
     const header = table.createTHead().insertRow();
-    for (const name of [provider, "Ahead", "Pairs", "Adaptive share", "MAE · current → adaptive", "Bias · current → adaptive", "Forecast starts"])
+    for (const name of [provider, "Ahead", "Comparisons", "Test share", "Avg. error · live → test", "Signed difference · live → test", "Forecast starts"])
       header.append(el("th", name));
     const body = table.createTBody();
     for (const [period, label] of [["all", "All"], ["weekday", "Weekdays"], ["weekend", "Weekends"]]) {
       const rows = scores.filter(s => s.period === period);
       if (!rows.length) {
-        const empty = el("td", "No paired forecasts");
+        const empty = el("td", "No matching forecasts");
         empty.colSpan = 6;
         body.insertRow().append(el("th", label), empty);
       }
@@ -1009,16 +1400,15 @@ const usageReport = (() => {
     byId("statsAdaptiveRows").append(table);
   }
 
-  function outageAccuracy(item, score, expanded) {
+  function outageAccuracy(item, score) {
     const elapsed = seconds => {
       if (seconds === 0) return "0m";
       if (seconds < 60) return "<1m";
       const minutes = Math.round(seconds / 60);
       return minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
     };
-    const details = el("details"), summary = el("summary", "First weekly gap · ");
+    const details = el("div"), summary = el("h4", "When weekly quota ran out · ");
     details.id = "outage-" + score.provider;
-    details.open = expanded.has(details.id);
     const n = score.warned + score.missed;
     if (score.warned)
       summary.append(el("span", elapsed(score.mae_seconds) + " mean timing error · " + elapsed(score.lead_seconds) + " mean warning · "));
@@ -1026,7 +1416,7 @@ const usageReport = (() => {
       summary.append(el("span", fmt(score.warned) + " of " + fmt(n) + " warned", n && !score.missed ? "metric-good" : ""),
         el("span", " · " + fmt(score.missed) + " missed", score.missed ? "metric-bad" : ""),
         el("span", " · " + fmt(score.false_alarms) + (score.false_alarms === 1 ? " false alarm" : " false alarms"), score.false_alarms ? "metric-warn" : ""));
-    } else summary.append(el("span", "Waiting for a confirmed gap or a full warning window"));
+    } else summary.append(el("span", "No weekly outage or complete warning period to check yet"));
     details.append(summary);
     if (score.warned) details.append(el("small", fmt(score.optimistic) + " too optimistic (later than actual) · " +
       fmt(score.pessimistic) + " too pessimistic (earlier) · " + fmt(score.warned - score.optimistic - score.pessimistic) + " on time"));
@@ -1060,7 +1450,6 @@ const usageReport = (() => {
     byId("statsAdaptive").hidden = true;
     byId("statsAdaptiveRows").replaceChildren();
     const list = byId("statsForecastRows");
-    const expanded = new Set([...list.children].flatMap(row => [...row.children].filter(c => c.open).map(c => c.id)));
     list.replaceChildren();
     const outages = new Map((outage_scores || []).map(s => [s.provider, s]));
     for (const sample of pool_history || []) {
@@ -1074,11 +1463,11 @@ const usageReport = (() => {
       if (scores.length) current.title = scores.map(s => horizon(s) + " · actual minus forecast " + s.bias.toFixed(1) + " pts").join("\n");
       const covered = Number.isFinite(sample.adaptive_coverage);
       item.append(el("strong", provider), current,
-        el("small", "Last snapshot " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "") +
-          (covered ? " · 24h adaptive share " + adaptiveShare(sample.adaptive_coverage) : "")));
+        el("small", "Last weekly forecast " + latest + (sample.empty_at ? " · projected limit " + stamp(sample.empty_at) : "") +
+          (covered ? " · 24h test share " + adaptiveShare(sample.adaptive_coverage) : "")));
       const pairs = (adaptive_scores || []).filter(r => r.provider === sample.provider && r.samples > 0);
       if (covered || pairs.length) adaptiveComparison(item, provider, pairs);
-      if (outages.has(sample.provider)) outageAccuracy(item, outages.get(sample.provider), expanded);
+      if (outages.has(sample.provider)) outageAccuracy(item, outages.get(sample.provider));
       outages.delete(sample.provider);
       list.append(item);
     }
@@ -1086,7 +1475,7 @@ const usageReport = (() => {
       if (!score.recent?.length) continue;
       const item = el("div");
       item.append(el("strong", score.provider === "claude" ? "Claude" : "Codex"));
-      outageAccuracy(item, score, expanded);
+      outageAccuracy(item, score);
       list.append(item);
     }
     byId("statsForecast").hidden = !list.children.length;
@@ -1147,12 +1536,12 @@ const usageReport = (() => {
     const grid = byId("statsQualityRows");
     grid.replaceChildren();
     if (sum.attempts) {
-      grid.append(el("p", "Filtered attempts"),
+      grid.append(el("p", "Provider attempts matching the filters"),
         el("span", "Session tracking " + fmt(sum.tracked) + " / " + fmt(sum.attempts - sum.failed) + " successes"),
         el("span", "Missing token details " + fmt(sum.missing)),
         el("span", "5m / 1h cache reports " + fmt(sum.shortReported) + " / " + fmt(sum.longReported)));
     }
-    if (run_missing_ids != null && report.coverage?.length) grid.append(el("p", "All recording runs overlapping this period"),
+    if (run_missing_ids != null && report.coverage?.length) grid.append(el("p", "Data quality across all accounts"),
       el("span", "Dropped " + fmt(run_dropped)), el("span", "Duplicates skipped " + fmt(run_duplicates)),
       el("span", "Missing execution IDs " + fmt(run_missing_ids)));
     byId("statsQuality").hidden = !grid.children.length;
@@ -1195,7 +1584,9 @@ const usageReport = (() => {
     if (run_dropped) info.push("Some usage reports were dropped during recording. Totals may be incomplete.");
     notice(info.join(" "));
     byId("statsContent").hidden = !available;
-    byId("statsUsage").hidden = !usage.length;
+    for (const id of ["statsUsage", "statsTotals", "statsAttempts", "statsCacheSummary", "statsHeat", "statsCacheHealth"])
+      byId(id).hidden = !usage.length;
+    byId("statsSessionWrites").hidden = true;
     byId("statsExport").disabled = !usage.length;
     if (!available) return;
     options(report);
@@ -1206,6 +1597,8 @@ const usageReport = (() => {
       breakdown();
       details(report);
       cacheHealth(report);
+      cacheSummary(report);
+      attempts(report);
       heatmap();
     }
     bindings(report);
@@ -1214,6 +1607,9 @@ const usageReport = (() => {
     routing(report);
     planLifetime(report, live);
     planValue(report, live);
+    byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden;
+    byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
+    updateDetailsButton();
     availability(report);
     resetComparison(report, live);
     forecasts(report);
@@ -1224,14 +1620,16 @@ const usageReport = (() => {
     if (through) notes.push("Recorded through " + stamp(through) + " local time.");
     if (usage.length && coverageBySlot.some(v => v === "missing" || v === "partial"))
       notes.push("Hatching marks intervals with missing usage history.");
-    if (usage.length) notes.push("P95 needs 20 samples. Attempts include retries.");
-    if (filters.model) notes.push("Quotas, saved bindings and restores apply across all models.");
-    if (filters.model || filters.account) notes.push("Forecast accuracy covers the provider pool. Routing shows only matching destinations and known dimensions.");
+    if (usage.length) notes.push("The 95th percentile needs 20 measurements. Provider attempts include retries.");
+    if (filters.model) notes.push("Quotas and saved session accounts include all models.");
+    if (filters.model || filters.account) notes.push("Forecast accuracy covers all accounts for this provider. Routing includes only account choices that match your filters.");
     if (report.quota.length || report.five_hour?.length) notes.push("Bars show the last quota reading per " + (report.hourly ? "hour" : "day") + ". Gaps have no reading.");
     byId("statsFootnote").textContent = notes.join(" ");
   }
 
   function close() {
+    const dialog = byId("more-" + section);
+    if (dialog.open) dialog.close();
     pending?.abort();
     pending = null;
     report = null;
@@ -1250,6 +1648,12 @@ const usageReport = (() => {
     from.min = through.min = localDay(earliest);
     from.max = through.max = localDay(now);
     const edges = statisticsEdges(range, now, from.value, through.value);
+    if (range !== "custom") {
+      from.value = title(edges[0]);
+      through.value = title(edges.at(-2));
+    }
+    byId("statsFromLabel").textContent = from.value || "From";
+    byId("statsThroughLabel").textContent = through.value || "Through";
     if (!edges.length) {
       close();
       byId("statsDates").textContent = "";
@@ -1340,15 +1744,42 @@ const usageReport = (() => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
   };
-  byId("statsFrom").onchange = byId("statsThrough").onchange = reload;
+  let section = "overview";
+  const detailViews = {
+    overview: ["Request failures & data quality", "statsRequests"],
+    usage: ["Usage details & heatmap", "statsUsage"],
+    cache: ["Cache details & saved accounts", "statsCacheHealth", "statsBindings", "statsEvents"],
+    routing: ["Account choices & retries", "statsRouting", "statsRecovery", "statsReset"],
+    plans: ["Plan details & quota history", "statsPlans", "statsEquivalent", "statsQuota", "statsFiveHour", "statsForecast", "statsAvailability"],
+  };
+  function updateDetailsButton() {
+    const [title, ...ids] = detailViews[section];
+    const btn = byId("statsMore");
+    btn.textContent = title + " →";
+    btn.hidden = ids.every(id => byId(id).hidden);
+    btn.setAttribute("aria-controls", "more-" + section);
+  }
+  function show(value, pool) {
+    if (!Object.hasOwn(detailViews, value)) return;
+    // A direct link from a live pool must not inherit another pool's filters.
+    if (pool) Object.assign(filters, { provider: pool, account: "", model: "" });
+    section = value;
+    for (const button of byId("statsTabs").children) {
+      const active = section === button.value;
+      button.setAttribute("aria-pressed", String(active));
+      byId("view-" + button.value).hidden = !active;
+    }
+    updateDetailsButton();
+  }
+  select("statsTabs", show);
+  byId("statsMore").onclick = () => byId("more-" + section).showModal();
+  byId("statsFrom").onchange = byId("statsThrough").onchange = () => {
+    range = "custom";
+    for (const btn of byId("statsRange").children) btn.setAttribute("aria-pressed", "false");
+    reload();
+  };
   select("statsRange", value => {
     range = value;
-    byId("statsCustom").hidden = range !== "custom";
-    if (range === "custom") {
-      const edges = report?.edges ?? statisticsEdges("7");
-      byId("statsFrom").value = title(edges[0]);
-      byId("statsThrough").value = title(edges.at(-2));
-    }
     reload();
   });
   select("statsMetric", value => {
@@ -1362,5 +1793,5 @@ const usageReport = (() => {
   setInterval(() => {
     if (!document.hidden && !pending && provider === "statistics") void refresh();
   }, 60000);
-  return { refresh, close };
+  return { refresh, close, show };
 })();

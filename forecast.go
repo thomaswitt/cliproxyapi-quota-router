@@ -19,15 +19,18 @@ type windowForecast struct {
 }
 
 type accountForecast struct {
-	PoolKey     string          `json:"pool_key,omitempty"`
-	Weekly      *windowForecast `json:"weekly,omitempty"`
-	FiveHour    *windowForecast `json:"five_hour,omitempty"`
-	PoolSample  *sample         `json:"pool_sample,omitempty"`
-	PoolRate    float64         `json:"pool_rate,omitempty"`
-	PoolSeconds int64           `json:"pool_seconds,omitempty"`
-	AtRisk      bool            `json:"at_risk"`
-	Class       string          `json:"class"`
-	Rank        int             `json:"rank,omitempty"`
+	FiveHourTeamWeight float64         `json:"-"`
+	FiveHourPoolRate   float64         `json:"-"`
+	FiveHourWeight     float64         `json:"-"`
+	PoolKey            string          `json:"pool_key,omitempty"`
+	Weekly             *windowForecast `json:"weekly,omitempty"`
+	FiveHour           *windowForecast `json:"five_hour,omitempty"`
+	PoolSample         *sample         `json:"pool_sample,omitempty"`
+	PoolRate           float64         `json:"pool_rate,omitempty"`
+	PoolSeconds        int64           `json:"pool_seconds,omitempty"`
+	AtRisk             bool            `json:"at_risk"`
+	Class              string          `json:"class"`
+	Rank               int             `json:"rank,omitempty"`
 }
 
 func (a row) inPool() bool {
@@ -327,13 +330,14 @@ func (a *row) canStart(now time.Time) bool {
 }
 
 type providerForecast struct {
-	ShortTerm   *fiveHourOutlook `json:"short_term,omitempty"`
-	FiveHourGap bool             `json:"five_hour_gap,omitempty"`
-	Accounts    int              `json:"accounts"`
-	Estimated   int              `json:"estimated"`
-	Complete    bool             `json:"complete"`
-	EmptyAt     time.Time        `json:"empty_at,omitzero"`
-	Until       time.Time        `json:"until,omitzero"`
+	TeamCalibration *teamCalibration `json:"team_calibration,omitempty"`
+	ShortTerm       *fiveHourOutlook `json:"short_term,omitempty"`
+	FiveHourGap     bool             `json:"five_hour_gap,omitempty"`
+	Accounts        int              `json:"accounts"`
+	Estimated       int              `json:"estimated"`
+	Complete        bool             `json:"complete"`
+	EmptyAt         time.Time        `json:"empty_at,omitzero"`
+	Until           time.Time        `json:"until,omitzero"`
 }
 
 type forecastSummary struct {

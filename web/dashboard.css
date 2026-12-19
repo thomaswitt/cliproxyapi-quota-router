@@ -27,7 +27,7 @@ body {
 main {
   max-width: 1410px;
   margin: auto;
-  padding: clamp(18px, 4vw, 48px);
+  padding: clamp(18px, 3vw, 32px);
 }
 h1,
 h2,
@@ -35,7 +35,7 @@ p {
   margin: 0;
 }
 h1 {
-  font-size: clamp(29px, 4vw, 44px);
+  font-size: clamp(27px, 3vw, 34px);
   letter-spacing: -0.05em;
   line-height: 1.13;
 }
@@ -61,8 +61,11 @@ summary span,
 header p {
   margin-top: 5px;
 }
-.tools {
-  justify-content: flex-end;
+/* Keep the plugin controls clear of the console's floating top-right menu. */
+header { justify-content: flex-start; gap: 20px; }
+.tools { justify-content: flex-end; }
+@media (max-width: 760px) {
+  header .tools { flex-basis: 100%; justify-content: flex-start; }
 }
 button,
 select,
@@ -135,64 +138,245 @@ a {
   font-size: 14px;
   min-height: 1lh;
 }
-.sectionHead {
-  margin-bottom: 12px;
-}
-#connectionLights {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 7px 18px;
-  margin: 0 0 14px;
-  padding: 0;
-  list-style: none;
+#updated, #subtitle, .dashboardLinks, .cardLink, #trafficButton {
+  color: var(--muted);
   font-size: 13px;
+  font-weight: 500;
+  letter-spacing: normal;
 }
-#connectionLights:empty {
-  display: none;
+#subtitle { margin-left: 5px; }
+.iconControl, .dismiss {
+  display: grid;
+  place-items: center;
+  padding: 6px;
+  color: var(--muted);
+  width: 34px;
+  height: 34px;
 }
-#connectionLights li {
+.iconControl svg, .providerMark {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+.providerMark.claude { color: #ee9563; stroke-width: 2.4; }
+.providerMark.codex { color: #cac4b8; }
+.dashboardLinks, .connectionsHead, .dialogHead, .forecastMetric, #trafficButton, #mix, #mix > span,
+.connectionRow > span, .forecastCard h3 {
   display: flex;
   align-items: center;
-  gap: 7px;
-  max-width: 100%;
+}
+.dialogHead, .connectionsHead { justify-content: space-between; gap: 8px; }
+.dashboardLinks { gap: 6px 21px; flex-wrap: wrap; margin-top: 6px; }
+.dashboardLinks a { margin-left: auto; text-decoration: none; }
+.dashboardLinks button, .cardLink, #trafficButton {
+  border: none;
+  background: none;
+  padding: 6px 0;
+  white-space: nowrap;
+}
+.dashboardLinks button:hover, .dashboardLinks a:hover, .cardLink:hover { color: var(--ink); text-decoration: underline; }
+#coverageButton::before { content: "☷"; margin-right: 6px; }
+#aboutButton::before { content: "ⓘ"; margin-right: 6px; }
+#forecastCards {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  gap: 16px;
+  margin-top: 16px;
+  font-variant-numeric: tabular-nums;
+}
+.forecastCard {
+  padding: 13px 20px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  min-width: 0;
   overflow-wrap: anywhere;
 }
-#connectionLights li::before {
+.forecastCard.atRisk { background: linear-gradient(110deg, #29251e, #22231e 82%); border-color: #544935; }
+.forecastCard.atRisk strong { color: #ffcb83; }
+.forecastCard.interrupted { background: #2e201f; border-color: #703b3c; }
+.forecastCard.interrupted strong { color: var(--red); }
+.forecastCard h3 { margin: 0; gap: 8px; font-size: 14px; }
+.forecastCard .forecastHead { margin-bottom: 5px; gap: 2px 6px; }
+.cardLink { color: var(--ink); font-weight: 550; padding: 4px; }
+.cardLink::after, .connectionRow::after, #trafficButton::after {
   content: "";
+  display: inline-block;
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  border-top: 1.5px solid var(--muted);
+  border-right: 1.5px solid var(--muted);
+  transform: rotate(45deg);
+  flex: none;
+}
+.cardLink::after { margin-left: 6px; vertical-align: 1px; }
+.forecastMetric { align-items: baseline; gap: 0 10px; flex-wrap: wrap; }
+.forecastMetric strong { font-size: clamp(24px, 2.6vw, 29px); font-weight: 670; letter-spacing: -.04em; line-height: 1.3; }
+.forecastMetric span { color: var(--muted); font-size: 14px; }
+.forecastCard .chartScale { color: var(--muted); font-size: 11px; }
+.forecastCard .chartScale > :first-child { color: var(--ink); }
+.forecastCard .lane { height: 15px; overflow: hidden; margin: 3px 0; }
+.forecastCard .lane.covered { background: #67be9d; }
+.forecastCard .lane.unmeasured { background: repeating-linear-gradient(124deg, #65665f 0 2px, #373933 2px 6px); }
+.forecastCard .lane .shortGap { min-width: 3px; }
+.forecastCard .lane .poolGap { background: var(--red); }
+.forecastCard .lane .dayTick { display: none; }
+.shortTicks { position: relative; height: 22px; color: var(--amber); font-size: 12px; font-weight: 600; margin-top: 5px; }
+.shortTicks time { position: absolute; transform: translateX(-50%); bottom: 0; }
+.shortTicks time::after { content: ""; display: block; width: 1px; height: 4px; background: currentColor; margin: auto; }
+.forecastCard .capacityChart { display: block; margin: 1px 0 3px; }
+.forecastCard .capacityChart svg { height: 47px; display: block; background: transparent; margin-bottom: 1px; overflow: visible; }
+.forecastCard .capacityChart .reset { stroke: #97a395; opacity: .3; }
+.forecastCard .capacityChart .day { stroke: #70766c; opacity: .7; }
+.forecastCard .capacityChart .chartScale {
+  display: grid;
+  grid-template-columns: 1fr repeat(6, 2fr) 1fr;
+  text-align: center;
+  line-height: 1.25;
+  margin-top: 4px;
+}
+.forecastCard .capacityChart .chartScale > :first-child { text-align: left; white-space: nowrap; }
+.forecastCard .capacityChart time { display: grid; }
+.forecastCard .capacityChart time:last-child { text-align: right; }
+.forecastCard .capacityChart time span:last-child { color: var(--ink); }
+.forecastCard small { margin-top: 5px; text-wrap: balance; }
+@media (max-width: 350px) {
+  .forecastCard .forecastHead :is(h3, .cardLink) { font-size: 11px; gap: 4px; }
+}
+.connectionsHead { margin: 16px 0 10px; flex-wrap: wrap; }
+#trafficButton { gap: 16px; font-variant-numeric: tabular-nums; min-width: 0; padding: 0 4px; }
+#trafficButton:hover { color: var(--ink); }
+#trafficButton .live { flex: none; width: 8px; height: 8px; margin-right: -6px; }
+#inFlight { color: var(--ink); font-size: 14px; font-weight: 600; }
+#mix { gap: 15px; min-width: 0; }
+#mix:not(:empty) { border-inline: 1px solid var(--line); padding-inline: 18px; }
+#mix > span { gap: 6px; min-width: 0; color: var(--ink); }
+#mix > span > span { max-width: 115px; overflow: hidden; text-overflow: ellipsis; }
+#mix i { width: 8px; height: 8px; border-radius: 2px; flex: none; }
+#mix b { color: var(--ink); font-weight: 550; }
+.spark { width: clamp(160px, 20vw, 224px); font-size: 11px; display: flex; align-items: end; gap: 10px; }
+.spark .chartScale { flex-direction: column; gap: 1px; align-items: start; font-size: 10px; }
+#sparkHistory .sample { display: flex; flex-direction: column-reverse; border-radius: 1px; overflow: hidden; }
+#trafficDialog { width: min(94vw, 900px); }
+#trafficDialog .activity { border: none; background: none; margin: 20px 0 0; padding: 0; }
+#trafficDialog .requestChart { flex-grow: 2; }
+#trafficDialog #history { height: 90px; }
+#trafficDialog #activeCount { font-size: 40px; }
+#accounts {
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--surface);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+.connectionRow {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(112px, 1fr) repeat(2, minmax(0, 1fr)) minmax(134px, 1.05fr) 9px;
+  align-items: center;
+  gap: 21px;
+  padding: 7px 17px;
+  font-size: 13px;
+  text-align: left;
+}
+button.connectionRow {
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+  background: none;
+  min-height: 46px;
+}
+button.connectionRow.isServing { background: #1b2c25; }
+button.connectionRow:hover { background: #ffffff09; }
+button.connectionRow:focus-visible { outline-offset: -2px; }
+.connectionRow > span { min-width: 0; }
+.connectionLabels { color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 550; font-size: 11px; min-height: 34px; }
+.connectionLabels::after { display: none; }
+.connectionName { gap: 9px; overflow-wrap: anywhere; }
+.connectionName b { font-weight: 530; }
+.connectionState, .nextReset { color: var(--muted); }
+.connectionState { gap: 8px; }
+.connectionState::before { flex: none; width: 10px; height: 10px; content: ""; border: 1.5px solid #93998c; border-radius: 50%; }
+.connectionState.serving { color: var(--green); font-weight: 600; }
+.connectionState.serving::before { width: 8px; height: 8px; border: 0; background: var(--green); box-shadow: 0 0 0 4px #72dab21c; }
+.connectionState.weeklyExhausted::before { border-color: var(--red); background: linear-gradient(var(--red), var(--red)) center / 6px 1.5px no-repeat; }
+.connectionState.fiveHourLimited::before {
+  border-color: var(--amber);
+  background: linear-gradient(var(--amber), var(--amber)) 50% 30% / 1px 4px no-repeat, linear-gradient(45deg, transparent 38%, var(--amber) 39% 61%, transparent 62%) 78% 78% / 4px 4px no-repeat;
+}
+.connectionState.next::before { border-radius: 0; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; width: 6px; height: 6px; transform: rotate(45deg); }
+.connectionState.blocked::before { background: var(--amber); border: none; }
+.connectionState.reserveHeld { position: relative; }
+.connectionState.reserveHeld::before {
+  height: 6px;
+  width: 7px;
+  border: 1.2px solid currentColor;
+  border-radius: 2px;
+  background: none;
+  margin-top: 4px;
+}
+.connectionState.reserveHeld::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: calc(50% - 6px);
+  width: 3px;
+  height: 4px;
+  border: 1.2px solid currentColor;
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+}
+.connectionState.disabled::before { background: var(--line); border: none; }
+.readError { color: var(--amber); font-weight: bold; }
+.compactBalance { gap: 7px; color: var(--muted); }
+.compactBalance .meter { flex: 1; height: 6px; margin: 0; }
+.compactBalance .meter + span { width: 49px; text-align: right; color: var(--ink); }
+.compactBalance .meter + .historicalValue {
+  color: var(--muted);
+  white-space: nowrap;
+  min-width: max-content;
+}
+.historicalValue::before {
+  content: "";
+  display: inline-block;
+  vertical-align: 0;
   width: 9px;
   height: 9px;
-  flex: none;
+  border: 1.4px solid var(--amber);
   border-radius: 50%;
-  background: #8d90bc;
+  margin-right: 4px;
+  background:
+    linear-gradient(var(--amber), var(--amber)) 50% 25% / 1px 4px no-repeat,
+    linear-gradient(var(--amber), var(--amber)) 80% 56% / 4px 1px no-repeat;
 }
-#connectionLights .serving::before {
-  background: var(--green);
-  box-shadow: 0 0 0 3px #72dab21c, 0 0 8px #72dab272;
-}
-#connectionLights .next::before {
-  background: #70b5ff;
-}
-#connectionLights .blocked::before {
-  background: var(--amber);
-}
-#connectionLights .fiveHourLimited::before {
-  background: var(--yellow);
-}
-#connectionLights .weeklyExhausted::before {
-  background: var(--red);
-}
-#connectionLights .disabled::before {
-  background: #65675f;
-}
-#forecast {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 8px 24px;
-  margin-bottom: 24px;
-}
+.compactBalance .meter.historical i { background: #858b7e; }
+.nextReset { overflow-wrap: anywhere; }
+#accountDialog { width: min(94vw, 520px); }
+#settingsDialog { width: min(94vw, 600px); }
+#coverageDialog { width: min(94vw, 1080px); }
+#aboutDialog { width: min(94vw, 780px); }
+#settingsDialog .dismiss, #coverageDialog .dismiss { float: right; position: relative; z-index: 1; }
+#settingsDialog .forecastHead, .coverageHead { margin-right: 45px; }
+#settingsDialog small, #aboutDialog small { margin-top: 8px; }
+#savedBalances, #forecastPools, #capacity { margin-top: 18px; font-size: 13px; }
+#balanceBreakdown { overflow-x: auto; }
+#balanceBreakdown table { width: 100%; text-align: right; font-size: 13px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+#balanceBreakdown :is(th,td) { padding: 6px; border-bottom: 1px solid var(--line); font-weight: 500; }
+#balanceBreakdown th:first-child { text-align: left; overflow-wrap: anywhere; min-width: min(170px, 40vw); padding-left: 0; }
+#balanceBreakdown td:last-child { font-weight: 650; }
+#balanceBreakdown h3 { font-size: 15px; }
+#accountContent { margin-top: 12px; overflow-wrap: anywhere; }
+#accountContent .fiveHourLimited { color: var(--amber); }
+#accountContent .weeklyExhausted { color: var(--red); }
+#accountContent .activeConnection .routing { display: grid; grid-template-columns: max-content minmax(0, 1fr); }
+#accountContent .breakdown { overflow-x: auto; }
 #forecastDetails {
-  margin-top: 24px;
   overflow-wrap: anywhere;
 }
 #routingHint {
@@ -320,23 +504,6 @@ a {
 }
 .capacityResets b { color: var(--amber); }
 .capacityResets small { margin: 0; }
-#accounts {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
-  gap: 14px;
-}
-.row {
-  display: grid;
-  grid-row: span 4;
-  grid-template-rows: subgrid;
-  row-gap: 0;
-  min-width: 0;
-  overflow-wrap: anywhere;
-  padding: 14px 16px 12px;
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  background: var(--surface);
-}
 .cardHead {
   display: grid;
   align-content: start;
@@ -478,27 +645,11 @@ small {
   font-size: 13px;
   font-weight: normal;
 }
-.windowHead::-webkit-details-marker {
-  display: none;
-}
 .cellTitle {
   margin: 0;
   font-size: inherit;
   font-weight: 550;
   color: var(--ink);
-}
-details .cellTitle::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  border-right: 1.5px solid var(--muted);
-  border-bottom: 1.5px solid var(--muted);
-  transform: translateY(-2px) rotate(-45deg);
-  margin: 0 8px 0 1px;
-}
-details[open] .cellTitle::before {
-  transform: translateY(-3px) rotate(45deg);
 }
 .windowHead.atRisk .cellTitle {
   color: var(--amber);
@@ -528,12 +679,6 @@ details[open] .cellTitle::before {
 }
 .warn {
   color: var(--amber);
-}
-#accounts .fiveHourLimited {
-  color: var(--yellow);
-}
-#accounts .weeklyExhausted {
-  color: var(--red);
 }
 .meter {
   position: relative;
@@ -565,7 +710,6 @@ details[open] .cellTitle::before {
 .action {
   color: var(--green);
 }
-#windows,
 dialog,
 #login {
   background: var(--surface);
@@ -581,6 +725,48 @@ summary span {
   font-size: 12px;
   margin-left: 6px;
   font-weight: 400;
+}
+#quotaTimeline {
+  margin: 20px 0 7px;
+  padding: 14px 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 13px;
+}
+.timelineHead, .timelineRange { display: flex; align-items: center; }
+.timelineHead { justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.timelineRange { padding: 3px; border-radius: 9px; background: var(--bg); }
+.timelineRange button {
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 550;
+  border: 0;
+  border-radius: 6px;
+  color: var(--muted);
+  background: transparent;
+}
+.timelineRange button:hover { color: var(--ink); }
+.timelineRange [aria-pressed=true] { color: #a7f1d5; background: #30483d; }
+#quotaTimeline .coverageGroup { margin-top: 12px; }
+#quotaTimeline .coverageGroup + .coverageGroup { padding-top: 10px; }
+#quotaTimeline .coverageKey { margin-top: 14px; padding-top: 11px; border-top: 1px solid var(--line); }
+#quotaTimeline .timelineName { font-size: 12px; color: var(--ink); }
+#quotaTimeline .timelineName b { white-space: nowrap; font-weight: 550; }
+#quotaTimeline .timelineName b:not([class]) { color: var(--muted); }
+#quotaTimeline .timelineRow { margin-top: 7px; }
+#quotaTimeline .poolRow { margin-bottom: 10px; }
+#quotaTimeline .poolRow .lane { height: 19px; }
+#quotaTimeline .poolRow .poolGap { line-height: 19px; }
+@media (width > 740px) {
+  #quotaTimeline .timelineRow { grid-template-columns: minmax(270px, 30%) minmax(0, 1fr); }
+}
+@media (width <= 740px) {
+  #quotaTimeline { padding: 12px; }
+  #quotaTimeline .poolRow b { display: block; }
+  #quotaTimeline .timelineRow { row-gap: 3px; }
+  #quotaTimeline .coverageKey { font-size: 11px; gap: 4px 12px; }
+  .timelineRange button { padding: 5px 8px; font-size: 12px; }
+  .timelineHead h2 { font-size: 16px; }
 }
 .coverageHead, .coverageKey, .coverageKey span, .coverageScale h3, .gapList, .gapList li {
   display: flex;
@@ -653,7 +839,22 @@ summary span {
   min-width: 1px;
 }
 .lane i { border-radius: 2px; }
-.lane .projected { background: var(--green); }
+.lane .jointCoverage { background: var(--green); }
+.lane .projected, .coverageKey .weeklyKey::before { background: #697d8b; }
+.lane .unestimated, .coverageKey .unknownKey::before {
+  background: radial-gradient(circle, #c0c6b8 1px, transparent 1.5px) repeat-x 0 50% / 5px 5px #373b33;
+}
+.lane .horizonTick {
+  position: absolute;
+  border-left: 1px dashed #e2e8eb;
+  top: -5px;
+  bottom: -5px;
+  z-index: 1;
+}
+.coverageGroup .lane .dayTick { z-index: 1; background: #ffffff33; }
+.coverageGroup .lane .shortGap.possible {
+  background: repeating-linear-gradient(125deg, #f2bc71 0 2px, #3c382f 2px 6px);
+}
 .lane .shortGap, .coverageKey .shortKey::before {
   background: repeating-linear-gradient(125deg, var(--amber) 0 4px, #cf924c 4px 8px);
 }
@@ -666,11 +867,6 @@ summary span {
 }
 .shortTimeline .lane { margin: 6px 0; }
 .shortTimeline .chartScale { font-size: 12px; }
-.lane .unestimated {
-  height: 0;
-  top: 50%;
-  border-top: 2px dotted var(--muted);
-}
 .lane .dayTick {
   top: -3px;
   height: calc(100% + 6px);
@@ -711,14 +907,11 @@ summary span {
 }
 .gapList li { gap: 7px; }
 .gapList b { color: var(--red); }
-@container (width < 790px) {
-  .dates time:nth-child(even):not(.axisEnd), .dates time:nth-child(7):not(.axisEnd) { display: none; }
+@container (width < 550px) {
+  .dates .denseTick, .dates .edgeTick { display: none; }
 }
-@container (width < 335px) {
-  .dates time:nth-child(5):not(.axisEnd) { display: none; }
-}
-@container (width < 285px) {
-  .dates time:nth-child(3) { display: none; }
+@container (width < 300px) {
+  .dates time:not(:first-child, .axisEnd) { display: none; }
 }
 @media (max-width: 740px) {
   .timelineRow { grid-template-columns: minmax(0, 1fr); row-gap: 6px; }
@@ -825,7 +1018,7 @@ label input {
   max-width: 100%;
   margin: 0;
 }
-#history {
+#history, #sparkHistory {
   height: 52px;
   display: grid;
   grid-template-columns: repeat(60, minmax(0, 1fr));
@@ -837,20 +1030,16 @@ label input {
     transparent 1px 12px
   );
 }
+#sparkHistory { height: 31px; background: none; flex: 1; }
 #history .sample {
   display: flex;
   flex-direction: column-reverse;
   background: #acb4b1;
-  mask-image: repeating-linear-gradient(
-    to top,
-    black 0 4px,
-    rgb(0 0 0 / 25%) 4px 5px
-  );
 }
-#history .sample > span {
+:is(#history, #sparkHistory) .sample > span {
   flex-basis: 0;
 }
-#history .idle {
+:is(#history, #sparkHistory) .idle {
   background: #537365;
 }
 .chartScale {
@@ -912,21 +1101,21 @@ label input {
   border-top: 1px solid var(--line);
   padding-top: 8px;
 }
-.usage summary {
+.usageSummary {
   color: var(--muted);
   font-size: 12px;
   font-weight: normal;
 }
-:where(.usage) summary span {
+.usageSummary span {
   display: inline-block;
   margin: 0 8px 0 0;
   color: inherit;
 }
-.usage summary span:first-child {
+.usageSummary span:first-child {
   color: var(--ink);
   font-weight: 600;
 }
-.usage summary .warn {
+.usageSummary .warn {
   color: var(--amber);
 }
 .breakdown {
@@ -970,15 +1159,15 @@ label input {
 #providers {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 20px;
+  gap: 24px;
+  margin-top: 10px;
   border-bottom: 1px solid var(--line);
 }
 #providers button {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 11px 1px;
   border: 0;
   border-bottom: 2px solid transparent;
   border-radius: 0;
@@ -986,7 +1175,7 @@ label input {
   background: transparent;
 }
 #providers [aria-selected="true"] {
-  border-color: var(--ink);
+  border-color: var(--green);
   color: var(--ink);
   font-weight: 650;
 }
@@ -994,12 +1183,13 @@ label input {
   color: var(--ink);
 }
 .tabCount {
-  border-radius: 20px;
+  border-radius: 6px;
   padding: 1px 7px;
   background: var(--surface);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
+#providers [aria-selected="true"] .tabCount { background: #1d3c32; color: var(--green); }
 #windowTitle span {
   color: var(--muted);
   margin-left: 6px;
@@ -1357,9 +1547,98 @@ label input {
   #statsBindingRows td:last-child { white-space: normal; width: 80px; }
   .quotaTrend { font-size: 12px; gap: 6px; }
 }
-#savedBalances summary {
-  margin-top: 8px;
-  width: fit-content;
-  color: var(--muted);
-  font-size: 13px;
+@media (max-width: 1030px) {
+  .connectionRow { gap: 10px; padding-inline: 12px; font-size: 12px; }
+  .connectionLabels { font-size: 10px; }
+  .forecastCard { padding: 13px 15px; }
+  .forecastMetric strong { font-size: 23px; }
+  .connectionName { gap: 6px; }
+  #trafficButton { gap: 11px; font-size: 12px; }
+  #mix, #mix:not(:empty) { gap: 9px; padding-inline: 10px; }
+  #mix > span > span { max-width: 80px; }
+}
+@media (max-width: 900px) {
+  #trafficButton { width: 100%; }
+  #trafficButton .spark { margin-left: auto; }
+  .connectionRow { grid-template-columns: minmax(0,2fr) 99px repeat(2, minmax(0,1fr)) 119px 8px; }
+  .compactBalance .meter + span { width: 43px; }
+  #forecastCards { gap: 10px; }
+}
+@media (max-width: 760px) {
+  #forecastCards { grid-template-columns: 1fr; }
+  .connectionRow {
+    grid-template-columns: minmax(0,1.35fr) repeat(2,minmax(0,1fr)) 8px;
+    grid-template-areas: "account state state arrow" "reset short week arrow";
+    gap: 8px 12px;
+  }
+  .connectionRow::after { grid-area: arrow; }
+  .connectionRow > :nth-child(1) { grid-area: account; }
+  .connectionRow > :nth-child(2) { grid-area: state; justify-self: end; }
+  .connectionRow > :nth-child(3) { grid-area: short; }
+  .connectionRow > :nth-child(4) { grid-area: week; }
+  .connectionRow > :nth-child(5) { grid-area: reset; }
+  .connectionLabels { grid-template-areas: "reset short week arrow"; }
+  .connectionLabels > :nth-child(-n+2) { display: none; }
+  button.connectionRow { padding-block: 10px; }
+  .connectionRow > .connectionName { grid-column: 1 / 3; margin-right: 52px; }
+  .connectionRow > .connectionState { grid-column: 2 / 4; max-width: calc(60% + 50px); }
+  #trafficButton { flex-wrap: wrap; gap: 8px 10px; }
+  #attempts { order: 2; }
+  #trafficButton .spark { order: 3; width: 42%; }
+  #trafficButton::after { order: 4; }
+  #mix, #mix:not(:empty) { padding: 0; border: none; margin-left: auto; }
+}
+@media (max-width: 560px) {
+  main { padding-inline: 14px; }
+  header { gap: 8px; }
+  header .tools { gap: 6px; }
+  #updated { font-size: 10px; }
+  h1 { font-size: clamp(19px, 5.5vw, 25px); }
+  .iconControl { width: 28px; height: 28px; padding: 3px; }
+  #providers { margin-top: 10px; gap: 2px; }
+  #providers button { padding: 8px 5px; font-size: 12px; }
+  #providers svg { display: none; }
+  .forecastCard .forecastHead { margin-bottom: 3px; }
+  .forecastCard h3, .cardLink { font-size: 12px; }
+  .forecastMetric strong { font-size: 21px; }
+  .forecastMetric span, .forecastCard small { font-size: 11px; }
+  #mix { max-width: 64%; }
+  #inFlight, #trafficButton { font-size: 11px; }
+  #trafficButton { gap: 6px 9px; }
+  #trafficButton .spark { width: 47%; }
+  #mix > span { gap: 3px; }
+  #mix i { width: 6px; height: 6px; }
+  #mix b { white-space: nowrap; }
+  .connectionRow { gap: 8px; font-size: 11px; padding-inline: 9px; }
+  .connectionLabels { font-size: 9px; }
+  .connectionRow > .connectionName { margin-right: 40px; }
+  .connectionState { gap: 5px; }
+  .connectionState::before { width: 8px; height: 8px; }
+  .compactBalance { gap: 4px; }
+  .compactBalance .meter + span { width: auto; min-width: 23px; }
+  .dashboardLinks { font-size: 11px; gap: 5px 12px; }
+  .forecastCard .chartScale { font-size: 10px; }
+  #balanceBreakdown tr {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    padding-block: 6px;
+    border-bottom: 1px solid var(--line);
+  }
+  #balanceBreakdown tr:first-child { display: none; }
+  #balanceBreakdown :is(th,td) { display: block; padding: 0; border: 0; font-size: 12px; }
+  #balanceBreakdown th { grid-column: 1 / -1; margin-bottom: 4px; }
+  #balanceBreakdown td::before { content: attr(data-column); display: block; font-size: 10px; color: var(--muted); }
+}
+@media (max-width: 400px) {
+  #trafficButton { display: grid; grid-template-columns: 8px min-content 1fr 8px; }
+  #mix { grid-column: 3 / -1; max-width: 100%; }
+  #attempts { grid-column: 1 / 3; }
+  #trafficButton .spark { grid-column: 3; width: 92%; }
+  #trafficButton::after { grid-column: 4; }
+  .connectionState { font-size: 10px; }
+  #providers { gap: 0; }
+  .connectionName .providerMark { width: 13px; height: 13px; }
+}
+@media (max-width: 350px) {
+  #updated { display: none; }
 }

@@ -156,6 +156,7 @@ type statisticsReport struct {
 	RoutingSince     int64             `json:"routing_since"`
 	RequestSince     int64             `json:"request_outcome_since"`
 	RequestPartial   bool              `json:"request_outcome_partial"`
+	RequestIntervals []requestInterval `json:"request_intervals,omitempty"`
 	OutcomeCoverage  string            `json:"outcome_coverage,omitempty"`
 	Enabled          bool              `json:"enabled"`
 	Available        bool              `json:"available"`
@@ -257,8 +258,12 @@ func (s *statisticsReport) readBindings(ctx context.Context, tx *sql.Tx, labels 
 // runs, so run_dropped can include events outside the selected time range.
 func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges []int64) error {
 	const second = int64(time.Second)
+	tracking := "0"
+	if s.RequestSince != 0 {
+		tracking = "request_tracking"
+	}
 	rows, err := tx.QueryContext(ctx, `
-		SELECT max(?1,started_ns), min(?2,through_ns), dropped, duplicates, missing_ids
+		SELECT max(?1,started_ns), min(?2,through_ns), dropped, duplicates, missing_ids, `+tracking+`
 		FROM usage_runs WHERE through_ns >= ?1 AND started_ns < ?2 AND through_ns >= started_ns
 		ORDER BY started_ns`, edges[0]*second, edges[len(edges)-1]*second)
 	if err != nil {
@@ -266,10 +271,24 @@ func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges [
 	}
 	defer rows.Close()
 	var through int64
+	var recorded [][2]int64
 	for rows.Next() {
 		var start, end, dropped, duplicates, missing int64
-		if err := rows.Scan(&start, &end, &dropped, &duplicates, &missing); err != nil {
+		var tracked bool
+		if err := rows.Scan(&start, &end, &dropped, &duplicates, &missing, &tracked); err != nil {
 			return err
+		}
+		if tracked && end > start {
+			// Several hot reloads can overlap. Count each recorded second once.
+			n := len(recorded)
+			if n == 0 || start > recorded[n-1][1] {
+				if n >= 10000 {
+					return errors.New("too many request tracking intervals")
+				}
+				recorded = append(recorded, [2]int64{start, end})
+			} else {
+				recorded[n-1][1] = max(recorded[n-1][1], end)
+			}
 		}
 		s.RunDropped += min(max(dropped, 0), math.MaxInt64-s.RunDropped)
 		s.RunDuplicates += min(max(duplicates, 0), math.MaxInt64-s.RunDuplicates)
@@ -287,6 +306,7 @@ func (s *statisticsReport) readCoverage(ctx context.Context, tx *sql.Tx, edges [
 		s.From = s.Coverage[0][0]
 		s.Through = through / second
 	}
+	s.RequestIntervals = requestIntervals(recorded)
 	return rows.Err()
 }
 
@@ -510,6 +530,9 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return report, nil
 	}
 	if err := report.readCoverage(ctx, tx, edges); err != nil {
+		return nil, err
+	}
+	if err := report.readRequestIntervals(ctx, tx, filter, args); err != nil {
 		return nil, err
 	}
 	if err := report.readCacheHealth(ctx, tx, edges, filter, args); err != nil {

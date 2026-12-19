@@ -29,6 +29,7 @@ type pointKey struct {
 const maxPendingPoints = 4096
 
 type quotaHistory struct {
+	team      teamCalibration
 	states    quotaStateLog
 	policies  map[string][]capacityPolicy
 	series    map[seriesKey][]quotaPoint
@@ -81,6 +82,7 @@ func (r *router) applySettings(s settings) {
 		r.trends.storage = "memory"
 		clear(r.trends.pending)
 		r.trends.usage = usageHistory{}
+		r.trends.team = teamCalibration{}
 		r.trends.bindings = bindingHistory{}
 		// Keep the last in-memory checkpoint to distinguish a pre-pause
 		// Retry-After from a new observation made while storage was off.
@@ -145,11 +147,10 @@ func (r *router) observeQuota(id string, before, after observation) {
 	}
 }
 
-// A full quota check and a response header can differ by one percentage
-// point in the same week. Keep the actual readings for the pool's net change.
+// A quota check and a response header can differ by one percentage
+// point. Both pools measure net consumption across these corrections.
 func sameTrend(prev, next quotaPoint) bool {
-	return sameWindow(prev.Reset, next.Reset, next.At) &&
-		(next.Used >= prev.Used || next.Window == "weekly" && prev.Used-next.Used <= 1+1e-10)
+	return sameWindow(prev.Reset, next.Reset, next.At) && prev.Used-next.Used <= 1+1e-10
 }
 
 func (h *quotaHistory) add(p quotaPoint) {
@@ -160,12 +161,10 @@ func (h *quotaHistory) add(p quotaPoint) {
 		if p.At.Before(prev.At) || (p.At.Equal(prev.At) && p.Reset.Equal(prev.Reset) && p.Used <= prev.Used) {
 			return
 		}
-		if !sameTrend(prev, p) {
-			// Pool demand still includes earlier, separate weekly runs.
-			if p.Window != "weekly" {
-				s = nil
-			}
-		} else if historyBucket(p.At) == historyBucket(prev.At) {
+		// Keep both sides of a reset. Pool measurements include prior runs
+		// even though account forecasts stop at the most recent discontinuity.
+		if historyBucket(p.At) == historyBucket(prev.At) &&
+			(sameTrend(prev, p) || p.Window == "five_hour" && sameWindow(prev.Reset, p.Reset, p.At)) {
 			s[n-1] = p
 			return
 		}
@@ -224,7 +223,7 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 		return err
 	}
 	for _, p := range points {
-		if !p.At.After(now) && (p.Window == "weekly" || p.Reset.After(now) && now.Sub(p.At) <= paceWindow) {
+		if !p.At.After(now) && (p.Window == "weekly" || now.Sub(p.At) <= paceWindow) {
 			restored.add(p)
 		}
 	}
@@ -245,6 +244,7 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 	defer bindings.Stop()
 	var nextPrune time.Time
 	var nextForecast time.Time
+	var nextCalibration time.Time
 	for {
 		stopping := ctx.Err() != nil
 		if err := r.flushBindings(store, true); err != nil {
@@ -311,6 +311,18 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 			if err := store.saveUsage(usage, now); err != nil {
 				return err
 			}
+		}
+		if !stopping && !now.Before(nextCalibration) {
+			// A failed estimate must not interrupt history or binding persistence.
+			check, cancel := context.WithTimeout(ctx, time.Second)
+			team, err := readTeamCalibration(check, store.db, now)
+			cancel()
+			if err == nil {
+				r.mu.Lock()
+				r.trends.team = team
+				r.mu.Unlock()
+			}
+			nextCalibration = now.Truncate(15 * time.Minute).Add(15 * time.Minute)
 		}
 		r.mu.Lock()
 		if usage != nil {

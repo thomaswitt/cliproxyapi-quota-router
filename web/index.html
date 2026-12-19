@@ -6,6 +6,7 @@
     <link rel="icon" href="data:," />
     <title>Weekly quotas · CLIProxyAPI</title>
     <link rel="stylesheet" href="dashboard.css" />
+    <link rel="stylesheet" href="statistics.css" />
     <script defer src="dashboard.js"></script>
     <script defer src="pricing.js"></script>
     <script defer src="statistics.js"></script>
@@ -15,11 +16,15 @@
       <header>
         <div>
           <h1>Weekly quotas</h1>
-          <p id="subtitle">Connections and routing</p>
         </div>
         <div class="tools">
-          <a href="/management.html#/auth-files" target="_top">Auth files ↗</a>
-          <button id="refresh" hidden>Refresh quotas</button>
+          <time id="updated"></time>
+          <button id="refresh" class="iconControl" hidden aria-label="Refresh quotas" title="Refresh quotas">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6 M21 10a9 9 0 1 0 0 4" /></svg>
+          </button>
+          <button id="settingsButton" class="iconControl" hidden aria-label="Quota and routing settings" aria-haspopup="dialog" title="Quota and routing settings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h4m4 0h10M3 12h10m4 0h4M3 18h3m4 0h11"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="8" cy="18" r="2"/></svg>
+          </button>
         </div>
       </header>
       <p id="message" role="status" hidden></p>
@@ -43,89 +48,155 @@
           </button>
         </div>
         <div id="providerPanel" role="tabpanel" tabindex="0">
-          <section class="activity" aria-label="Current activity">
-            <div class="activitySummary">
-              <div class="activityCount">
-                <span class="live" aria-hidden="true"></span>
-                <strong id="activeCount">0</strong><span>in flight</span>
-              </div>
-              <div id="serving"></div>
-              <div id="throughput"></div>
-            </div>
-            <figure class="requestChart">
-              <div
-                id="history"
-                role="img"
-                aria-label="Concurrent requests"
-              ></div>
-              <figcaption>
-                <div class="chartScale">
-                  <span>Last 60 seconds</span><span id="peak"></span>
-                </div>
-                <ul id="modelLegend" aria-label="Models and current request counts"></ul>
-                <p id="chartEmpty" hidden>No requests in this window</p>
-              </figcaption>
-            </figure>
+          <section id="forecast" aria-label="Forecast" hidden>
+            <div id="forecastCards"></div>
           </section>
-          <section id="forecast" aria-labelledby="forecastTitle" hidden>
-            <h2 id="forecastTitle">Forecast</h2>
-            <div id="forecastPools"></div>
-            <details id="capacity" hidden>
-              <summary>7-day capacity</summary>
-              <div id="capacityPlans"></div>
-              <small>
-                The projection spends usable weekly quota in priority order, moving demand to the next account at each limit or reserve.
-                Amber shows temporary five-hour limits at recent demand, weighted by plan size.
-                Only reported five-hour windows are projected. Resets, session bindings and model restrictions can change availability.
-              </small>
-            </details>
-          </section>
-          <ul id="connectionLights" aria-label="Connection status"></ul>
-          <h2 class="sectionHead">Connections</h2>
+          <div class="connectionsHead">
+            <h2>Connections <span id="subtitle"></span></h2>
+            <button type="button" id="trafficButton" aria-haspopup="dialog" title="Open live traffic">
+              <span class="live" aria-hidden="true"></span>
+              <span id="inFlight"></span>
+              <span id="mix"></span>
+              <span id="attempts"></span>
+              <span class="spark"><span id="sparkHistory"></span><span class="chartScale"><span>60s</span><span id="sparkPeak"></span></span></span>
+            </button>
+          </div>
           <div id="accounts"></div>
-          <section id="windows" aria-labelledby="windowTitle">
-            <div class="coverageHead">
-              <h2 id="windowTitle">Quota coverage <span>Next 7 days</span></h2>
-              <div class="coverageKey">
-                <span class="usableKey">Weekly quota</span>
-                <span class="shortKey">5-hour limit</span>
-                <span class="gapKey">Weekly gap</span>
-                <span class="resetKey">Weekly reset</span>
+          <section id="quotaTimeline" aria-labelledby="timelineTitle" hidden>
+            <div class="timelineHead">
+              <h2 id="timelineTitle">Quota timeline</h2>
+              <div class="timelineRange" role="group" aria-label="Timeline range">
+                <button type="button" id="timelineDay" aria-pressed="true">Next 24 hours</button>
+                <button type="button" id="timelineWeek" aria-pressed="false">Next 7 days</button>
               </div>
             </div>
-            <div id="timeline"></div>
+            <div id="coveragePreview"></div>
+            <div class="coverageKey">
+              <span>Both limits covered</span>
+              <span class="weeklyKey">Weekly quota only</span>
+              <span class="shortKey">5h limit</span>
+              <span class="gapKey">Weekly limit</span>
+              <span class="unknownKey">Uncertain</span>
+              <span class="resetKey">Weekly reset</span>
+            </div>
           </section>
-          <section id="forecastDetails" aria-labelledby="forecastSettingsTitle" hidden>
-            <div class="forecastHead">
-              <h2 id="forecastSettingsTitle">Forecast settings</h2>
-              <div id="forecastSettings" role="group" aria-label="Forecast settings" hidden>
-                <button type="button" role="switch" id="claude_routing" aria-checked="false" aria-describedby="routingHint">Claude routing</button>
-                <button type="button" role="switch" id="codex_routing" aria-checked="false" aria-describedby="routingHint">Codex routing</button>
-                <button type="button" role="switch" id="history_enabled" aria-checked="false" aria-describedby="forecastStorage">SQLite history</button>
-                <button type="button" role="switch" id="auto_refresh" aria-checked="false" aria-describedby="refreshHint">Hourly quota checks</button>
-              </div>
+          <div class="dashboardLinks">
+            <button type="button" id="coverageButton" aria-haspopup="dialog">Forecast details</button>
+            <button type="button" id="aboutButton" aria-haspopup="dialog">How we calculate quota</button>
+            <a href="/management.html#/auth-files" target="_top">Auth files ↗</a>
+            <span id="storageWarning" class="warn" hidden></span>
+          </div>
+          <dialog id="trafficDialog" aria-labelledby="trafficTitle">
+            <div class="dialogHead">
+              <h2 id="trafficTitle">Live traffic</h2>
+              <button class="dismiss" aria-label="Close">×</button>
             </div>
-            <small id="routingHint" hidden></small>
-            <small id="routingAdvice" hidden></small>
-            <small id="refreshHint" hidden></small>
-            <small>SQLite history keeps quota readings and five-minute usage totals by account and model for 90 days.</small>
+            <section class="activity" aria-label="Current activity">
+              <div class="activitySummary">
+                <div class="activityCount">
+                  <span class="live" aria-hidden="true"></span>
+                  <strong id="activeCount">0</strong><span>active</span>
+                </div>
+                <div id="serving"></div>
+                <div id="throughput"></div>
+              </div>
+              <figure class="requestChart">
+                <div
+                  id="history"
+                  role="img"
+                  aria-label="Active requests"
+                ></div>
+                <figcaption>
+                  <div class="chartScale">
+                    <span>Last 60 seconds</span><span id="peak"></span>
+                  </div>
+                  <ul id="modelLegend" aria-label="Models and current request counts"></ul>
+                  <p id="chartEmpty" hidden>No requests in the last minute</p>
+                </figcaption>
+              </figure>
+            </section>
+          </dialog>
+          <dialog id="accountDialog" aria-labelledby="accountTitle">
+            <div class="dialogHead">
+              <h2 id="accountTitle">Connection</h2>
+              <button class="dismiss" aria-label="Close">×</button>
+            </div>
+            <div id="accountContent"></div>
+            <small id="accountNotice" class="warn" role="status"></small>
+          </dialog>
+          <dialog id="coverageDialog" aria-labelledby="windowTitle">
+            <button class="dismiss" aria-label="Close">×</button>
+            <section id="windows" aria-labelledby="windowTitle">
+              <div class="coverageHead">
+                <h2 id="windowTitle">Forecast details <span>Next 7 days</span></h2>
+                <div class="coverageKey">
+                  <span>Both limits covered</span>
+                  <span class="weeklyKey">Weekly quota only</span>
+                  <span class="shortKey">5-hour limit</span>
+                  <span class="gapKey">No weekly quota</span>
+                  <span class="resetKey">Weekly reset</span>
+                </div>
+              </div>
+              <div id="timeline"></div>
+            </section>
+            <section id="capacity" hidden>
+              <h2>7-day forecast</h2>
+              <div id="capacityPlans"></div>
+            </section>
+          </dialog>
+          <dialog id="aboutDialog" aria-labelledby="aboutTitle">
+            <div class="dialogHead">
+              <h2 id="aboutTitle">Weekly balances</h2>
+              <button class="dismiss" aria-label="Close">×</button>
+            </div>
+            <div id="balanceBreakdown"></div>
+            <small>We subtract each account’s reserve, then weight the remaining quota by plan size. A 5-hour limit can temporarily block an account with weekly quota left.</small>
+            <div id="forecastPools"></div>
+            <small>The 5-hour forecast uses recent usage across accounts. Each reset restores that account’s quota. Model restrictions and existing sessions can limit which accounts you can use.</small>
             <small>
-              Pool estimates use up to seven days of observed usage, including quiet periods, and subtract reserves.
-              After 24 observed hours, the projection repeats a daily cycle based on average usage at each hour.
-              Missing hours use the overall average.
-              Claude plan tiers approximate relative capacity.
+              The weekly forecast uses up to 7 days of usage, including quiet hours.
+              After 24 hours, it uses the average for each hour of the day and the overall average for missing hours.
+              Claude plan sizes are estimates.
             </small>
+            <small>When history is on, SQLite stores quota checks and 5-minute usage totals by account and model for 90 days.</small>
             <small id="forecastStorage"></small>
-            <details id="savedBalances" hidden>
-              <summary id="savedBalancesTitle"></summary>
-              <small>Until a new reading arrives, the forecast uses the last known weekly balance for up to 75 minutes. Confirmed empty balances count as zero until reset.</small>
+            <div id="savedBalances" hidden>
+              <b id="savedBalancesTitle"></b>
+              <small>We use the last known balance for up to 75 minutes. A confirmed zero stays at zero until reset.</small>
               <div id="savedBalancesRows" class="num"></div>
-            </details>
-          </section>
+            </div>
+          </dialog>
+          <dialog id="settingsDialog" aria-labelledby="forecastSettingsTitle">
+            <button class="dismiss" aria-label="Close">×</button>
+            <section id="forecastDetails" aria-labelledby="forecastSettingsTitle" hidden>
+              <div class="forecastHead">
+                <h2 id="forecastSettingsTitle">Quota and routing settings</h2>
+                <div id="forecastSettings" role="group" aria-label="Quota and routing settings" hidden>
+                  <button type="button" role="switch" id="claude_routing" aria-checked="false" aria-describedby="routingHint">Claude routing</button>
+                  <button type="button" role="switch" id="codex_routing" aria-checked="false" aria-describedby="routingHint">Codex routing</button>
+                  <button type="button" role="switch" id="history_enabled" aria-checked="false" aria-describedby="forecastStorage">Save history for 90 days</button>
+                  <button type="button" role="switch" id="auto_refresh" aria-checked="false" aria-describedby="refreshHint">Automatic quota checks</button>
+                </div>
+              </div>
+              <small id="routingHint" hidden></small>
+              <small id="routingAdvice" hidden></small>
+              <small id="refreshHint" hidden></small>
+              <small id="settingsNotice" class="warn" role="status"></small>
+            </section>
+          </dialog>
         </div>
         <div id="statisticsPanel" role="tabpanel" aria-labelledby="tab-statistics" tabindex="0" hidden>
           <div class="statsHeading">
-            <h2>Usage <span id="statsDates"></span></h2>
+            <h2>Statistics <span id="statsDates"></span></h2>
+            <div class="segments" role="group" aria-label="Statistics section" id="statsTabs">
+              <button value="overview" aria-pressed="true" aria-controls="view-overview">Overview</button>
+              <button value="usage" aria-pressed="false" aria-controls="view-usage">Usage &amp; API cost</button>
+              <button value="cache" aria-pressed="false" aria-controls="view-cache">Cache &amp; sessions</button>
+              <button value="routing" aria-pressed="false" aria-controls="view-routing">Routing</button>
+              <button value="plans" aria-pressed="false" aria-controls="view-plans">Plans</button>
+            </div>
+          </div>
+          <div class="statsHeading statsPeriod">
             <div class="segments" role="group" aria-label="Date range" id="statsRange">
               <button value="today" aria-pressed="true">Today</button>
               <button value="yesterday">Yesterday</button>
@@ -134,14 +205,15 @@
               <button value="90">90 days</button>
               <button value="week">This week</button>
               <button value="month">This month</button>
-              <button value="custom">Custom</button>
+            </div>
+            <div id="statsCustom">
+              <span>Custom</span>
+              <label><span id="statsFromLabel"></span><input type="date" id="statsFrom" aria-label="From" required /></label>
+              <span>→</span>
+              <label><span id="statsThroughLabel"></span><input type="date" id="statsThrough" aria-label="Through" required /></label>
             </div>
           </div>
           <div class="statsFilters">
-            <div id="statsCustom" hidden>
-              <label>From <input type="date" id="statsFrom" required /></label>
-              <label>Through <input type="date" id="statsThrough" required /></label>
-            </div>
             <select id="statsProvider" aria-label="Filter by provider"><option value="">All providers</option></select>
             <select id="statsAccount" aria-label="Filter by account"><option value="">All accounts</option></select>
             <select id="statsModel" aria-label="Filter by model"><option value="">All models</option></select>
@@ -149,154 +221,218 @@
           </div>
           <p id="statsNotice" role="status" hidden></p>
           <div id="statsContent" hidden>
-            <section id="statsRequests" class="statsChart" hidden>
-              <h3 id="statsRequestTitle">Final proxy outcomes</h3>
-              <div id="statsRequestRows" class="statsScroll"></div>
-              <small id="statsRequestNote"></small>
-              <details><summary>Which requests count?</summary>
-                <small>Each recorded proxy completion counts once after account selection. A request can have several provider attempts or a quota block before any attempt. Separate client retries count again. The proxy cannot confirm delivery to the worker.</small>
-                <small>Error rate divides final errors by successes plus errors. Canceled and unknown outcomes count only toward the total. Filters use the last selected account and the requested model.</small>
-              </details>
-            </section>
-            <div id="statsUsage">
+            <div id="view-overview">
+              <section id="statsOverview" class="statsChart">
+                <div class="statsHeading"><h3>Request results</h3><span id="statsOutcomePeriod"></span></div>
+                <div id="statsOutcomeSummary"></div>
+              </section>
               <div id="statsTotals"></div>
-              <section class="statsChart">
-                <div class="statsHeading">
-                  <h3 id="statsChartTitle">Hourly usage</h3>
-                  <div class="segments" role="group" aria-label="Chart metric" id="statsMetric">
-                    <button value="total" aria-pressed="true">Tokens</button>
-                    <button value="attempts">Attempts</button>
-                    <button value="cost">API cost</button>
+            </div>
+            <div id="view-usage" hidden>
+              <div id="statsUsage">
+                <section class="statsChart">
+                  <div class="statsHeading">
+                    <h3 id="statsChartTitle">Usage &amp; API cost</h3>
+                    <div class="segments" role="group" aria-label="Chart metric" id="statsMetric">
+                      <button value="total" aria-pressed="true">Tokens</button>
+                      <button value="attempts">Attempts</button>
+                      <button value="cost">At API rates</button>
+                    </div>
                   </div>
-                </div>
-                <div id="statsPlot" class="statsPlot"></div>
-                <div id="statsLegend" class="statsLegend"></div>
-              </section>
-              <section>
-                <div class="statsHeading">
-                  <h3>Breakdown</h3>
-                  <div class="segments" role="group" aria-label="Group usage by" id="statsGroup">
-                    <button value="model" aria-pressed="true">Model</button>
-                    <button value="account">Account</button>
-                    <button value="day">Day</button>
+                  <div id="statsUsageHead" class="statsKPI"></div>
+                  <small id="statsChartUnit"></small>
+                  <div id="statsPlot" class="statsPlot"></div>
+                  <div id="statsLegend" class="statsLegend"></div>
+                </section>
+                <section class="statsChart">
+                  <div class="statsHeading">
+                    <h3 id="statsBreakdownTitle">By model</h3>
+                    <div class="segments" role="group" aria-label="Group usage by" id="statsGroup">
+                      <button value="model" aria-pressed="true">Model</button>
+                      <button value="account">Account</button>
+                      <button value="day">Day</button>
+                    </div>
                   </div>
-                </div>
-                <div id="statsTable" class="statsScroll"></div>
-                <small id="statsPricing"></small>
+                  <div id="statsCompactRows" class="statsScroll"></div>
+                  <small id="statsPriced"></small>
+                </section>
+              </div>
+            </div>
+            <div id="view-cache" hidden>
+              <section id="statsCacheSummary" class="statsChart">
+                <h3>Cache &amp; sessions</h3>
+                <div id="statsCacheHead" class="statsKPI"></div>
+                <div id="statsCacheBars"></div>
               </section>
+              <section id="statsSessionWrites" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Cache writes by session type</h3><span>Claude follow-up requests</span></div>
+                <div id="statsSessionRows" class="statsScroll"></div>
+              </section>
+            </div>
+            <div id="view-routing" hidden>
+              <section id="statsAttempts" class="statsChart">
+                <h3>Provider attempts &amp; retries</h3>
+                <div id="statsAttemptHead" class="statsKPI"></div>
+                <div id="statsAttemptRows" class="statsScroll"></div>
+              </section>
+              <section id="statsRoutingSummary" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Account choices for new sessions</h3><span id="statsReportCoverage"></span></div>
+                <div id="statsRoutingHead" class="statsKPI"></div>
+                <div id="statsApplied"></div>
+              </section>
+              <small id="statsNoRouting" hidden>No routing history for these filters.</small>
+            </div>
+            <div id="view-plans" hidden>
+              <div id="statsCapacity"></div>
+              <section id="statsMeasured" class="statsChart" hidden>
+                <div class="statsHeading"><h3>How long each plan lasted</h3><span id="statsMeasuredDates"></span></div>
+                <div id="statsMeasuredRows" class="statsScroll"></div>
+              </section>
+              <section id="statsValue" class="statsChart" hidden>
+                <div class="statsHeading"><h3>What a full week would cost at API rates</h3><span>Claude · Last 90 days</span></div>
+                <div id="statsValueRows" class="statsScroll"></div>
+              </section>
+              <small id="statsNoPlans" hidden>No plan information available for these filters.</small>
+            </div>
+            <button type="button" class="statsMore" id="statsMore" aria-haspopup="dialog">Request details</button>
+            <dialog class="statsDialog" id="more-overview" aria-labelledby="more-overview-title">
+              <div class="statsHeading"><h2 id="more-overview-title">Request failures &amp; data quality</h2><form method="dialog"><button>Close</button></form></div>
+              <section id="statsRequests" class="statsChart" hidden>
+                <h3 id="statsRequestTitle">Request results</h3>
+                <div id="statsRequestRows" class="statsScroll"></div>
+                <small id="statsRequestNote"></small>
+                <div><h4>Which requests count?</h4>
+                  <small>Each request counts once, even if the proxy tried several accounts. The proxy can reject a request before contacting the provider. A retry sent by the client counts as a new request.</small>
+                  <small>The failure rate excludes canceled requests and unknown results. Filters use the last selected account and the requested model. The proxy cannot tell whether the client received the response.</small>
+                </div>
+              </section>
+              <div id="statsQuality">
+                <h4>Data quality</h4>
+                <div id="statsQualityRows"></div>
+              </div>
+              <small id="statsFootnote"></small>
+            </dialog>
+            <dialog class="statsDialog" id="more-usage" aria-labelledby="more-usage-title">
+              <div class="statsHeading"><h2 id="more-usage-title">Usage details</h2><form method="dialog"><button>Close</button></form></div>
+              <div id="statsTable" class="statsScroll"></div>
+              <small id="statsPricing"></small>
               <div id="statsDetails"></div>
-              <section id="statsCacheHealth" class="statsChart" hidden>
-                <h3 id="statsCacheTitle">Claude cache health</h3>
-                <small id="statsCacheNote"></small>
-                <div id="statsCacheTTL" class="statsScroll" hidden></div>
-                <div id="statsCacheRows" class="statsScroll"></div>
-                <details>
-                  <summary>What counts as a large write?</summary>
-                  <small>We compare successful follow-ups in the same session and model less than an hour apart, with usable token counts. A large write stores at least half the input context in cache. The rate counts large writes per 100 follow-ups in each row. Neither the pause nor an account switch establishes why a write occurred.</small>
-                </details>
-              </section>
               <section id="statsHeat" hidden>
                 <h3>Attempts by weekday and hour</h3>
                 <div id="statsHeatGrid"></div>
                 <small>Local time · totals over the selected dates. Hatching indicates missing or partial observations.</small>
               </section>
-            </div>
-            <div id="statsContinuity">
-              <section id="statsBindings" hidden>
-                <h3 id="statsBindingsTitle">Saved bindings <span>Last 60 minutes</span></h3>
-                <div id="statsBindingRows" class="statsScroll"></div>
-                <small id="statsBindingNote"></small>
-              </section>
-              <section id="statsEvents" hidden>
-                <div class="statsHeading">
-                  <h3 id="statsEventTitle"></h3>
-                  <div id="statsEventLegend" class="statsLegend"></div>
+            </dialog>
+            <dialog class="statsDialog" id="more-cache" aria-labelledby="more-cache-title">
+              <div class="statsHeading"><h2 id="more-cache-title">Cache details &amp; saved accounts</h2><form method="dialog"><button>Close</button></form></div>
+              <section id="statsCacheHealth" class="statsChart" hidden>
+                <h3 id="statsCacheTitle">Claude cache health</h3>
+                <small id="statsCacheNote"></small>
+                <div id="statsCacheTTL" class="statsScroll" hidden></div>
+                <div id="statsCacheRows" class="statsScroll"></div>
+                <div>
+                  <h4>What counts as a large write?</h4>
+                  <small>A large write stores at least half the input in the cache. We compare successful requests less than an hour apart in the same session and model, with token counts. A pause or account switch alone cannot explain a large write.</small>
                 </div>
-                <div id="statsEventPlot" class="statsPlot"></div>
-                <small id="statsEventNote"></small>
               </section>
-            </div>
-            <section id="statsRecovery" class="statsChart" hidden>
-              <h3>Request recovery and quota coverage</h3>
-              <div id="statsRecoveryRows" class="statsScroll"></div>
-              <details><summary>What counts as recovery?</summary>
-                <small>A successful wait needs admission after waiting and a successful final response. A fallback succeeded on another account. Only completed waits count.</small>
-                <small>Retries match a failed execution to a successful one within a minute on the same proxy request, model and session. Separate client requests cannot be linked. Waits and retries can overlap.</small>
-                <small>Coverage counts generation attempts before any check. A missing five-hour window reported by the provider counts separately from an unknown or stale reading. Weekly age covers accounts with a reserve.</small>
-              </details>
-            </section>
-            <section id="statsRouting" hidden>
-              <h3>Routing history</h3>
-              <div id="statsRouteSummary"></div>
-              <details><summary>Decisions, switches and errors</summary>
-                <div id="statsRouteRows" class="statsScroll"></div>
-              </details>
-              <small id="statsRouteNote"></small>
-            </section>
-            <section id="statsPlans" class="statsChart" hidden>
-              <h3>Weekly plan lifetime</h3>
-              <div id="statsPlanRows" class="statsScroll"></div>
-              <small id="statsPlanBasis" hidden>Both forecasts cover the next 7 days. The 5-day week pauses usage on weekends. Extra plans are alternatives, each starting full with no reserve.</small>
-              <details>
-                <summary>How to read these estimates</summary>
-                <small><b>Avg. to 100%</b> measures hours from the weekly reset to the first reading at 100%, including idle time. It counts only weeks with a lower reading in the preceding 90 minutes. The count follows the selected dates and accounts. A dash means no qualifying data.</small>
-                <small><b>At pool pace</b> shows hours per full plan at each schedule’s average demand across 168 hours. Both use the same hourly profile. The 5-day average includes two idle days, so it can exceed the uninterrupted runtime on a workday.</small>
-                <small><b>Extra plans</b> cover the forecast demand during gaps across all accounts and models. The calculation includes existing reserves and resets and rounds up once across all gaps. Tier sizes are approximate. Five-hour limits are separate.</small>
-                <small><b>Sustainable pace</b> estimates how much of the current demand each schedule can sustain for 7 days without a weekly quota gap. A value above 100% means there is room for more usage. We round the pace down and the required reduction up to 0.1 percentage points. The first gap uses your current pace and local time.</small>
-              </details>
-            </section>
-            <section id="statsEquivalent" class="statsChart" hidden>
-              <h3 id="statsEquivalentTitle">Claude plan value at API rates</h3>
-              <div id="statsEquivalentRows" class="statsScroll"></div>
-              <small id="statsEquivalentNote"></small>
-              <details>
-                <summary>How the estimate works</summary>
-                <small>Only the provider and account filters apply. Each account contributes at most one sample per weekly allowance. It needs a known plan, at least 20 percentage points of consumption and prices for every model.</small>
-                <small>Recording gaps under one second are allowed. Longer gaps or missing token counts break the sample. Only complete five-minute intervals count. We divide their API cost by the fraction of the allowance consumed.</small>
-                <small>The weekly median and model mix appear with the first qualifying account-week. The range appears with the second. Estimates are preliminary until the third. Model shares use the combined API cost of those samples at the dashboard’s offline rates.</small>
-                <small>Usage outside the proxy can lower the estimate. Rounding and timing can move it in either direction. This is a comparison with API prices. It has no effect on billing, plan weights, routing or forecasts.</small>
-              </details>
-            </section>
-            <section id="statsQuota">
-              <h3>Weekly quota remaining</h3>
-              <div id="statsQuotaRows"></div>
-            </section>
-            <section id="statsAvailability" hidden>
-              <h3>Account availability</h3>
-              <div id="statsAvailabilityRows" class="statsScroll"></div>
-              <small>Observed account states only. Unused quota is the last usable balance before each weekly reset, after reserves. Hover for measurement age.</small>
-            </section>
-            <section id="statsReset" class="statsChart" hidden>
-              <h3>Earlier weekly resets <span>Dry run</span></h3>
-              <div id="statsResetRows" class="statsScroll"></div>
-              <details>
-                <summary>What the comparison measures</summary>
-                <small>Only new binding decisions with two or more eligible accounts, known weekly resets and at least an hour of projected headroom qualify. Host choices are unknown when the advisor defers.</small>
-                <small>The separate 7-day simulation spends weekly quota in each order, after reserves. It cannot replay session bindings, model restrictions or 5-hour limits. No routing changes are applied.</small>
-              </details>
-            </section>
-            <section id="statsForecast" hidden>
-              <h3>Forecast accuracy</h3>
-              <div id="statsForecastRows"></div>
-              <small>Weekly pool · average absolute error in percentage points by forecast method. Comparisons need the same accounts, plans and reserves. Linear projections stop at the first reset.</small>
-              <details id="statsAdaptive" hidden>
-                <summary>Adaptive forecast <span>Weekdays and weekends</span></summary>
-                <small>The adaptive profile learns separate hourly rates for weekdays and weekends from the previous 28 days. It uses the current forecast for hours with too little history. Adaptive share measures how much of the forecast used the new rates. Pairs include forecasts that fell back entirely to the current rates.</small>
-                <small>Each pair compares both forecasts with the same observed balance. Lower mean absolute error (MAE) is better. Bias is the average actual balance minus the forecast. Positive bias means more quota remained than predicted. Both errors use pool percentage points.</small>
-                <small>Weekday and weekend groups use the forecast start in UTC. The table shows local start times.</small>
-                <div id="statsAdaptiveRows" class="statsScroll"></div>
-                <small><b>Review guide</b> Allow at least 4 weeks of pairs covering weekdays and weekends. Look for at least 5% lower MAE at two of the three horizons. Ties at zero do not count. MAE should rise by at most 0.5 points at the other horizon and at each weekend horizon. Check adaptive coverage before drawing conclusions. This comparison never changes the live forecast.</small>
-              </details>
-            </section>
-            <section id="statsFiveHour" hidden>
-              <h3>5-hour quota remaining</h3>
-              <div id="statsFiveHourRows"></div>
-            </section>
-            <details id="statsQuality">
-              <summary>Recording quality</summary>
-              <div id="statsQualityRows"></div>
-            </details>
-            <small id="statsFootnote"></small>
+              <div id="statsContinuity">
+                <section id="statsBindings" hidden>
+                  <h3 id="statsBindingsTitle">Saved accounts by session <span>Last 60 minutes</span></h3>
+                  <div id="statsBindingRows" class="statsScroll"></div>
+                  <small id="statsBindingNote"></small>
+                </section>
+                <section id="statsEvents" hidden>
+                  <div class="statsHeading">
+                    <h3 id="statsEventTitle"></h3>
+                    <div id="statsEventLegend" class="statsLegend"></div>
+                  </div>
+                  <div id="statsEventPlot" class="statsPlot"></div>
+                  <small id="statsEventNote"></small>
+                </section>
+              </div>
+            </dialog>
+            <dialog class="statsDialog" id="more-routing" aria-labelledby="more-routing-title">
+              <div class="statsHeading"><h2 id="more-routing-title">Routing details</h2><form method="dialog"><button>Close</button></form></div>
+              <section id="statsRouting" hidden>
+                <h3>Routing history</h3>
+                <div id="statsRouteSummary"></div>
+                <div><h4>Decisions, switches and errors</h4>
+                  <div id="statsRouteRows" class="statsScroll"></div>
+                </div>
+                <small id="statsRouteNote"></small>
+              </section>
+              <section id="statsRecovery" class="statsChart" hidden>
+                <h3>Retries, waits and quota checks</h3>
+                <div id="statsRecoveryRows" class="statsScroll"></div>
+                <div><h4>What counts as recovery?</h4>
+                  <small>A wait counts as successful when the request succeeds after the quota check. A fallback means a different account handled it. Only completed waits count.</small>
+                  <small>A successful retry uses the same proxy request, model and session within one minute of a failed attempt. One request can include both a wait and a retry.</small>
+                  <small>We record what the proxy knew before each attempt. A provider reporting no 5-hour limit is different from a missing or outdated balance. Weekly checks here cover accounts with a reserve.</small>
+                </div>
+              </section>
+              <section id="statsReset" class="statsChart" hidden>
+                <h3>What if we used the account that resets first? <span>Simulation only</span></h3>
+                <div id="statsResetRows" class="statsScroll"></div>
+                <div>
+                  <h4>What the comparison measures</h4>
+                  <small>We compare choices for new sessions when at least two accounts qualify, reset times are known and the forecast shows at least an hour of quota left. When the plugin makes no recommendation, the proxy may not report its choice.</small>
+                  <small>This 7-day comparison keeps reserves in place and leaves live routing unchanged. It excludes existing session choices, model restrictions and 5-hour limits.</small>
+                </div>
+              </section>
+            </dialog>
+            <dialog class="statsDialog" id="more-plans" aria-labelledby="more-plans-title">
+              <div class="statsHeading"><h2 id="more-plans-title">Plan details &amp; forecast accuracy</h2><form method="dialog"><button>Close</button></form></div>
+              <section id="statsPlans" class="statsChart" hidden>
+                <h3>How long one plan lasts</h3>
+                <div id="statsPlanRows" class="statsScroll"></div>
+                <small id="statsPlanBasis" hidden>Both forecasts cover the next 7 days. The 5-day week pauses usage on weekends. Extra plans are alternatives, each starting full with no reserve.</small>
+                <div>
+                  <h4>How to read these estimates</h4>
+                  <small><b>Time to run out</b> includes idle time from the weekly reset until the first empty balance. We require a lower usage reading in the previous 90 minutes. A dash means there is no reliable measurement.</small>
+                  <small><b>One plan lasts</b> uses average demand across all accounts over 168 hours. The weekday average includes two idle days, so a busy workday can use quota faster.</small>
+                  <small><b>Extra plans</b> cover demand that exceeds the existing weekly quotas after reserves and resets. We round up once for all shortages combined. The 5-hour forecast is separate.</small>
+                  <small><b>Usage the plans can support</b> compares the weekly limit with current usage. Above 100% means you can use more. We round this percentage down and the reduction needed up to the nearest 0.1 percentage point.</small>
+                </div>
+              </section>
+              <section id="statsEquivalent" class="statsChart" hidden>
+                <h3 id="statsEquivalentTitle">Claude weekly usage at API rates</h3>
+                <div id="statsEquivalentRows" class="statsScroll"></div>
+                <small id="statsEquivalentNote"></small>
+                <div>
+                  <h4>How the estimate works</h4>
+                  <small>Only the provider and account filters apply. Each account contributes at most one sample per week. We need a known plan, at least 20 percentage points of usage and a price for every model.</small>
+                  <small>We divide the estimated API cost by the share of weekly quota used. Only complete five-minute intervals count. Missing token counts or a recording gap of at least one second break the sample.</small>
+                  <small>The first sample gives an early estimate. Two give a range. With three or more we show the median without the preliminary label. Each model’s share is based on its estimated API cost.</small>
+                  <small>This is a price comparison, not a bill. Usage outside the proxy can lower the estimate. Rounding and timing can move it in either direction.</small>
+                </div>
+              </section>
+              <section id="statsQuota">
+                <h3>Weekly quota remaining</h3>
+                <div id="statsQuotaRows"></div>
+              </section>
+              <section id="statsFiveHour" hidden>
+                <h3>5-hour quota remaining</h3>
+                <div id="statsFiveHourRows"></div>
+              </section>
+              <section id="statsAvailability" hidden>
+                <h3>Account availability</h3>
+                <div id="statsAvailabilityRows" class="statsScroll"></div>
+                <small>Observed account states only. Unused quota is the last usable balance before each weekly reset, after reserves. Hover for measurement age.</small>
+              </section>
+              <section id="statsForecast" hidden>
+                <h3>Forecast accuracy</h3>
+                <div id="statsForecastRows"></div>
+                <small>Forecast errors are measured in percentage points of weekly quota. We compare the same accounts, plans and reserves. A straight-line forecast ends at the first reset.</small>
+                <div id="statsAdaptive" hidden>
+                  <h4>Testing separate weekday and weekend forecasts <span>Comparison only</span></h4>
+                  <small>The test forecast learns separate weekday and weekend patterns from the last 28 days. It uses the live forecast where data is sparse. The test share shows how much of the forecast used these patterns.</small>
+                  <small>We compare both forecasts with the same actual balance. A smaller average error is better. A positive signed difference means more quota remained than predicted.</small>
+                  <small>Weekdays and weekends use the forecast start in UTC. Times shown are local.</small>
+                  <div id="statsAdaptiveRows" class="statsScroll"></div>
+                  <small>This test does not change the live forecast. Allow at least four weeks of weekday and weekend observations before comparing accuracy.</small>
+                </div>
+              </section>
+            </dialog>
           </div>
         </div>
       </section>
@@ -305,7 +441,7 @@
           <h2>Weekly reserve</h2>
           <p id="editName"></p>
           <label
-            >Keep this percentage of the weekly quota available<input
+            >Weekly quota to keep in reserve (%)<input
               type="number"
               min="0"
               max="100"
@@ -315,10 +451,9 @@
               placeholder="No reserve set"
           /></label>
           <p id="reserveHint" aria-live="polite"></p>
-          <small id="accessReset" class="warn" hidden>Changing this reserve ends the current access grant.</small>
+          <small id="accessReset" class="warn" hidden>Changing the reserve ends current reserve access.</small>
           <small
-            >Includes usage from other clients. Leave blank to remove the
-            reserve.</small
+            >Usage from other clients counts too. Leave blank to remove the reserve.</small
           >
           <div class="tools">
             <button id="cancel" type="button">Cancel</button>
@@ -332,7 +467,7 @@
           <p id="accessAccount"></p>
           <label id="accessTarget">API key name<select id="accessClient"></select></label>
           <div id="accessScope">
-            <small>Any worker using this key can opt in. Requests without the header keep their usual limit.</small>
+            <small>Workers using this key need one of these headers to use the reserve. Other requests keep their usual limit.</small>
             <small><code>X-Override-Reserve: true</code> keeps the emergency reserve below.</small>
             <small><code>X-Override-Reserve: 10%</code> keeps the higher of 10% and the emergency reserve.</small>
           </div>
@@ -343,7 +478,7 @@
               <option value="week">Until weekly reset</option>
             </select>
           </label>
-          <label id="accessFloor">Keep this percentage for emergencies
+          <label id="accessFloor">Emergency reserve (% of weekly quota)
             <input id="accessKeep" type="number" min="1" max="99" step="1" required />
           </label>
           <small id="accessHint" aria-live="polite"></small>

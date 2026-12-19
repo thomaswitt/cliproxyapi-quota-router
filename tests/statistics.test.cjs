@@ -131,31 +131,31 @@ test("sustainable pace uses each schedule's first local gap and rounds cuts up, 
     return rows.map(row => row.children.map(cell => cell.textContent));
   };
   assert.deepEqual(await footer(), [
-    ["Pool gaps", "1 gap · <0.1 h", "2 gaps · 80.0 h"],
-    ["First gap at current pace", ui.localDay(first) + " 15:07", ui.date(plan.gaps[0].start)],
-    ["Sustainable pace", "41.6%", "22.7%"],
-    ["Required reduction", "58.4%", "77.3%"],
+    ["Time without weekly quota", "1 gap · <0.1 h", "2 gaps · 80.0 h"],
+    ["Weekly quota first runs out", ui.localDay(first) + " 15:07", ui.date(plan.gaps[0].start)],
+    ["Usage the plans can support", "41.6%", "22.7%"],
+    ["Usage cut needed", "58.4%", "77.3%"],
   ]);
   plan.gap_free_factor = 0;
   delete plan.workweek.gap_free_factor;
   assert.deepEqual((await footer()).slice(2), [
-    ["Sustainable pace", "—", "0%"],
-    ["Required reduction", "—", "100%"],
+    ["Usage the plans can support", "—", "0%"],
+    ["Usage cut needed", "—", "100%"],
   ]);
   plan.gap_free_factor = 0.0007;
   plan.workweek = { demand_per_day: 10, unmet: 0, gaps: [], gap_free_factor: 1.2489 };
   const rows = await footer();
   assert.equal(rows[1][1], "None");
   assert.deepEqual(rows.slice(2), [
-    ["Sustainable pace", "124.8%", "<0.1%"],
-    ["Required reduction", "0%", "100%"],
+    ["Usage the plans can support", "124.8%", "<0.1%"],
+    ["Usage cut needed", "0%", "100%"],
   ]);
   delete plan.workweek;
   plan.gap_free_factor = 0.99999;
   assert.deepEqual((await footer()).map(row => row[1]), ["—", "—", "—", "—"]);
   assert.deepEqual((await footer()).slice(2), [
-    ["Sustainable pace", "—", "99.9%"],
-    ["Required reduction", "—", "0.1%"],
+    ["Usage the plans can support", "—", "99.9%"],
+    ["Usage cut needed", "—", "0.1%"],
   ]);
 });
 
@@ -185,10 +185,10 @@ test("Statistics refreshes the same live forecast, retaining measured plan life 
   assert.equal(elements.statsPlans.hidden, false);
   assert.equal(elements.statsRouting.hidden, true);
   const reset = elements.statsResetRows.children;
-  assert.match(reset[1].textContent, /1 of 4 recommendations.*2 of 7.*4 priority ties/);
+  assert.match(reset[1].textContent, /1 of 4 plugin recommendations.*2 of 7.*4 priority ties/);
   const scenarios = reset[2].children[1].children;
   assert.equal(scenarios[0].children[1].textContent, "<0.01 pts");
-  assert.deepEqual(scenarios[1].children.map(c => c.textContent), ["Reset first", "0 pts", "<0.01 pts", "<1m"]);
+  assert.deepEqual(scenarios[1].children.map(c => c.textContent), ["Earliest reset first", "0 pts", "<0.01 pts", "<1m"]);
   assert.equal(rows()[0].children[1].textContent, "1.5 h");
   assert.equal(rows()[0].children[2].textContent, "112.0 h");
   assert.equal(rows()[0].children[3].children[0].textContent, "+1");
@@ -222,11 +222,11 @@ test("measured resets stay visible without advisor tracking or live simulation",
   assert.equal(elements.statsReset.hidden, false);
   const [heading, comparisons, simulation] = elements.statsResetRows.children;
   assert.equal(heading.children[1].textContent, "1 of 2 measured resets left quota unused");
-  assert.equal(comparisons.textContent, "Comparison tracking was unavailable for this period.");
+  assert.equal(comparisons.textContent, "Comparisons were unavailable for this period.");
   assert.equal(simulation.textContent, "7-day simulation unavailable.");
   since = 1;
   await vm.runInContext('usageReport.refresh()', ui);
-  assert.equal(elements.statsResetRows.children[1].textContent, "No eligible comparisons recorded in this period.");
+  assert.equal(elements.statsResetRows.children[1].textContent, "No decisions qualified for comparison.");
 });
 
 test("hourly and daily slots follow local days across both clock changes", () => {
@@ -448,7 +448,7 @@ test("saved bindings stay visible without usage and distinguish unsupported rest
   data.bindings = [];
   await report.refresh();
   assert.equal(elements.statsBindingRows.children.length, 0);
-  assert.match(elements.statsBindingNote.textContent, /No bindings/);
+  assert.match(elements.statsBindingNote.textContent, /No account choices saved/);
 });
 
 test("binding events combine accounts by slot and preserve earlier restores across an upgrade", async () => {
@@ -465,14 +465,14 @@ test("binding events combine accounts by slot and preserve earlier restores acro
   const totals = () => elements.statsEventLegend.children.map(item => item.children[0].textContent);
   assert.deepEqual(totals(), ["6", "0"]);
   const columns = () => elements.statsEventPlot.children[1].children;
-  assert.match(columns()[0]["aria-label"], /Restores · 5/);
+  assert.match(columns()[0]["aria-label"], /Restored choices · 5/);
   assert.equal(columns()[0]["aria-label"], columns()[0]["data-hint"]);
   assert.equal(columns()[0].tabIndex, 0);
   const btn = { value: "7", getAttribute() {} };
   elements.statsRange.onclick({ target: { closest: () => btn } });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(columns().length, 7);
-  assert.equal(elements.statsEventTitle.textContent, "Daily binding events");
+  assert.equal(elements.statsEventTitle.textContent, "Account restores and switches by day");
   data.usage = [{ ...base, failed: 1 }, { ...base, success: 2, failed: 2, session_switches: 2, continuations: 2 }];
   data.quota = [{ account: "A", slot: 0, used: 100, at: data.restore_since, reset: data.restore_since + 3600 }];
   await report.refresh();
@@ -486,7 +486,7 @@ test("binding events combine accounts by slot and preserve earlier restores acro
   data.restore_since = 0;
   await report.refresh();
   assert.deepEqual(totals(), ["—", "0"]);
-  assert.match(elements.statsEventPlot.children[0].textContent, /No binding events/);
+  assert.match(elements.statsEventPlot.children[0].textContent, /No restores or account switches/);
 });
 
 test("final proxy outcomes include recovered requests once and exclude cancellations and unknowns from the error rate", async () => {
@@ -504,6 +504,7 @@ test("final proxy outcomes include recovered requests once and exclude cancellat
   const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
   await report.refresh();
   assert.equal(elements.statsRequests.hidden, false);
+  assert.match(renderedText(elements.statsOutcomeSummary), /50 requests failed 15 blocked by the weekly reserve/);
   assert.equal(elements.statsRouting.hidden, true);
   assert.equal(elements.statsRecovery.hidden, true);
   assert.match(elements.statsRequestNote.textContent, /Tracking since/);
@@ -512,10 +513,10 @@ test("final proxy outcomes include recovered requests once and exclude cancellat
   const rows = table.children[1].children;
   assert.deepEqual(rows[0].children.map(c => c.textContent), ["Claude", "1,012", "950", "50", "5%", "8", "4"]);
   assert.equal(rows[0].children[4].className, "metric-bad");
-  assert.equal(rows[0].children[4]["data-label"], "Error rate");
+  assert.equal(rows[0].children[4]["data-label"], "Failure rate");
   assert.deepEqual(rows[1].children.map(c => c.textContent), ["Codex", "3", "0", "0", "—", "3", "0"]);
-  assert.match(claude.textContent, /15 weekly reserve \(429\).*10 weekly quota exhausted.*5 missing quota \(503\)/);
-  assert.match(claude.textContent, /10 other 429.*5 other 503.*2 other rejections.*3 other failures.*50 succeeded after a quota block/);
+  assert.match(claude.textContent, /15 blocked by the weekly reserve.*10 blocked because weekly quota ran out.*5 blocked because quota could not be checked/);
+  assert.match(claude.textContent, /10 hit another rate limit \(429\).*5 failed because the service was unavailable \(503\).*2 rejected for other reasons.*3 failed for other reasons.*50 succeeded after a quota block/);
   assert.equal(elements.statsTotals.children[1].children[0].textContent, "Provider attempts");
   assert.equal(elements.statsTotals.children[1].children[2].textContent, "97 failed");
 });
@@ -530,6 +531,7 @@ test("final proxy outcomes remain visible with only rejections and distinguish e
   await report.refresh();
   assert.equal(elements.statsUsage.hidden, true);
   assert.equal(elements.statsRequestRows.hidden, false);
+  assert.match(renderedText(elements.statsOutcomeSummary), /1 request failed 1 blocked by the weekly reserve/);
   assert.match(elements.statsNotice.textContent, /No provider attempts/);
   assert.match(elements.statsRequestNote.textContent, /part of this period/);
   const row = () => elements.statsRequestRows.children[0].children[1].children[0].children;
@@ -548,7 +550,7 @@ test("final proxy outcomes remain visible with only rejections and distinguish e
   await report.refresh();
   assert.equal(elements.statsRequestRows.hidden, true);
   assert.equal(elements.statsRequestRows.children.length, 0);
-  assert.match(elements.statsRequestNote.textContent, /No proxy outcomes/);
+  assert.match(elements.statsRequestNote.textContent, /No requests recorded/);
   delete data.request_outcome_since;
   await report.refresh();
   assert.match(elements.statsRequestNote.textContent, /unavailable/);
@@ -575,8 +577,8 @@ test("recovery counts completed waits separately from retries, coverage and rese
   const rows = table.children[1].children.map(row => row.children.map(cell => cell.textContent));
   assert.deepEqual(rows[0], ["Claude", "5 of 8", "2 of 8", "3", "3 of 9", "2 of 4"]);
   assert.deepEqual(rows[1], ["Codex", "—", "—", "0", "0 of 1", "—"]);
-  assert.match(claude.textContent, /1 rejected.*3 rate limit.*2 no window reported.*1 ≥1h.*1 missing/);
-  assert.match(elements.statsResetRows.children[2].textContent, /8 one available account.*3 stale weekly/);
+  assert.match(claude.textContent, /rejected 1.*rate limit 3.*no window reported 2.*≥1 hour 1.*missing 1/);
+  assert.match(elements.statsResetRows.children[2].textContent, /8 only one account available.*3 outdated weekly/);
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsRecovery.hidden, true);
@@ -597,7 +599,9 @@ test("routing summaries keep reports, successful returns and failures separate",
   const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, false);
-  assert.match(elements.statsRouteSummary.textContent, /3 recommended · 2 applied of 2 host reports · 1 of 3 returning/);
+  assert.match(elements.statsRouteSummary.textContent, /3 plugin recommendations · Proxy used the plugin choice in 2 of 2 reports · 1 of 3 session returns/);
+  assert.match(renderedText(elements.statsRouteRows), /Plugin review Recommended lower priority.*Proxy decision Used plugin choice/);
+  assert.match(renderedText(elements.statsRouteRows), /Session resumed Same account.*Session resumed Different account/);
   data.outcome_coverage = "partial";
   await report.refresh();
   assert.match(elements.statsRouteNote.textContent, /only part/);
@@ -605,7 +609,7 @@ test("routing summaries keep reports, successful returns and failures separate",
   data.routing = data.routing.filter(row => row.kind !== "outcome");
   await report.refresh();
   assert.match(elements.statsRouteNote.textContent, /could not report/);
-  assert.doesNotMatch(elements.statsRouteSummary.textContent, /0 applied/);
+  assert.doesNotMatch(elements.statsRouteSummary.textContent, /Proxy used the plugin choice in 0/);
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsRouting.hidden, true);
@@ -679,9 +683,9 @@ test("first weekly gap accuracy separates warning time, timing error and incompl
   assert.equal(rows[2].children[0].textContent, "False alarm");
   assert.equal(rows[2].children.at(-1).textContent, "—");
   assert.equal(rows[0].children[3]["data-label"], "Observed start");
-  detail.open = true;
+  assert.equal(detail.open, undefined);
   await report.refresh();
-  assert.equal(elements.statsForecastRows.children[0].children.at(-1).open, true);
+  assert.equal(elements.statsForecastRows.children[0].children.at(-1).open, undefined);
   data.outage_scores = null;
   await report.refresh();
   assert.equal(elements.statsForecast.hidden, true);
@@ -695,8 +699,8 @@ test("adaptive scores distinguish full fallback, waiting for pairs and missing h
   const summary = () => elements.statsForecastRows.children[0].children;
   await report.refresh();
   assert.equal(elements.statsAdaptive.hidden, false);
-  assert.match(summary()[2].textContent, /24h adaptive share 0% \(full fallback\)/);
-  assert.match(summary()[3].textContent, /Waiting for paired/);
+  assert.match(summary()[2].textContent, /24h test share 0% \(live forecast only\)/);
+  assert.match(summary()[3].textContent, /Waiting for both forecasts/);
   assert.equal(elements.statsAdaptiveRows.children.length, 0);
 
   const pair = { provider: "claude", hours: 6, samples: 1, baseline_mae: 0, candidate_mae: 0,
@@ -704,12 +708,12 @@ test("adaptive scores distinguish full fallback, waiting for pairs and missing h
   data.adaptive_scores = ["all", "weekday"].map(period => ({ ...pair, period }));
   delete sample.adaptive_coverage;
   await report.refresh();
-  assert.doesNotMatch(summary()[2].textContent, /adaptive share/);
-  assert.match(summary()[3].textContent, /6h 0 → 0 pts \(n=1 · full fallback\)/);
+  assert.doesNotMatch(summary()[2].textContent, /test share/);
+  assert.match(summary()[3].textContent, /6h 0 → 0 pts \(n=1 · live forecast only\)/);
   const rows = elements.statsAdaptiveRows.children[0].children[1].children;
   assert.deepEqual(rows[1].children.map(c => c.textContent),
-    ["Weekdays", "6h", "1", "0% (full fallback)", "0 → 0", "0 → 0", ui.date(1797391200000)]);
-  assert.deepEqual(rows[2].children.map(c => c.textContent), ["Weekends", "No paired forecasts"]);
+    ["Weekdays", "6h", "1", "0% (live forecast only)", "0 → 0", "0 → 0", ui.date(1797391200000)]);
+  assert.deepEqual(rows[2].children.map(c => c.textContent), ["Weekends", "No matching forecasts"]);
   data.adaptive_scores = [];
   await report.refresh();
   assert.equal(elements.statsAdaptive.hidden, true);
@@ -738,7 +742,7 @@ test("adaptive comparison uses matched errors by provider, UTC origin group and 
   await vm.runInContext('key = "fixture"; provider = "statistics"; usageReport.refresh()', ui);
   const [claude, codex] = elements.statsForecastRows.children;
   assert.match(claude.children[1].textContent, /6h · 3.1 pts .*40/);
-  assert.match(claude.children[2].textContent, /24h adaptive share 62.5%/);
+  assert.match(claude.children[2].textContent, /24h test share 62.5%/);
   assert.match(claude.children[3].textContent, /6h 1.7 → 1.3 pts \(n=2\).*12h.*24h/);
   assert.match(codex.children[3].textContent, /24h 0.0025 → 0 pts/);
   const [table, other] = elements.statsAdaptiveRows.children;
@@ -804,18 +808,18 @@ test("cache TTL reports gap share and possible expiry without treating 5m as a p
   const panel = elements.statsCacheTTL;
   assert.equal(panel.hidden, false);
   const rows = () => panel.children[0].children[1].children.map(row => row.children.map(cell => cell.textContent));
-  assert.deepEqual(rows()[0], ["With parent", "20", "100,000", "—", "0%", "20 · 100%", "2 · 100,000 tokens"]);
-  assert.deepEqual(rows()[1], ["No parent link", "4", "5,000", "15,000", "75%", "4 · 100%", "1 · 20,000 tokens"]);
+  assert.deepEqual(rows()[0], ["Subagent or fork", "20", "100,000", "—", "0%", "20 · 100%", "2 · 100,000 tokens"]);
+  assert.deepEqual(rows()[1], ["No parent session reported", "4", "5,000", "15,000", "75%", "4 · 100%", "1 · 20,000 tokens"]);
   assert.equal(panel.children.some(c => c.className === "metric-warn"), false);
-  assert.match(panel.children[1].textContent, /Comparable follow-ups.*First turns are excluded.*forks/);
+  assert.match(panel.children[1].textContent, /Only follow-ups count.*subagent or fork.*known cache lifetime/);
   const sample = data.cache_contexts[0];
   Object.assign(sample, { evidence: "same_account", idle: false, long_tokens: 1 });
   await report.refresh();
   assert.deepEqual(rows()[0].slice(4), ["<0.01%", "10 · 50%", "1 · 50,000 tokens"]);
   data.cache_contexts = [{ ...child, evidence: "overlap", idle: false, short_tokens: 0 }];
   await report.refresh();
-  assert.deepEqual(rows()[0], ["With parent", "10", "—", "—", "—", "0 · 0%", "0"]);
-  assert.deepEqual(rows()[1], ["No parent link", "No comparable follow-ups"]);
+  assert.deepEqual(rows()[0], ["Subagent or fork", "10", "—", "—", "—", "0 · 0%", "0"]);
+  assert.deepEqual(rows()[1], ["No parent session reported", "No comparable follow-ups"]);
   delete data.cache_contexts;
   await report.refresh();
   assert.equal(panel.hidden, true);
@@ -840,22 +844,21 @@ test("Claude write context separates parent links, prior TTL and the current wri
   const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
   await report.refresh();
   const details = () => elements.statsCacheRows.children[1];
-  assert.equal(details().open, false);
-  assert.match(details().children[0].textContent, /80% of large-write tokens on the same account/);
+  assert.equal(details().open, undefined);
+  assert.match(details().children[0].textContent, /80% of tokens in large writes came from follow-ups on the same account/);
   const rows = details().children[1].children[1].children;
   assert.deepEqual(rows[0].children.map(c => c.textContent),
-    ["Same · possible expiry", "opus · Child", "5 to <60 min", "5m", "2 / 8", "2,000", "100 / 2,200"]);
+    ["Same account · cache may have expired", "opus · Subagent or fork", "5 to <60 min", "5m", "2 / 8", "2,000", "100 / 2,200"]);
   assert.deepEqual(rows[1].children.map(c => c.textContent),
-    ["Switch · 401 or 403", "sonnet · No parent", "Under 5 min", "mixed", "1 / 1", "500", "— / —"]);
-  assert.equal(rows[2].children[0].textContent, "Switch · unknown");
-  assert.equal(rows[2].children[4]["data-label"], "Large / follow-ups");
-  details().open = true;
+    ["Switched · Access denied (401 or 403)", "sonnet · No parent reported", "Under 5 min", "mixed", "1 / 1", "500", "— / —"]);
+  assert.equal(rows[2].children[0].textContent, "Switched · No clear signal");
+  assert.equal(rows[2].children[4]["data-label"], "Large writes / follow-ups");
   await report.refresh();
-  assert.equal(details().open, true);
+  assert.equal(details().open, undefined);
   delete data.cache_contexts;
   await report.refresh();
   assert.equal(details(), undefined);
-  assert.match(elements.statsCacheNote.textContent, /No write context/);
+  assert.match(elements.statsCacheNote.textContent, /No cache write details/);
 });
 
 function equivalentSample(points = 40) {
@@ -976,4 +979,165 @@ test("plan value shows the first estimate, adds a range at two and drops Prelimi
   data.plan_equivalents = null;
   await report.refresh();
   assert.equal(elements.statsEquivalent.hidden, true);
+});
+
+function renderedText(node) {
+  return [node.textContent, ...node.children.map(renderedText)].filter(Boolean).join(" ");
+}
+
+test("Statistics keeps one menu and date selection across all five views, with a direct pool entry", async () => {
+  const calls = [];
+  const { ui, elements } = setup(async (url, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: () => ({ enabled: true, available: true, usage: [base], quota: [], timing: [] }) };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const tabs = ["overview", "usage", "cache", "routing", "plans"];
+  for (const value of tabs) {
+    const button = ui.document.createElement("button");
+    button.value = value;
+    button.getAttribute = key => button[key];
+    elements.statsTabs.append(button);
+  }
+  await report.refresh();
+  const yesterday = ui.localDay(new Date(Date.now() - 24 * 3600000));
+  elements.statsFrom.value = yesterday;
+  elements.statsFrom.onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1).edges.length, 3);
+  assert.equal(elements.statsFromLabel.textContent, yesterday);
+  for (const button of elements.statsTabs.children) {
+    elements.statsTabs.onclick({ target: { closest: () => button } });
+    assert.equal(button["aria-pressed"], "true");
+    assert.equal(elements.statsMore["aria-controls"], "more-" + button.value);
+    assert.deepEqual(tabs.filter(tab => !elements["view-" + tab].hidden), [button.value]);
+  }
+  assert.equal(calls.length, 2);
+  assert.equal(elements.statsFromLabel.textContent, yesterday);
+  elements.statsProvider.onchange({ target: { value: "codex" } });
+  await new Promise(resolve => setImmediate(resolve));
+  report.close();
+  report.show("plans", "claude");
+  await report.refresh();
+  assert.equal(calls.at(-1).provider, "claude");
+  assert.equal(calls.at(-1).edges.length, 3);
+  assert.equal(elements["view-plans"].hidden, false);
+  assert.equal(elements.statsTabs.children.at(-1)["aria-pressed"], "true");
+  const source = readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const panel = source.slice(source.indexOf('id="statisticsPanel"'), source.indexOf('id="editor"'));
+  for (const tab of tabs) {
+    assert.match(panel, new RegExp('aria-controls="view-' + tab + '"'));
+    assert.match(panel, new RegExp('id="more-' + tab + '"'));
+  }
+  assert.doesNotMatch(panel, /<(details|summary)\b/);
+});
+
+test("outcome bars normalize by actual coverage, show unrecorded periods and count recoveries only once", async () => {
+  const start = Math.floor(new Date().setHours(13, 14, 0, 0) / 1000);
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    request_outcome_since: start, request_outcome_partial: true,
+    request_intervals: [
+      { start, end: start + 60, seconds: 60, outcomes: { succeeded: 6, succeeded_after_gate: 4 } },
+      { start: start + 60, end: start + 360, seconds: 300, outcomes: { succeeded: 85, failed: 10, canceled: 5 } },
+      { start: start + 360, end: start + 660, seconds: 0, outcomes: {} },
+      { start: start + 660, end: start + 720, seconds: 30, outcomes: { unknown: 1 } },
+    ],
+  };
+  data.routing = data.request_intervals.flatMap(i => Object.entries(i.outcomes).map(([detail, events]) =>
+    ({ provider: "claude", kind: "request_outcome", detail, events })));
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(elements.statsOutcomePeriod.textContent, /Tracking since/);
+  const [info, plot] = elements.statsOutcomeSummary.children;
+  assert.match(renderedText(info), /10 requests failed .*Total requests 111 Succeeded 95 .*After a quota block 4 Canceled 5 Result unknown 1/);
+  const rows = plot.children.slice(1, -1);
+  assert.deepEqual(rows.map(row => row.children[2].textContent), ["10", "20", "—", "2"]);
+  assert.deepEqual(rows[0].children[1].children.map(fill => fill.style.width), ["30%", "20%"]);
+  assert.match(rows[1]["aria-label"], /Failed · 10/);
+  assert.match(rows[2].children[1].className, /missing/);
+  assert.match(renderedText(plot), /Succeeded after a quota block/);
+  data.routing = [];
+  await report.refresh();
+  assert.equal(elements.statsOutcomeSummary.children.length, 0);
+  assert.match(elements.statsOutcomePeriod.textContent, /No requests recorded/);
+});
+
+test("usage, cache and routing views keep their own denominators and clear old summaries on empty data", async () => {
+  const data = {
+    enabled: true, available: true, usage: [{ ...base, success: 18, failed: 1, continuations: 8, session_switches: 1 }],
+    quota: [], timing: [{ bin: 0, ttft: 21, latency: 21 }],
+    routing: [["evaluation", "native", 2], ["evaluation", "preferred", 7], ["outcome", "applied", 3],
+      ["outcome", "superseded", 1], ["retry_success", "rate_limit", 2]]
+      .map(([kind, detail, events]) => ({ kind, detail, provider: "claude", events })),
+    cache_health_since: 1,
+    cache_health: [
+      { idle: false, switched: false, eligible: 5, large: 1, written_tokens: 10, large_tokens: 4 },
+      { idle: true, switched: false, eligible: 2, large: 1, written_tokens: 8, large_tokens: 4 },
+      { idle: false, switched: true, eligible: 1, large: 1, written_tokens: 4, large_tokens: 4 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(renderedText(elements.statsCompactRows), /Opus 5.5 100%/);
+  assert.match(renderedText(elements.statsCacheHead), /Account switches 12.5% 1 of 8/);
+  assert.match(renderedText(elements.statsCacheBars), /Same account 28.57% 2 of 7 Switched account 100% 1 of 1/);
+  assert.match(renderedText(elements.statsAttemptHead), /Provider attempts 19 Includes retries Failed attempts 1 5.26% of attempts Successful retries 2/);
+  assert.match(renderedText(elements.statsRoutingHead), /Decisions reviewed 9 Plugin recommendations 7 Proxy reports 4 Used plugin choice 75% 3 of 4/);
+  assert.deepEqual(elements.statsApplied.children[0].children.map(fill => fill.style.width), ["75%", "25%"]);
+  data.usage = [];
+  data.routing = [];
+  await report.refresh();
+  for (const name of ["statsAttempts", "statsRoutingSummary", "statsTotals", "statsCacheSummary", "statsUsage"])
+    assert.equal(elements[name].hidden, true);
+});
+
+test("Plans keeps the weekly budget separate from pooled 5h sizing and withholds options for stale accounts", async () => {
+  const now = Date.now(), at = minutes => new Date(now + minutes * 60000).toISOString();
+  const { accounts, plan } = planFixture(now);
+  const gap = { start: at(1), end: at(3) };
+  const short = { at: at(0), rate: 10, unknown: 0, gaps: [], options: {
+    gaps: [gap], extra_max: 1, extra_team: 3, team_weight: 5, gap_free_factor: .531, reduce_until: gap.end,
+  } };
+  const pool = { accounts: 2, short_term: short };
+  const data = { enabled: true, available: true, usage: [], quota: [], plan_lifetimes: [] };
+  const { ui, elements } = setup(async url => ({
+    ok: true, json: () => url.endsWith("/statistics") ? data :
+      url.endsWith("/credentials") ? { files: [{ id: "Max 20x", success: 1 }] } :
+        { accounts, capacity: { claude: plan }, forecast: { providers: { claude: pool } } },
+  }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const read = async () => {
+    await report.refresh();
+    assert.doesNotMatch(elements.statsNotice.textContent, /Could not load/);
+    const [current, weekly] = elements.statsCapacity.children;
+    assert.match(renderedText(weekly), /Weekly quota .*7 days .*\+1 Max 20x or \+4 Team 5x .*5 days/);
+    return renderedText(current);
+  };
+  const projection = await read();
+  assert.match(projection, /\+1 Max 20x .*3 Team 5x/);
+  assert.match(projection, /Reduce usage by 47% .*53.1%/);
+  assert.match(projection, /Assumed 5h capacity .* 25% of Max 20x/);
+  pool.team_calibration = { applied: true, team_windows: 5, max_windows: 6 };
+  short.options.team_weight = 4;
+  assert.match(await read(), /Measured 5h capacity .* 20% of Max 20x/);
+  short.options.gap_free_factor = 0;
+  short.options.gaps = [{start: at(0), end: at(118)}, {start: at(293), end: at(300)}];
+  const blocked = await read();
+  assert.match(blocked, /Expected downtime · Now until .* through at least /);
+  assert.doesNotMatch(blocked, /Reduce usage|Pause requests/);
+  short.options = undefined;
+  short.unknown = 1;
+  short.possible_gaps = [gap];
+  short.missing_keys = ["k1"];
+  const uncertain = await read();
+  assert.match(uncertain, /If Team is unavailable .*Possible downtime/);
+  assert.match(uncertain, /Waiting for a 5h quota update/);
+  assert.doesNotMatch(uncertain, /Reduce usage|Max 20x/);
+  pool.team_calibration = { applied: false, weight: 5, team_windows: 2, max_windows: 4, at: at(0) };
+  assert.match(await read(), /Assumed 5h capacity .* 25% of Max 20x .*2 Team \/ 4 Max windows/);
+  short.at = at(-10);
+  assert.match(await read(), /Waiting for updated quotas/);
 });

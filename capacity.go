@@ -186,8 +186,7 @@ func (h *quotaHistory) spendableHours(m capacityMember, x quotaPoint, from, to t
 // Resolve small downward corrections against preceding increases before
 // allocating demand to hours. Each continuous run contributes exactly its
 // net increase. Neither a reset nor a missing stretch cancels earlier usage.
-func (h *quotaHistory) intervalRates(m capacityMember, points []quotaPoint, since time.Time) []float64 {
-	rates := make([]float64, len(points))
+func walkConsumption(points []quotaPoint, since time.Time, maxGap time.Duration, visit func(int, time.Time, time.Time, float64)) {
 	for i := 0; i+1 < len(points); {
 		if !points[i+1].At.After(since) {
 			i++
@@ -196,7 +195,7 @@ func (h *quotaHistory) intervalRates(m capacityMember, points []quotaPoint, sinc
 		end := i
 		for end+1 < len(points) {
 			x, y := points[end], points[end+1]
-			if !y.At.After(x.At) || y.At.Sub(x.At) > poolMaxGap || !sameTrend(x, y) {
+			if !y.At.After(x.At) || y.At.Sub(x.At) > maxGap || !sameTrend(x, y) {
 				break
 			}
 			end++
@@ -218,15 +217,22 @@ func (h *quotaHistory) intervalRates(m capacityMember, points []quotaPoint, sinc
 			if j == i {
 				left, low = start, base
 			}
-			if high > low {
-				if hours := h.spendableHours(m, points[j], left, points[j+1].At); hours > 0 {
-					rates[j] = (high - low) / hours
-				}
-			}
+			visit(j, left, points[j+1].At, high-low)
 			high = low
 		}
 		i = end + 1
 	}
+}
+
+func (h *quotaHistory) intervalRates(m capacityMember, points []quotaPoint, since time.Time) []float64 {
+	rates := make([]float64, len(points))
+	walkConsumption(points, since, poolMaxGap, func(j int, left, right time.Time, used float64) {
+		if used > 0 {
+			if hours := h.spendableHours(m, points[j], left, right); hours > 0 {
+				rates[j] = used / hours
+			}
+		}
+	})
 	return rates
 }
 

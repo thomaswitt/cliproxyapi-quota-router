@@ -91,8 +91,12 @@ func TestFiveHourTransferUsesPlanWeights(t *testing.T) {
 	}
 	b.FiveHour.Reset = now.Add(time.Hour)
 	f = shortForecast(t, now, a, b)
-	if f.FiveHourGap || len(f.ShortTerm.Blocks) != 1 {
-		t.Fatal("a reset before depletion must prevent a false gap", f.ShortTerm)
+	// The early refill prevents the gap at 85 minutes. Its next 100 points
+	// still run out after 100/36 hours, before the Team account returns.
+	if !f.FiveHourGap || len(f.ShortTerm.Blocks) != 1 || len(f.ShortTerm.Gaps) != 2 ||
+		!f.EmptyAt.Equal(now.Add(3*time.Hour+46*time.Minute+40*time.Second)) ||
+		!f.Until.Equal(a.FiveHour.Reset) || !f.ShortTerm.Gaps[1].End.Equal(now.Add(fiveHours)) {
+		t.Fatal("a reset must contribute one finite window", f.ShortTerm)
 	}
 }
 
@@ -113,8 +117,8 @@ func TestFiveHourReadingCoverage(t *testing.T) {
 	}
 	b.FiveHour, b.Forecast.FiveHour, b.FiveHourAbsentAt = nil, nil, now
 	f = shortForecast(t, now, a, b)
-	if f.FiveHourGap || f.ShortTerm.Unknown != 0 {
-		t.Fatal("explicitly absent window treated as a limit or missing", f)
+	if !f.FiveHourGap || f.ShortTerm.Unknown != 0 || !f.EmptyAt.Equal(now.Add(200*time.Minute)) {
+		t.Fatal("explicitly absent window must contribute one finite balance", f)
 	}
 	b.Gate = "unknown"
 	if shortForecast(t, now, a, b).ShortTerm.Unknown != 1 {
