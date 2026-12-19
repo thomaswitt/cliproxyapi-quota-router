@@ -69,6 +69,48 @@ test("an older host snapshot cannot undo a new manual reading or a missing windo
   assert.equal(ui.mergeQuotaWindows(absent, file, Date.parse(later)).five_hour, undefined);
 });
 
+test("a lower traffic header cannot hide the pool forecast after a weekly reserve was reached", () => {
+  const sample = { at: new Date(now - 60_000).toISOString(), used: 81, reset };
+  const reserved = connection("reserved", 5, { plan: { weight: 1 }, policy: { limit: 80 }, gate: "limit",
+    sample, sample_source: "automatic", forecast: { pool_key: "reserved" } });
+  const active = connection("active", 1, { plan: { weight: 1 }, sample: { used: 60, at, reset },
+    five_hour: { used: 29, at: sample.at, reset }, forecast: { pool_key: "member" } });
+  const usage = (used, delta = 0, rejected = false) => claude({
+    "anthropic-ratelimit-unified-7d-utilization": String(used),
+    "anthropic-ratelimit-unified-7d-reset": String(+seconds + delta),
+    "anthropic-ratelimit-unified-7d-status": rejected ? "rejected" : "allowed",
+  });
+  const merge = reading => ui.mergeQuotaWindows(reserved, { model_quotas: { opus: reading } }, now);
+  const merged = merge(usage(0.8, 1));
+  assert.equal(merged.weekly, sample);
+  assert.equal(merged.weekly_source, "automatic");
+  assert.equal(merged.quota_changed, false);
+  const visible = ui.mergeQuotaWindows(active, { quota: claude({
+    "anthropic-ratelimit-unified-5h-utilization": "0.29",
+    "anthropic-ratelimit-unified-5h-reset": seconds,
+  }) }, now);
+  assert.equal(visible.five_hour.used, 29);
+  assert.equal(visible.quota_changed, false);
+  const plan = projection();
+  plan.windows.member.remaining = 40;
+  plan.windows.reserved = { reset, remaining: 0, limit: 80, next_limit: 80, priority: 5, weight: 1 };
+  const gap = { start: plan.points[1].at, end: reset };
+  const pool = { accounts: 2, complete: true,
+    short_term: { at, gaps: [gap], blocks: { member: { ...gap, confirmed: false } } } };
+  const display = {};
+  const forecast = r => ui.poolForecast(pool, [{ ...reserved, ...r }, { ...active, ...visible }], now, display, plan);
+  assert.match(forecast(merged), /^~20%/);
+  assert.match(display.warning, /Estimated 5-hour pool gap/);
+  assert.equal(display.capacity.short_term, pool.short_term);
+  assert.equal(merge(usage(0.83)).weekly.used, 83);
+  assert.equal(merge(usage(0.79, 0, true)).weekly.rejected, true);
+  assert.match(forecast(merge(usage(0.79, 60))), /reserved.*reset/);
+  assert.equal(display.capacity, undefined);
+  reserved.gate = "";
+  assert.equal(merge(usage(0.79)).weekly.used, 79);
+  assert.match(forecast(merge(usage(0.79))), /reserved.*usage/);
+});
+
 test("model and account observations report a single five-hour balance", () => {
   const file = {
     quota: claude({
@@ -1024,7 +1066,7 @@ test("the preferred badge explains the routing preview on the correct card witho
   const lines = elements.forecastPools.children;
   assert.deepEqual(lines.map((line) => line.children.length), [2, 2]);
   assert.equal(lines[0].children[0].textContent, "Claude pool (3 accounts)");
-  assert.equal(lines[0].children[1].textContent, "Awaiting updated weekly readings");
+  assert.equal(lines[0].children[1].textContent, "Awaiting update · normal · no weekly reading");
   assert.equal(badges.size, 1);
   assert.equal(badges.get("serving").textContent, "Preferred");
   assert.equal(badges.get("serving")["data-hint"], "New Claude sessions would prefer serving if the model is available.");

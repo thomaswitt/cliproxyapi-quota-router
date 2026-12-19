@@ -527,6 +527,7 @@ function poolMember(a) {
 function weeklyPool(accounts, now, display = {}, plan) {
   display.capacity = undefined;
   display.issue = "";
+  display.waiting = "";
   display.tone = "";
   display.saved = [];
   const members = accounts.filter(poolMember);
@@ -539,13 +540,17 @@ function weeklyPool(accounts, now, display = {}, plan) {
     if (a.requiresSignIn || !validPoolReading(w, now)) {
       const reason = quotaWarning(a, now) || (a.requiresSignIn ? "Sign-in required" : "");
       if (reason) display.issue = label(a) + " · " + reason;
+      else display.waiting = label(a) + (w ? " · weekly reading expired" : " · no weekly reading");
       return "";
     }
     if (w === a.forecast?.pool_sample) saved.push(a);
     const reset = Date.parse(w.reset), used = w.rejected ? 100 : w.used;
     // A newer host reading can already describe a different week.
-    if (a.sample && (Math.abs(reset - Date.parse(a.sample.reset)) > 1000 || used < a.sample.used - 1e-10))
+    const changedReset = a.sample && Math.abs(reset - Date.parse(a.sample.reset)) > 1000;
+    if (a.sample && (changedReset || used < a.sample.used - 1e-10)) {
+      display.waiting = label(a) + (changedReset ? " · weekly reset times differ" : " · weekly usage readings differ");
       return "";
+    }
     const weight = members.length === 1 ? 1 : a.plan?.weight;
     if (!weight) {
       display.issue = label(a) + " · unknown plan size";
@@ -667,7 +672,7 @@ function poolForecast(pool, accounts, now, display = {}, plan) {
     display.tone = "metric-warn";
     return "Weekly forecast unavailable · " + display.issue;
   }
-  return pool.complete ? "Awaiting updated weekly readings"
+  return pool.complete ? "Awaiting update · " + (display.waiting || "weekly readings")
     : `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
 }
 
@@ -1556,7 +1561,13 @@ function hostQuotaWindow(provider, observation, now, windowMinutes) {
   if (provider === "claude") {
     const prefix = windowMinutes === 300 ? "anthropic-ratelimit-unified-5h-" : "anthropic-ratelimit-unified-7d-";
     rejected = headers.get(prefix + "status")?.toLowerCase() === "rejected";
-    used = rejected && !headers.has(prefix + "utilization") ? null : numeric(prefix + "utilization") * 100;
+    const fraction = numeric(prefix + "utilization");
+    if (rejected && !headers.has(prefix + "utilization")) used = null;
+    else {
+      if (!Number.isFinite(fraction) || fraction < 0) return null;
+      // Match headerWindow in passive_quota.go, including exact percentage cutoffs.
+      used = Math.round(Math.min(1, fraction) * 1e12) / 1e10;
+    }
     reset = numeric(prefix + "reset") * 1000;
   } else if (provider === "codex") {
     const prefix = ["x-codex-primary-", "x-codex-secondary-"].find(
@@ -1612,6 +1623,11 @@ function mergeQuotaWindows(account, file, now) {
       if (!candidate) continue;
       const at = Date.parse(candidate.at);
       if (at <= absentAt || (["manual", "automatic"].includes(source) && at <= Date.parse(sample.at))) continue;
+      // Match recordUsage. A lower traffic reading cannot reopen a locked
+      // reserve in the same week or refresh the age of its original reading.
+      if (windowMinutes === 10080 && account.gate === "limit" && original && !candidate.rejected &&
+          candidate.used < original.used && Date.parse(original.reset) > now && Date.parse(candidate.reset) > now &&
+          Math.abs(Date.parse(original.reset) - Date.parse(candidate.reset)) <= 1000) continue;
       const next = latestQuotaSample(sample, candidate);
       if (sample !== next) {
         sample = next;
