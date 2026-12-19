@@ -4,7 +4,7 @@ Keep a weekly quota reserve on each Claude or Codex OAuth account. **Keep 20%** 
 
 ## TL;DR install on macOS
 
-The [v0.6.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.6.0) includes binaries for macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Weekly quota coverage** shows when the pool runs out and when each account can serve again. Open **Statistics → Weekly plan lifetime** to compare five-day and seven-day schedules.
+The [v0.7.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.7.0) targets macOS 13+, Linux, and Windows on both AMD64 and ARM64. **Quota coverage** shows weekly gaps and temporary five-hour limits. Open **Statistics** to compare final proxy outcomes with provider attempts and review Claude cache writes by lifetime.
 
 **Session restore.** [CLIProxyAPI v8.1.30](https://github.com/router-for-me/CLIProxyAPI/releases/tag/v8.1.30) and later can [restore eligible account assignments across restarts](docs/affinity-preference.md#restoring-bindings-after-a-proxy-restart) with this release. Use v8.1.31 for scoped reserve access. Move previous libraries outside the plugin directory before restarting the host.
 
@@ -21,8 +21,8 @@ The [v0.6.0 release](https://github.com/thomaswitt/cliproxyapi-quota-router/rele
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.6.0"
-  archive="weekly-quota-router_0.6.0_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.7.0"
+  archive="weekly-quota-router_0.7.0_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
