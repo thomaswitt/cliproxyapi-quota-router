@@ -799,6 +799,105 @@ function projection() {
   };
 }
 
+test("a later traffic reading keeps the seven-account simulation, warnings and timeline together", async () => {
+  const plan = { ...projection(), remaining: 13.08, windows: {}, gaps: [] };
+  const prior = new Date(now - 30_000).toISOString();
+  const accounts = [17, 39, 81, 86, 100, 100, 100].map((used, i) => {
+    const id = "p" + i, weight = i ? 20 : 5, limit = i === 2 || i === 3 ? 80 : 100;
+    plan.windows[id] = { reset, remaining: Math.max(0, limit - used), limit, next_limit: limit, priority: i, weight };
+    const sample = { at: prior, reset, used };
+    return connection(id, i, { plan: { name: i ? "Max 20x" : "Team", weight }, policy: { limit },
+      sample: i ? sample : undefined, forecast: { pool_key: id, pool_sample: i ? undefined : sample } });
+  });
+  accounts[1].five_hour = { at: prior, reset, used: 22 };
+  const gap = { start: plan.points[1].at, end: reset };
+  const pool = { accounts: 7, complete: true, short_term: { at, gaps: [gap], blocks: { p1: { ...gap, confirmed: false } } } };
+  const capacity = { claude: plan }, forecast = { providers: { claude: pool } };
+  const files = [
+    { id: "p0", organization_type: "claude_team", success: 1, quota: claude({
+      "anthropic-ratelimit-unified-7d-utilization": "0.18",
+      "anthropic-ratelimit-unified-7d-reset": seconds,
+    }) },
+    { id: "p1", quota: claude({
+      "anthropic-ratelimit-unified-5h-utilization": "0.23",
+      "anthropic-ratelimit-unified-5h-reset": seconds,
+    }) },
+    { id: "p6", model_quotas: { opus: claude({
+      "anthropic-ratelimit-unified-5h-status": "rejected",
+      "anthropic-ratelimit-unified-5h-reset": String(now / 1000 - 3600),
+    }, new Date(now - 6 * 3600000).toISOString()) } },
+  ];
+  const { ui, elements } = createDashboard(async path =>
+    Response.json(path.endsWith("/status") ? { accounts, capacity, forecast } : { files }));
+  vm.runInContext('key = "fixture"; Date.now = () => ' + now, ui);
+  const render = async (when = now) => {
+    const { data, accounts: rows } = await ui.readDashboard();
+    const { plans } = ui.drawForecast(data.forecast, rows, when, settings, 0, {}, {}, data.capacity);
+    ui.drawTimeline(rows, when, plans);
+    return { rows, plan: plans.get("claude"), text: elements.forecastPools.children[0].children.map(n => n.textContent).join(" ") };
+  };
+  const result = await render();
+  assert.match(result.text, /Estimated 5-hour pool gap.*~13.1% of weekly quota usable · no weekly gap/);
+  assert.ok(elements.forecastPools.children[0].title.includes(ui.date(at, true)));
+  assert.equal(result.rows[0].weekly.used, 18);
+  assert.equal(result.rows[1].five_hour.used, 23);
+  assert.equal(result.plan.short_term.gaps.length, 1);
+  const timeline = elements.timeline.children[0].children;
+  assert.equal(timeline[2].children[0].children[0].textContent, "83%");
+  assert.equal(timeline.at(-1).className, "shortTimeline");
+  assert.match((await render(now + 300000)).text, /forecast expired/);
+  accounts[6].five_hour = { used: 100, at: new Date(now - 7 * 3600000).toISOString(),
+    reset: new Date(now - 2 * 3600000).toISOString() };
+  files[0].quota = claude({
+    "anthropic-ratelimit-unified-7d-status": "rejected",
+    "anthropic-ratelimit-unified-7d-reset": String(now / 1000 - 3600),
+  }, new Date(now - 6 * 3600000).toISOString());
+  assert.match((await render()).text, /Estimated 5-hour pool gap/);
+  files[1].quota = rejection;
+  const changed = await render();
+  assert.equal(changed.plan.remaining, 13.08);
+  assert.equal(changed.plan.short_term, undefined);
+  assert.doesNotMatch(changed.text, /5-hour pool gap/);
+});
+
+test("a newer host reading cannot revive stale inputs or override a change of window or availability", async () => {
+  const plan = projection();
+  const a = connection("one", 1, { policy: { limit: 80 }, sample: { used: 60, at, reset },
+    forecast: { pool_key: "member" } });
+  Object.assign(plan.windows.member, { limit: 80, next_limit: 80 });
+  const usage = (used, until = seconds) => claude({
+    "anthropic-ratelimit-unified-7d-reset": until,
+    ...(used == null ? { "anthropic-ratelimit-unified-7d-status": "rejected" }
+      : { "anthropic-ratelimit-unified-7d-utilization": String(used) }),
+  });
+  const file = { id: "one", quota: usage(0.61) };
+  const { ui } = createDashboard(async path =>
+    Response.json(path.endsWith("/status") ? { accounts: [a], capacity: { claude: plan } } : { files: [file] }));
+  vm.runInContext('key = "fixture"; Date.now = () => ' + now, ui);
+  const project = async () => {
+    const { data, accounts } = await ui.readDashboard();
+    const display = {};
+    ui.weeklyPool(accounts, now, display, data.capacity.claude);
+    return display;
+  };
+  assert.ok((await project()).capacity);
+  for (const q of [usage(null), usage(1), usage(0.8), usage(0.61, String(+seconds + 120))]) {
+    file.quota = q;
+    const result = await project();
+    assert.equal(result.capacity, undefined);
+    assert.match(result.waiting, /one.*(reset|reserve)/);
+  }
+  file.quota = usage(0.61);
+  file.requires_sign_in = true;
+  assert.equal((await project()).capacity, undefined);
+  file.requires_sign_in = false;
+  file.disabled = true;
+  assert.equal((await project()).capacity, undefined);
+  file.disabled = false;
+  a.sample.at = new Date(now - 75 * 60000 - 1).toISOString();
+  assert.equal((await project()).capacity, undefined);
+});
+
 test("the simulation looks past resets and keeps five-hour warnings separate from the weekly ETA", () => {
   const plan = projection();
   const a = connection("one", 1, { sample: { used: 80, at, reset }, forecast: { pool_key: "member", pool_rate: 10 } });

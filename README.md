@@ -117,6 +117,8 @@ The 60-second chart colors concurrent requests by model. Each column shows the m
 
 The weekly balance, capacity chart, account cards and **Quota coverage** share a single weekly simulation per provider. The top bar covers the next seven days. Green means at least one account has usable weekly quota. Red stripes mark gaps when the entire pool is out of weekly quota. The list below gives the duration and local times of each weekly gap. A gap that reaches the end of the forecast may last longer.
 
+Hover over the forecast to see when the plugin calculated it. Account cards may already show a newer reading from CLIProxyAPI. The forecast and Statistics use the readings that produced the simulation. A new reset time, a newly reached limit or reserve, or a cleared block invalidates the affected forecast until the next consistent update.
+
 **Five-hour limits** can interrupt service even with weekly quota left. Amber stripes show the affected accounts and any resulting pool gap. A separate five-hour strip enlarges those gaps. The headline prioritizes the first interruption and gives the earliest expected return for a five-hour gap. A confirmed rejection or a 100% reading stays in effect until reset unless superseded. Missing or stale positive readings leave coverage uncertain. A provider explicitly reporting no window counts separately.
 
 Each account has a thinner bar. Green returns at the white reset mark if the renewed allowance is usable. It ends when the simulation expects the account to reach its next reserve or limit. Gray indicates no usable quota and dots indicate an unknown forecast. Hover over a green segment for its dates. The account's recent pace is available on the current segment.

@@ -505,9 +505,22 @@ function validPoolReading(w, now) {
 function weeklyReading(a, now) {
   const w = a.weekly ?? a.sample;
   const stored = a.forecast?.pool_sample;
-  if (!a.sample && !a.weekly_absent_at && !w?.rejected && validPoolReading(stored, now) &&
+  if (!a.sample && !a.weekly_absent_at && !(w?.rejected && Date.parse(w.reset) > now) && validPoolReading(stored, now) &&
       (!w || Date.parse(stored.at) > Date.parse(w.at))) return stored;
   return w;
+}
+
+// /status computes capacity and its inputs together. A stream can finish
+// before /credentials returns. Keep that newer reading on the account card.
+function projectionReading(a, now, plan) {
+  return weeklyReading((plan && a.poolSnapshot) || a, now);
+}
+
+function windowConflict(original, live, limit) {
+  if (original === live) return false;
+  if (!original || !live || Math.abs(Date.parse(original.reset) - Date.parse(live.reset)) > 1000) return true;
+  const blocked = w => !!w.rejected || w.used >= limit;
+  return blocked(original) !== blocked(live);
 }
 
 function quotaWarning(a, now) {
@@ -536,11 +549,18 @@ function weeklyPool(accounts, now, display = {}, plan) {
   const saved = [];
   let capacity = 0, remaining = 0, nextReset = Infinity;
   for (const a of members) {
-    const w = weeklyReading(a, now);
+    const w = projectionReading(a, now, plan);
     if (a.requiresSignIn || !validPoolReading(w, now)) {
       const reason = quotaWarning(a, now) || (a.requiresSignIn ? "Sign-in required" : "");
       if (reason) display.issue = label(a) + " · " + reason;
       else display.waiting = label(a) + (w ? " · weekly reading expired" : " · no weekly reading");
+      return "";
+    }
+    const limit = weeklyLimit(a);
+    const live = weeklyReading(a, now);
+    if (windowConflict(w, live, limit)) {
+      display.waiting = label(a) + (Math.abs(Date.parse(w.reset) - Date.parse(live?.reset)) > 1000
+        ? " · weekly reset times differ" : " · weekly limit or reserve status changed");
       return "";
     }
     if (w === a.forecast?.pool_sample) saved.push(a);
@@ -556,7 +576,6 @@ function weeklyPool(accounts, now, display = {}, plan) {
       display.issue = label(a) + " · unknown plan size";
       return "";
     }
-    const limit = weeklyLimit(a);
     const available = Math.max(0, limit - used);
     capacity += weight * 100;
     remaining += weight * available;
@@ -572,6 +591,7 @@ function weeklyPool(accounts, now, display = {}, plan) {
         Math.abs(win.remaining - available) < 1e-8 && Math.abs(Date.parse(win.reset) - reset) <= 1000 &&
         (!available || !win.limit_at || (Date.parse(win.limit_at) > now && Date.parse(win.limit_at) <= Date.parse(win.reset))))
       matched.add(key);
+    else if (plan && !display.waiting) display.waiting = label(a) + " · forecast inputs changed";
   }
   const usable = Math.round(1000 * remaining / capacity) / 10;
   display.tone = remainingTone(usable);
@@ -589,8 +609,13 @@ function weeklyPool(accounts, now, display = {}, plan) {
     return "No usable weekly quota" + (recovery ? " until " + date(recovery) : " in the next 7 days");
   }
   const balance = "~" + pct(usable) + " of weekly quota usable";
-  if (!display.capacity)
-    return balance + (plan ? " · awaiting updated forecast" : " · gathering shared readings");
+  if (!display.capacity) {
+    if (!plan) return balance + " · gathering shared readings";
+    const reason = age >= 5 * minute || Date.parse(plan.end) <= now ? "forecast expired"
+      : Object.keys(plan.windows).length !== members.length ? "pool membership changed"
+      : display.waiting || "forecast no longer matches the current window";
+    return balance + " · " + reason;
+  }
   const covered = plan.observed_hours * 3600;
   const history = covered >= 60 ? " · " + timeUntil(Math.floor(covered / 60) * minute, 0) + " observed" : "";
   const gap = plan.gaps[0];
@@ -600,8 +625,8 @@ function weeklyPool(accounts, now, display = {}, plan) {
   return balance + (display.weeklyOnly ? " · weekly gap at full demand " : " · estimated to run out ") + date(start) + history;
 }
 
-// The host and plugin snapshots arrive separately. Discard a superseded
-// short forecast everywhere, even when the weekly balance still matches.
+// A changed five-hour block invalidates only the short forecast. Always
+// measure freshness from the input used by the simulation.
 function currentOutlook(pool, accounts, now) {
   const outlook = pool.short_term;
   const at = Date.parse(outlook?.at);
@@ -609,9 +634,15 @@ function currentOutlook(pool, accounts, now) {
   const members = accounts.filter(poolMember);
   if (members.length !== pool.accounts) return;
   for (const a of members) {
-    const w = a.five_hour;
-    if (a.quota_changed || a.requiresSignIn) return;
-    if (w && Date.parse(w.reset) > at && Date.parse(w.reset) <= now) return;
+    if (a.requiresSignIn || (!a.poolSnapshot && a.quota_changed)) return;
+    const w = (a.poolSnapshot || a).five_hour;
+    const live = a.five_hour;
+    // The host retains expired headers across restarts. A missing window
+    // in the snapshot conflicts only with a current measurement or hold.
+    const hold = Date.parse(live?.reset) > now && (live.rejected || live.used >= 100);
+    const reset = Date.parse(w?.reset);
+    if (reset > at && reset <= now) return;
+    if ((reset > now || hold || freshReading(live, now)) && windowConflict(w, live, 100)) return;
     if (freshReading(w, at) && !freshReading(w, now) && !w.rejected && w.used < 100) return;
     const b = outlook.blocks?.[a.forecast?.pool_key];
     if (b && (!w || Math.abs(Date.parse(b.end) - Date.parse(w.reset)) > 1000 ||
@@ -872,7 +903,10 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
         : pct(100 - w.used) + " left before reserves";
       savedRows.push(el("small", `${providerName} · ${label(a)} · Measured ${date(w.at)} · ${balance}`));
     }
-    if (display.capacity) plans.set(name, display.capacity);
+    if (display.capacity) {
+      plans.set(name, display.capacity);
+      line.title = "Forecast calculated " + date(display.capacity.start, true) + ". Account cards may show newer readings.";
+    }
     line.append(
       el("b", pool.accounts > 1 ? `${providerName} pool (${pool.accounts} accounts)` : providerName),
       el("span", display.gap ? display.warning : text, display.tone),
@@ -1442,7 +1476,7 @@ function accountCoverage(a, plan, axis) {
   const name = el("small", label(a), "timelineName");
   const bar = lane();
   line.append(name, bar);
-  const w = weeklyReading(a, now);
+  const w = projectionReading(a, now, plan);
   const win = plan?.windows[a.forecast?.pool_key];
   const sample = Date.parse(w?.at) <= now && Date.parse(w.reset) > now;
   const reset = Date.parse(win?.reset ?? (sample ? w.reset : a.weekly_blocked_until));
@@ -1661,10 +1695,13 @@ async function readDashboard(signal, workweekZone) {
   const now = Date.now();
   const accounts = data.accounts.map((a) => {
     const f = byAuth.get(a.id);
+    const poolSnapshot = data.capacity?.[a.provider] ? a : undefined;
+    const tier = !poolSnapshot?.plan?.weight && (f?.organization_type || f?.rate_limit_tier) ? claudePlan(f) : a.plan;
     return {
       ...a,
       ...mergeQuotaWindows(a, f, now),
-      plan: a.provider === "claude" ? (f?.organization_type || f?.rate_limit_tier ? claudePlan(f) : a.plan) : undefined,
+      poolSnapshot,
+      plan: a.provider === "claude" ? tier : undefined,
       hostRequests: f?.success > 0 || f?.failed > 0,
       cooldowns: f?.cooldowns,
       requiresSignIn: f?.requires_sign_in,
