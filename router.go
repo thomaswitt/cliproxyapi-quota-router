@@ -18,7 +18,7 @@ import (
 )
 
 const pluginID = "weekly-quota-router"
-const pluginVersion = "0.8.1"
+const pluginVersion = "0.9.0"
 const manualRefreshInterval = 30 * time.Second
 const maxConcurrentChecks = 4
 
