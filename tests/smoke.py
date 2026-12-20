@@ -75,7 +75,8 @@ def check_archive(archive):
     ext = {"darwin": "dylib", "linux": "so", "windows": "dll"}[system]
     member = name + "." + ext
     with TemporaryDirectory() as work, ZipFile(archive) as package:
-        assert package.namelist().count(member) == 1, package.namelist()
+        for required in (member, "README.md", "TECHNICAL-BACKGROUND.md"):
+            assert package.namelist().count(required) == 1, package.namelist()
         assert package.testzip() is None
         library = package.extract(member, work)
         # Windows keeps the DLL mapped until the child exits.

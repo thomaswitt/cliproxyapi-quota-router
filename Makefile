@@ -9,7 +9,9 @@ PACKAGE := $(NAME)-$(GOOS)-$(GOARCH)
 TAR := $(PACKAGE).tar.gz
 ZIP := $(NAME)_$(VERSION)_$(GOOS)_$(GOARCH).zip
 SHA256 := $(if $(filter darwin,$(GOOS)),shasum -a 256,sha256sum)
-ARCHIVE_FILES := README.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
+ARCHIVE_FILES := README.md TECHNICAL-BACKGROUND.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
+	docs/affinity-preference.md docs/claude-pacing-plan.md docs/dashboard.png docs/usage.sql \
+	docs/patches/cliproxyapi-v8.1.29-binding-restore.patch web/pricing.js \
 	third_party/GO-LICENSE third_party/GO-NOTICES third_party/GO-YAML-LICENSE \
 	third_party/GO-YAML-NOTICE third_party/GO-SQLITE3-LICENSE \
 	third_party/APACHE-2.0.txt third_party/UNICODE-LICENSE
