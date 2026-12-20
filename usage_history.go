@@ -41,6 +41,7 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	hints           map[[32]byte]pendingHint
 	requests        map[[32]byte]*requestObservation
 	failures        map[[32]byte]retryFailure
 	outcomes        bool
@@ -85,6 +86,11 @@ func (r *router) enqueueUsage(a account, model, requestID string, at, now time.T
 	}
 	if !modelName.MatchString(model) {
 		model = otherModels
+	}
+	// Late delivery from the previous plugin must not seed a new run's
+	// comparison, even if this execution was never committed to SQLite.
+	if event.resume.start.Before(r.startedAt) || event.resume.end.After(at) {
+		event.resume = resumeSample{}
 	}
 	d := usageDelta{
 		key:   usageKey{historyBucket(at), a.Provider, accountKey(a), strings.Clone(model)},

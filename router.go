@@ -31,6 +31,10 @@ type settings struct {
 	Enabled                  bool              `yaml:"enabled"`
 	Accounts                 map[string]rule   `yaml:"accounts"`
 	ReserveClients           map[string]string `yaml:"reserve_clients"`
+	PacingObserve            bool              `yaml:"pacing_observe"`
+	PacingRetryAfter         bool              `yaml:"pacing_retry_after"`
+	PacingLongRetryAfter     bool              `yaml:"pacing_long_retry_after"`
+	PacingClients            []string          `yaml:"pacing_clients"`
 	HistoryPath              string            `yaml:"history_path"`
 	HistoryEnabled           bool              `yaml:"history_enabled"`
 	ClaudeRouting            bool              `yaml:"claude_routing"`
@@ -43,7 +47,7 @@ type settings struct {
 }
 
 func parseSettings(raw []byte) (settings, error) {
-	s := settings{HistoryEnabled: true, ClaudeRouting: true, AutoRefresh: true}
+	s := settings{HistoryEnabled: true, ClaudeRouting: true, AutoRefresh: true, PacingObserve: true}
 	if err := yaml.Unmarshal(raw, &s); err != nil {
 		return s, errors.New("Invalid plugin configuration")
 	}
@@ -110,6 +114,7 @@ type attempt struct {
 type row struct {
 	account
 	observation
+	ModelHolds    []pacingHold    `json:"model_holds,omitempty"`
 	Policy        rule            `json:"policy"`
 	Access        *reserveGrant   `json:"reserve_access,omitempty"`
 	Active        map[string]int  `json:"active"`
@@ -124,6 +129,8 @@ type row struct {
 }
 type router struct {
 	quotaWaits
+	holds           pacingHolds
+	pacing          pacingMonitor
 	mu              sync.RWMutex
 	lifecycle       sync.Mutex
 	bindingIO       sync.Mutex
@@ -329,6 +336,7 @@ func (r *router) scanInventory() {
 		inventory[a.ID] = a
 	}
 	r.replaceInventory(inventory, now)
+	r.observePacingInventoryLocked(list.Files, models, now)
 	for id, plan := range plans {
 		o := r.readings[id]
 		o.Plan = plan
@@ -778,6 +786,7 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 	rows := make([]row, 0, len(r.inventory))
 	for id, a := range r.inventory {
 		rr := r.forecastRowLocked(a, now)
+		rr.ModelHolds = r.modelHoldsLocked(id, now)
 		if grant := r.reserveGrant(id, now); grant != nil {
 			copy := *grant
 			rr.Access = &copy
@@ -829,6 +838,8 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 	}
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
+		"worker_pacing":   r.pacing.status(now),
+		"pacing_error":    r.pacing.failed,
 		"reserve_clients": r.reserveNames(),
 		"settings": map[string]bool{
 			"history_enabled":            r.config.HistoryEnabled,
@@ -958,9 +969,16 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 	case "model.static":
 		// In schema 12, this callback supplies host settings at startup and on reload.
 		// An empty model response leaves the host's provider catalogs untouched.
-		var req struct{ Host struct{ ProxyURL *string } }
+		var req struct {
+			Host struct {
+				ProxyURL         *string
+				OAuthModelAlias  map[string][]pacingAlias
+				ForceModelPrefix bool
+			}
+		}
 		err := decode(raw, &req)
 		r.mu.Lock()
+		r.holds.observeAliases(req.Host.OAuthModelAlias, req.Host.ForceModelPrefix, err == nil && req.Host.ProxyURL != nil)
 		if r.config.Enabled {
 			if err != nil {
 				r.setHostProxyLocked(nil)
@@ -979,7 +997,7 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 	case "management.handle":
 		return r.management(raw)
 	case "request.intercept_before":
-		return struct{}{}, nil
+		return r.pacingIntercept(raw, time.Now())
 	case "request.intercept_after":
 		var req struct {
 			RequestID, Model, RequestedModel string

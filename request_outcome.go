@@ -80,6 +80,11 @@ func (o *requestObservation) detail(outcome string, code int) string {
 func (r *router) recordRequestOutcome(requestID, outcome string, code int, now time.Time) {
 	key := sha256.Sum256([]byte(requestID))
 	h := &r.trends.usage
+	if hint, ok := h.hints[key]; ok {
+		delete(h.hints, key)
+		r.finishPacingHintLocked(hint, outcome, code, now)
+		return
+	}
 	o := h.requests[key]
 	if o == nil || o.final != "" {
 		return
@@ -102,6 +107,11 @@ func (r *router) finishRequest(key [32]byte, o *requestObservation) {
 // The first inventory can arrive during a wait or after a terminal 503.
 // Resolve only confirmed accounts, preserving the original completion bucket.
 func (r *router) resolveRequests(inventory map[string]account, now time.Time) {
+	for key, hint := range r.trends.usage.hints {
+		if now.Sub(hint.at) >= time.Hour {
+			delete(r.trends.usage.hints, key)
+		}
+	}
 	var byKey map[string]account
 	for key, o := range r.trends.usage.requests {
 		if now.Sub(o.at) >= time.Hour {

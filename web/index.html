@@ -53,6 +53,7 @@
           </section>
           <div class="connectionsHead">
             <h2>Connections <span id="subtitle"></span></h2>
+            <span id="workerWait" role="status" hidden></span>
             <button type="button" id="trafficButton" aria-haspopup="dialog" title="Open live traffic">
               <span class="live" aria-hidden="true"></span>
               <span id="inFlight"></span>
@@ -74,7 +75,7 @@
             <div class="coverageKey">
               <span>Both limits covered</span>
               <span class="weeklyKey">Weekly quota only</span>
-              <span class="shortKey">5h limit</span>
+              <span class="shortKey">5h or model limit</span>
               <span class="gapKey">Weekly limit</span>
               <span class="unknownKey">Uncertain</span>
               <span class="resetKey">Weekly reset</span>
@@ -132,7 +133,7 @@
                 <div class="coverageKey">
                   <span>Both limits covered</span>
                   <span class="weeklyKey">Weekly quota only</span>
-                  <span class="shortKey">5-hour limit</span>
+                  <span class="shortKey">5h or model limit</span>
                   <span class="gapKey">No weekly quota</span>
                   <span class="resetKey">Weekly reset</span>
                 </div>
@@ -150,7 +151,7 @@
               <button class="dismiss" aria-label="Close">×</button>
             </div>
             <div id="balanceBreakdown"></div>
-            <small>We subtract each account’s reserve, then weight the remaining quota by plan size. A 5-hour limit can temporarily block an account with weekly quota left.</small>
+            <small>We subtract each account’s reserve, then weight the remaining quota by plan size. A 5-hour or model limit can block requests even with weekly quota left.</small>
             <div id="forecastPools"></div>
             <small>The 5-hour forecast uses recent usage across accounts. Each reset restores that account’s quota. Model restrictions and existing sessions can limit which accounts you can use.</small>
             <small>
@@ -268,8 +269,18 @@
                 <div class="statsHeading"><h3>Cache writes by session type</h3><span>Claude follow-up requests</span></div>
                 <div id="statsSessionRows" class="statsScroll"></div>
               </section>
+              <section id="statsResumptions" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Cache use after a pause</h3><span>Time between request starts</span></div>
+                <div id="statsResumeRows" class="statsScroll"></div>
+              </section>
             </div>
             <div id="view-routing" hidden>
+              <section id="statsPacing" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Claude worker starts</h3><span id="statsPacingMode"></span></div>
+                <div id="statsWorkerRows" class="statsScroll"></div>
+                <small id="statsPacingNote"></small>
+                <small id="statsHintNote"></small>
+              </section>
               <section id="statsAttempts" class="statsChart">
                 <h3>Provider attempts &amp; retries</h3>
                 <div id="statsAttemptHead" class="statsKPI"></div>
@@ -335,6 +346,11 @@
                   <small>A large write stores at least half the input in the cache. We compare successful requests less than an hour apart in the same session and model, with token counts. A pause or account switch alone cannot explain a large write.</small>
                 </div>
               </section>
+              <section id="statsResumeDetails" hidden>
+                <h3>Cache use by time, account and previous cache lifetime</h3>
+                <div id="statsResumeDetailRows" class="statsScroll"></div>
+                <small>The interval includes response time. A large write alone cannot tell us whether the cache expired. First requests, overlapping calls and missing history can have no matching request.</small>
+              </section>
               <div id="statsContinuity">
                 <section id="statsBindings" hidden>
                   <h3 id="statsBindingsTitle">Saved accounts by session <span>Last 60 minutes</span></h3>
@@ -353,6 +369,12 @@
             </dialog>
             <dialog class="statsDialog" id="more-routing" aria-labelledby="more-routing-title">
               <div class="statsHeading"><h2 id="more-routing-title">Routing details</h2><form method="dialog"><button>Close</button></form></div>
+              <section id="statsPacingDetails" hidden>
+                <h3>Worker start recommendations</h3>
+                <div id="statsPacingChecks" class="statsScroll"></div>
+                <small>Each check covers one model. Only the coordinator can report a delayed start. Wait times cover delayed jobs that started. The 95th percentile needs 20 waits.</small>
+                <div id="statsPacingWaits" class="statsScroll"></div>
+              </section>
               <section id="statsRouting" hidden>
                 <h3>Routing history</h3>
                 <div id="statsRouteSummary"></div>

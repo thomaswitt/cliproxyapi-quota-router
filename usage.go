@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"math"
 	"net/http"
@@ -17,8 +18,13 @@ const (
 
 // Field names match CLIProxyAPI's pluginapi.UsageRecord. Durations are nanoseconds.
 type usageRecord struct {
-	SelectionID, TraceID                    string
-	Failure                                 struct{ StatusCode int }
+	APIKey                pacingCaller
+	AccessProvider, Alias string
+	SelectionID, TraceID  string
+	Failure               struct {
+		StatusCode int
+		Body       refusalFlag
+	}
 	RequestID, AuthID, Model, ResponseModel string
 	SessionID, ParentSessionID              string
 	ResponseHeaders                         http.Header
@@ -30,6 +36,20 @@ type usageRecord struct {
 		CacheReadTokens, CacheCreationTokens, TotalTokens        int64
 		CacheCreation5mTokens, CacheCreation1hTokens             *int64
 	}
+}
+
+// Keep only the host's terminal refusal classification. Never carry an
+// upstream explanation or response body into the usage queue or history.
+type refusalFlag bool
+
+func (f *refusalFlag) UnmarshalJSON(raw []byte) error {
+	const prefix = `"claude refusal (reasoning_extraction)`
+	*f = refusalFlag(bytes.Equal(raw, []byte(prefix+`"`)) || bytes.HasPrefix(raw, []byte(prefix+":")))
+	return nil
+}
+
+func (u usageRecord) policyRefusal() bool {
+	return u.Failed && u.Failure.StatusCode == http.StatusBadRequest && bool(u.Failure.Body)
 }
 
 type outcomes struct {
@@ -209,7 +229,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		}
 		return
 	}
-	if windows := responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now); windows.Weekly != nil || windows.FiveHour != nil {
+	if windows := r.observePacingUsageLocked(a, u, now); windows.Weekly != nil || windows.FiveHour != nil {
 		o := r.readings[u.AuthID]
 		// Traffic and the quota endpoint can round differently. A reserve
 		// request must not reopen the same week for unmarked workers.

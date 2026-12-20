@@ -1,6 +1,6 @@
 # Pacing Claude workers when quota runs low
 
-**December 20, 2026 · Stage A, observation only.** This pilot requires a development build with worker pacing. The v0.7.0 release predates it. The router records recommendations by default. A coordinator reports outcomes only when configured to participate. Observation leaves worker starts, HTTP responses, reserve checks, session bindings and cache lifetimes unchanged.
+**December 20, 2026 · Observation by default.** This pilot requires a development build with worker pacing. The v0.7.0 release predates it. The router records recommendations by default. A coordinator reports outcomes only when configured to participate. Observation leaves worker starts, HTTP responses, reserve checks, session bindings and cache lifetimes unchanged.
 
 When demand threatens to exhaust the pool, defer new workers first. This gives active sessions a chance to finish with their current context. If every eligible account is already blocked, the router can tell participating workers when to try again, before selecting an account. [Long waits](#long-waits-for-one-worker-group) require explicit opt-in on both sides.
 
@@ -25,7 +25,9 @@ A `reasoning_extraction` refusal is terminal. The host can report HTTP 400 inter
 
 ### Separate controls for worker starts and HTTP responses
 
-Before active testing, back up the observation file and move it out of the active path. Set `VENDIS_QUOTA_PACING_QUEUE` and `VENDIS_QUOTA_PACING_MODEL` only on the participating coordinator.
+For automatic retries across your own project sessions, follow the [private Claude Code setup](../README.md#resume-work-automatically-after-a-quota-error). The coordinator can stay in observation mode. It can still report simulated starts while the proxy gives real retry times to opted-in clients. The coordinator's `mode` describes worker starts. The router's `hints_enabled` and `max_retry_after_seconds` describe HTTP retries.
+
+To control starts or supply the header through the coordinator instead, back up the observation file and move it out of the active path. Set `VENDIS_QUOTA_PACING_QUEUE` and `VENDIS_QUOTA_PACING_MODEL` only on the participating coordinator.
 
 - **Worker starts.** Set `VENDIS_QUOTA_PACING_STARTS=1` to defer new starts. Supply the measured cost per worker in `VENDIS_QUOTA_PACING_WORKER_RATE`, expressed in weighted five-hour quota points per hour. Without that estimate, the coordinator withholds at most one free slot per check.
 - **HTTP responses.** Set `VENDIS_QUOTA_PACING_HINTS=1`. The pilot requires a local proxy, `pacing_retry_after: true` and an allowed caller scope in `pacing_clients`. A participating worker sends `X-Quota-Pacing: worker` for waits of up to 30 seconds.
@@ -33,7 +35,7 @@ Before active testing, back up the observation file and move it out of the activ
 
 ### Watchdog and cache settings
 
-Keep the existing settings for ordinary sessions and short waits.
+The following shorter budget is suitable for brief outages. Skip this example when using the six-hour configuration.
 
 ```dotenv
 CLAUDE_CODE_RETRY_WATCHDOG=1
@@ -51,7 +53,7 @@ Local 429 responses never reach the model cache. Breaking a long outage into sho
 
 ### Long waits for one worker group
 
-For the later pilot, set both `pacing_retry_after: true` and `pacing_long_retry_after: true` on the router and list the authorized caller scope in `pacing_clients`. The router publishes the maximum supported delay in `pacing.json`.
+To limit long waits to one worker group, leave the header out of the project settings. Set both `pacing_retry_after: true` and `pacing_long_retry_after: true` on the router and list the authorized caller scope in `pacing_clients`. The router publishes the maximum supported delay in `pacing.json`.
 
 | `max_retry_after_seconds` | Plugin behavior |
 |---:|---|
@@ -93,7 +95,7 @@ The proxy observes limits and requests it actually serves. The coordinator track
 | All eligible accounts for the model confirmed blocked briefly | Wait until the next check | Send a short retry hint to opted-in workers before streaming |
 | Longer confirmed block | Hold new starts for the model until reassessment | If both sides opted in, wait until the earliest confirmed retry time. Otherwise leave error handling to the host. |
 | Missing, stale or conflicting data | Apply no additional forecast restriction | Keep reserves, confirmed blocks and checks for missing quota readings in force |
-| Interactive chat, Codex, token counting or uncertain attribution | Outside the pilot | Continue as usual |
+| Unmarked chat, Codex, token counting or uncertain attribution | Outside the pilot | Continue as usual |
 
 A specific model can be blocked while weekly quota remains. The dashboard distinguishes **available now**, **earliest retry** and **projected usage**. Only a successful request confirms recovery.
 
@@ -334,6 +336,8 @@ python3 -B tests/integration.py "$CLIPROXYAPI_SOURCE" --pacing-claude
 
 The isolated build fixes the host's randomized extra cooldown at five seconds so the provider's original rejection is still valid when the 15-second test starts. The running proxy retains its normal jitter. An aggregate deadline alone cannot revive an expired model block.
 
-The `--pacing-claude` option adds a real Claude Code process through MCP. In the first run, 89.8 seconds remained until release and the call finished successfully after 109.7 seconds. In the second, the test provider reported a reset after 30 seconds together with `Retry-After: 85`. Including the host's additional cooldown, 89.4 seconds remained at client startup. The call succeeded after 96.8 seconds. In both runs the provider saw exactly one successful call after the initial block. End-to-end times include process startup and the client's response.
+The `--pacing-claude` option requires Git and starts a real Claude Code process through MCP in a temporary linked worktree. Only the main checkout's `.claude/settings.local.json` supplies the four [retry settings](../README.md#resume-work-automatically-after-a-quota-error). This checks that the worker picks them up without a project-wide `.env` file.
+
+In the first run, 89.8 seconds remained until release and the call finished successfully after 109.7 seconds. In the second, the test provider reported a reset after 30 seconds together with `Retry-After: 85`. Including the host's additional cooldown, 89.4 seconds remained at client startup. The call succeeded after 96.8 seconds. In both runs the provider saw exactly one successful call after the initial block. End-to-end times include process startup and the client's response.
 
 The tests cover 15 clients making one successful provider call each after waiting, a nearly five-hour header without the corresponding sleep, removal of the internal marker and the absence of synthetic 429s when an alternative is available. For both streaming and non-streaming policy refusals, they verify one provider call per refusal despite a free alternative, no new block and two refusals recorded separately from quota failures.

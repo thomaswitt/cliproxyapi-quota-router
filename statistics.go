@@ -141,6 +141,8 @@ const statisticsTimingSQL = `
 	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ?`
 
 type statisticsReport struct {
+	Pacing           pacingReport      `json:"pacing"`
+	CacheResumptions []cacheResumeRow  `json:"cache_resumptions"`
 	CacheHealth      []cacheHealthRow  `json:"cache_health"`
 	CacheHealthSince int64             `json:"cache_health_since"`
 	CacheContexts    []cacheContextRow `json:"cache_contexts"`
@@ -339,7 +341,9 @@ func (s *statisticsReport) choices(ctx context.Context, tx *sql.Tx, labels, prov
 	// model. Keep it selectable even when no provider attempt ran.
 	for _, row := range s.Routing {
 		if row["kind"] == "request_outcome" {
-			s.Accounts[row["account"].(string)] = row["provider"].(string)
+			if account := row["account"].(string); account != "" {
+				s.Accounts[account] = row["provider"].(string)
+			}
 			if model := row["model"].(string); model != "" && !models[model] {
 				s.Models = append(s.Models, model)
 				models[model] = true
@@ -379,7 +383,7 @@ func (s *statisticsReport) filter(q statisticsQuery, labels, providers map[strin
 		args = append(args, q.Provider)
 	}
 	if q.Account != "" {
-		where += " AND account=?"
+		where += " AND account<>'' AND account=?"
 		args = append(args, account)
 	}
 	if q.Model != "" {
@@ -435,6 +439,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	edges := q.Edges
 	r.mu.RLock()
 	cfg := r.config
+	worker := r.pacing.status(now)
 	if cfg.NativeRestore {
 		// The official host supplies its own boundary on the first callback.
 		cfg.BindingRestoreStart = cmp.Or(r.restore.hostStart, r.startedAt).UnixNano()
@@ -485,6 +490,13 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	report.Available = true
+	if err := report.Pacing.readPacing(ctx, tx, q); err != nil {
+		return nil, err
+	}
+	if worker != nil && q.Account == "" && (q.Provider == "" || q.Provider == "claude") &&
+		(q.Model == "" || q.Model == worker.Model) && edges[0] <= now.Unix() && now.Unix() < edges[len(edges)-1] {
+		report.Pacing.Current = worker
+	}
 	report.QuotaSummary, err = readQuotaSummary(ctx, tx, labels, edges)
 	if err != nil {
 		return nil, err
@@ -536,6 +548,9 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	if err := report.readCacheHealth(ctx, tx, edges, filter, args); err != nil {
+		return nil, err
+	}
+	if err := report.readCacheResumptions(ctx, tx, edges, filter, args); err != nil {
 		return nil, err
 	}
 	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)

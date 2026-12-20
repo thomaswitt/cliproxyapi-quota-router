@@ -1141,3 +1141,44 @@ test("Plans keeps the weekly budget separate from pooled 5h sizing and withholds
   short.at = at(-10);
   assert.match(await read(), /Waiting for updated quotas/);
 });
+
+test("worker queues, proxy 429s and cache returns keep separate counts and clear expired reports", async () => {
+  const model = "claude-opus-5-5";
+  const data = {
+    enabled: true, available: true, usage: [{ ...base, success: 5 }], quota: [], timing: [],
+    routing: [["pacing_hint", "generated", 5], ["pacing_hint", "confirmed", 3],
+      ["pacing_hint", "canceled", 1], ["request_outcome", "pacing_429", 3]]
+      .map(([kind, detail, events]) => ({ model, kind, detail, provider: "claude", events })),
+    pacing: { checks: [{ model, total: 10, reduce: 3, hold: 1, uncertain: 4 }],
+      workers: [{ model, mode: "observe", queue: "issues", started: 8, would_defer: 3, deferred: 0,
+        completed: 6, quota_aborted: 1, other_aborted: 0, delayed: 0, wait_seconds: 0 },
+      { model, mode: "active", queue: "issues", started: 3, would_defer: 0, deferred: 2,
+        completed: 1, quota_aborted: 0, other_aborted: 1, delayed: 2, wait_seconds: 130, median_seconds: 65 }] },
+    cache_resumptions: [
+      { gap: "150m_to_3h", account_change: "switched", previous_ttl: "5m", requests: 2, large: 1, read_tokens: 40, written_tokens: 20 },
+      { gap: "3h_to_5h", account_change: "same", previous_ttl: "1h", requests: 1, large: 1, read_tokens: 0, written_tokens: 10 },
+      { gap: "5h_to_7h", account_change: "switched", previous_ttl: "5m", requests: 2, large: 2, read_tokens: 0, written_tokens: 90 },
+      { gap: "unknown", account_change: "unknown", previous_ttl: "unknown", requests: 3, large: 0, read_tokens: 10, written_tokens: 2 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(renderedText(elements.statsPacingNote), /6 of 10 model checks conclusive.*3 recommended fewer starts.*1 found no available account/);
+  assert.match(renderedText(elements.statsHintNote), /3 confirmed · 1 canceled · 1 unknown/);
+  assert.match(renderedText(elements.statsWorkerRows), /Simulation 3 predicted — 8 6 1 0.*Active 2 1m 5s 3 1 0 1/);
+  assert.match(renderedText(elements.statsPacingWaits), /Active 2 2m 10s 1m 5s —/);
+  assert.match(renderedText(elements.statsResumeRows), /2h 30m to <3h 2 2 50% 40 20.*No comparison 3 —/);
+  assert.match(renderedText(elements.statsResumeDetailRows), /Changed 5m 2 1 40 20/);
+  assert.match(renderedText(elements.statsResumeDetailRows), /3h to <5h Same 1h 1 1 0 10.*5h to <7h Changed 5m 2 2 0 90/);
+  data.pacing.workers = [];
+  data.cache_resumptions = [];
+  await report.refresh();
+  assert.equal(elements.statsPacingMode.textContent, "No coordinator reports");
+  assert.equal(elements.statsWorkerRows.hidden, true);
+  assert.equal(elements.statsResumptions.hidden, true);
+  data.pacing = {};
+  data.routing = [];
+  await report.refresh();
+  assert.equal(elements.statsPacing.hidden, true);
+});

@@ -304,6 +304,65 @@ test("model cooldowns affect availability without adding model messages to the c
   assert.equal(ui.cardHeader(cooling, null, now).children.at(-1).children.length, 1);
 });
 
+test("Team daily rejection overrides the projected 5h gap while keeping both balances", () => {
+  const now = +new Date(2026, 11, 19, 22, 36, 20);
+  const iso = (hour, min, sec = 0) => new Date(2026, 11, 19, hour, min, sec).toISOString();
+  const models = ["claude-opus-5-5", "claude-sonnet-5-5"];
+  const cooldowns = (hour, min) => models.map((model_key, i) => ({
+    scope: "model", model_key, reason: "quota", retry_at: iso(hour, min, i ? 28 : 5),
+  }));
+  const at = iso(22, 36);
+  const team = connection("team", 10, { models: [...models, "claude-sonnet-5"], active: { [models[0]]: 1 },
+    plan: { weight: 5 }, sample: { used: 39, at, reset: iso(30, 0) }, five_hour: { used: 49, at, reset: iso(27, 10) },
+    cooldowns: cooldowns(24, 9), model_quotas: Object.fromEntries(models.map(m => [m, claude({
+      "Anthropic-Ratelimit-Unified-Status": "rejected",
+      "Anthropic-Ratelimit-Unified-Overage-Disabled-Reason": "team_daily_limit_reached",
+      "Anthropic-Ratelimit-Unified-Reset": String(Date.parse(iso(24, 9)) / 1000),
+    }, at)])) });
+  const max = connection("max", 0, { models, plan: { weight: 20 }, cooldowns: cooldowns(22, 50),
+    sample: { used: 72, at, reset: iso(40, 0) }, five_hour: { used: 100, at, reset: iso(22, 50) } });
+  const accounts = [team, max];
+  const display = {};
+  ui.poolForecast({ accounts: 2, complete: true, short_term: { at, gaps: [{ start: iso(25, 49), end: iso(27, 10) }] } },
+    accounts, now, display);
+  const card = ui.shortForecastCard("claude", display, accounts, now);
+  assert.equal(card.children[1].children[0].textContent, "Earliest retry 22:50");
+  assert.match(card.children.at(-1).textContent, /Opus 5.5, Sonnet 5.5 · Team daily limit, retry 00:09 tomorrow/);
+  assert.equal(display.outlook.gaps[0].end, iso(22, 50, 5));
+  const cells = ui.connectionCells(ui.routeOrder([team], now)[0], now);
+  assert.equal(cells[1].textContent, "Team daily limit");
+  assert.equal(cells[4].textContent, "Retry 00:09 tomorrow");
+  assert.equal(ui.timelineReset(team, undefined, now).at, Date.parse(iso(24, 9, 5)));
+  assert.equal(ui.modelLimits(max, now).length, 0);
+  assert.equal(ui.modelInterruption(accounts, Date.parse(iso(22, 51))).restricted, true);
+  assert.equal(ui.modelInterruption(accounts, Date.parse(iso(24, 10))), undefined);
+  assert.equal(team.five_hour.used, 49);
+  assert.equal(team.sample.used, 39);
+});
+
+test("model holds only block the affected model and need matching evidence for a daily limit", () => {
+  const held = connection("team", 10, { active: { other: 1 },
+    cooldowns: models.map(model_key => ({ scope: "model", model_key, reason: "quota", retry_at: reset })),
+    model_quotas: { sonnet: claude({
+      "anthropic-ratelimit-unified-status": "rejected",
+      "anthropic-ratelimit-unified-overage-disabled-reason": "team_daily_limit_reached",
+      "anthropic-ratelimit-unified-reset": seconds,
+    }) } });
+  const backup = connection("backup", 1, { models: ["sonnet"] });
+  const outlook = ui.modelInterruption([held, backup], now);
+  assert.equal(outlook.modelNames, "opus");
+  assert.equal(outlook.teamRetry, undefined);
+  assert.match(ui.connectionCells(ui.routeOrder([held], now)[0], now)[1].textContent, /1 active/);
+  backup.models = models;
+  assert.equal(ui.modelInterruption([held, backup], now).gaps.length, 0);
+  backup.gate = "limit";
+  assert.equal(ui.modelInterruption([held, backup], now).modelNames, "opus, sonnet");
+  held.cooldowns[1].retry_at = new Date(Date.parse(reset) + 3600000).toISOString();
+  assert.equal(ui.modelLimits(held, now).some(l => l.daily), false);
+  held.cooldowns = [];
+  assert.equal(ui.modelInterruption([held], now), undefined);
+});
+
 test("overlapping windows and host cooldowns use the latest constraint on the next usable model", () => {
   const early = "2026-12-10T13:00:00Z";
   const late = "2026-12-10T18:00:00Z";
@@ -1739,4 +1798,37 @@ test("incomplete or expired five-hour coverage never promises uninterrupted serv
   ui.poolForecast(pool, [a], now + 300_000, display, plan);
   assert.equal(display.warning, "");
   assert.equal(display.capacity, undefined);
+});
+
+test("worker wait shows only active, fresh, scoped queue reports", () => {
+  const worker_pacing = { observed_at: now / 1000, expires_at: now / 1000 + 90,
+    waiting: 2, next_check: now / 1000 + 30, mode: "active" };
+  const display = (selected, at = now) => ui.workerWait({ worker_pacing }, selected, at);
+  assert.match(display("all"), /^2 worker starts waiting · Next check /);
+  assert.equal(display("codex"), "");
+  assert.equal(display("claude", now + 90000), "");
+  assert.equal(display("claude", now - 1), "");
+  worker_pacing.waiting = 1;
+  assert.equal(display("claude", now + 30000), "1 worker start waiting · Check due");
+  worker_pacing.mode = "observe";
+  assert.equal(display("claude"), "");
+  worker_pacing.mode = "active";
+  worker_pacing.waiting = 0;
+  assert.equal(display("claude"), "");
+});
+
+test("passive model holds fill missing native timers but preserve the exact host deadline", () => {
+  const holds = [{ model: "opus", reason: "team_daily", retry_at: reset },
+    { model: "sonnet", reason: "unknown", retry_at: reset },
+    { model: "expired", reason: "model", retry_at: at }];
+  const limits = native => ui.modelLimits({ ...account, cooldowns: ui.mergedCooldowns(native, holds, now) }, now);
+  const passive = limits([]);
+  assert.equal(passive.length, 1);
+  assert.equal(passive[0].model, "opus");
+  assert.ok(passive[0].daily);
+  const native = [{ scope: "model", model_key: "opus", reason: "quota",
+    retry_at: new Date(Date.parse(reset) + 5000).toISOString() }];
+  assert.equal(limits(native)[0].retry, Date.parse(reset) + 5000);
+  assert.ok(limits(native)[0].daily);
+  assert.equal(native[0].daily, undefined);
 });

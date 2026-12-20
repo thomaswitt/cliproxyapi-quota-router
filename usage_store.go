@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS usage_timing_5m (
 	ttft INTEGER NOT NULL,
 	latency INTEGER NOT NULL,
 	PRIMARY KEY(bucket,provider,account,model,bin)
-) WITHOUT ROWID;` + cacheHealthSchema
+) WITHOUT ROWID;` + cacheHealthSchema + cacheResumeSchema
 
 var usageColumns = strings.Fields(`success failed streams missing_tokens input_tokens output_tokens
 		reasoning_tokens cached_tokens cache_read_tokens cache_creation_tokens total_tokens
@@ -142,6 +142,7 @@ var addUsageSQL = func() string {
 
 type usageGroup struct {
 	usageTotals
+	resumes  map[resumeCohort]*cacheResumeRow
 	bins     map[int]*timingCounts
 	cache    [4]cacheHealthRow
 	contexts map[cacheContext]*cacheContextRow
@@ -225,6 +226,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_health_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_context_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM cache_resumptions_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM binding_restores_5m WHERE bucket < ?", historyBucket(before)},
 	} {
 		if _, err := tx.Exec(q.sql, q.cutoff); err != nil {
@@ -245,21 +247,37 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		return err
 	}
 	for key, n := range batch.routing {
-		if key.bucket >= historyBucket(before) {
+		if key.bucket >= historyBucket(before) && n != 0 {
+			if n < 0 {
+				if err := reclassifyPacingHint(tx, key, -n); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := writeRoute(tx, key, n); err != nil {
 				return err
 			}
 		}
 	}
+	if s.resumes.run != batch.run {
+		s.resumes = resumeCache{run: batch.run}
+	}
 	if len(batch.deltas) > 0 {
-		if err := writeUsage(tx, batch, now); err != nil {
+		if err := writeUsage(tx, batch, now, &s.resumes); err != nil {
+			// A failed transaction cannot be the basis for future comparisons.
+			clear(s.resumes.visits)
 			return err
 		}
 	}
-	return tx.Commit()
+	s.resumes.prune(now)
+	if err := tx.Commit(); err != nil {
+		clear(s.resumes.visits)
+		return err
+	}
+	return nil
 }
 
-func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
+func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCache) error {
 	seen, err := tx.Prepare("INSERT INTO usage_seen(digest,expires) VALUES (?,?) ON CONFLICT(digest) DO NOTHING")
 	if err != nil {
 		return err
@@ -319,6 +337,7 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
 		}
 		if k.provider == "claude" {
 			g.recordCacheHealth(d.event)
+			g.recordResume(resumes, k, d.event, batch.resumedAt, now)
 		}
 		g.record(d.event)
 	}
@@ -338,6 +357,9 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time) error {
 	}
 	defer timing.Close()
 	for k, g := range groups {
+		if err := g.saveResumes(tx, k); err != nil {
+			return err
+		}
 		if err := g.saveCacheHealth(tx, k); err != nil {
 			return err
 		}

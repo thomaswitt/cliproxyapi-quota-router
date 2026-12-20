@@ -10,6 +10,14 @@ plugins:
       codex_routing: false
       # Set to false to stop saving quota readings, usage and session bindings.
       history_enabled: true
+      # Observe model limits and write pacing.json beside history.db every 30s.
+      # This alone cannot delay a worker or generate a Retry-After response.
+      pacing_observe: true
+      pacing_retry_after: false
+      # Requires pacing_retry_after and a listed caller. Only worker-long
+      # can receive a delay over 30 seconds, up to 5h plus 1m host grace.
+      pacing_long_retry_after: false
+      # pacing_clients: ["<64 lowercase hex characters of caller scope>"]
       # history_path: "~/.local/share/cliproxyapi/weekly-quota-router/history.db"
       # Check on startup if missing, then every 45–75 minutes or sooner near a reserve.
       auto_refresh: true

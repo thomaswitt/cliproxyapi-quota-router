@@ -8,6 +8,7 @@ import (
 
 // One generation attempt, with no request, session or account identifiers.
 type usageEvent struct {
+	resume                                    resumeSample
 	retryAfter                                string
 	Visit                                     *visitSample
 	visitGap                                  time.Duration
@@ -84,7 +85,7 @@ func durationBin(d time.Duration) int {
 }
 
 func (u *usageRecord) event() usageEvent {
-	e := usageEvent{TTFTBin: -1, LatencyBin: -1}
+	e := usageEvent{TTFTBin: -1, LatencyBin: -1, resume: u.resumeSample()}
 	t := &e.Totals
 	if u.Stream {
 		t.Streams = 1
@@ -92,6 +93,9 @@ func (u *usageRecord) event() usageEvent {
 	if u.Failed {
 		t.Failed = 1
 		e.ErrorClass = failureClass(u.Failure.StatusCode)
+		if u.policyRefusal() {
+			e.ErrorClass = "policy_refusal"
+		}
 	} else {
 		t.Success = 1
 		e.LatencyBin = durationBin(u.Latency)

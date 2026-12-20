@@ -303,6 +303,7 @@ const usageReport = (() => {
     weekly_reserve_429: "blocked by the weekly reserve",
     weekly_exhausted_429: "blocked because weekly quota ran out",
     quota_unknown_503: "blocked because quota could not be checked",
+    pacing_429: "asked to retry when a model becomes available (429)",
     other_429: "hit another rate limit (429)", other_503: "failed because the service was unavailable (503)",
     rejected: "rejected for other reasons", failed: "failed for other reasons",
   };
@@ -918,7 +919,7 @@ const usageReport = (() => {
     return: ["Session resumed", { confirmed: "Restore confirmed", same_account: "Same account", changed: "Different account" }],
     switch: ["Account switch", beforeSwitch],
     failure: ["Provider attempt failed", { authentication: "Access denied", cancelled: "Canceled", rate_limit: "Rate limit",
-      other_client: "Other client error", server: "Server error", timeout: "Timeout", unknown: "Unknown error" }],
+      policy_refusal: "Claude declined the request", other_client: "Other client error", server: "Server error", timeout: "Timeout", unknown: "Unknown error" }],
     failover: ["Backup succeeded", { bound: "New account assigned", temporary: "Temporary switch", unknown: "Assignment unknown" }],
     reserve_access: ["Reserve access", { "15m": "15 minutes", session: "Single session", week: "Until weekly reset", until: "Until configured time" }],
   };
@@ -931,8 +932,64 @@ const usageReport = (() => {
     return [label || kind.replaceAll("_", " "), observations?.[detail] || detail.replaceAll("_", " ")];
   }
 
+  function pacingSummary({ pacing, routing }, live) {
+    const checks = pacing?.checks || [], workers = pacing?.workers || [];
+    const hints = (routing || []).filter(r => r.kind === "pacing_hint");
+    const count = key => hints.reduce((n, r) => n + (r.detail === key ? r.events : 0), 0);
+    const generated = count("generated"), confirmed = count("confirmed"), canceled = count("canceled");
+    const failed = live?.data.pacing_error && !filters.account && filters.provider !== "codex";
+    const current = pacing?.current;
+    byId("statsPacing").hidden = !checks.length && !workers.length && !generated && !failed && !current;
+    byId("statsPacingDetails").hidden = !checks.length && !workers.length;
+    const mode = w => w.mode === "active" ? "Active" : "Simulation";
+    const group = w => modelLabel(w.model) + " · " + w.queue + " · " + mode(w);
+    const wait = s => s == null ? "—" : s < 60 ? fmt(s) + "s" : Math.floor(s / 60) + "m " + Math.floor(s % 60) + "s";
+    byId("statsPacingMode").textContent = failed ? "Recording incomplete" :
+      current ? group(current) + " · " + fmt(current.open) + " open · " + fmt(current.waiting) + " waiting now" :
+      workers.length ? "" : "No coordinator reports";
+    byId("statsWorkerRows").hidden = byId("statsPacingWaits").hidden = !workers.length;
+    if (workers.length) {
+      summaryTable("statsWorkerRows", ["Queue", "Delayed", "Median wait", "Started", "Completed", "Stopped by quota", "Other stops"],
+        workers.map(w => [group(w), w.mode === "active" ? fmt(w.deferred) : fmt(w.would_defer) + " predicted",
+          wait(w.median_seconds), fmt(w.started), fmt(w.completed), fmt(w.quota_aborted), fmt(w.other_aborted)]));
+      summaryTable("statsPacingWaits", ["Queue", "Started after waiting", "Total wait", "Median", "95th percentile"],
+        workers.map(w => [group(w), fmt(w.delayed), wait(w.wait_seconds), wait(w.median_seconds), wait(w.p95_seconds)]));
+    }
+    const sum = key => checks.reduce((n, c) => n + c[key], 0);
+    const covered = sum("total") - sum("uncertain");
+    byId("statsPacingNote").textContent = checks.length ? fmt(covered) + " of " + fmt(sum("total")) +
+      " model checks conclusive" + (covered ? " · " + fmt(sum("reduce")) + " recommended fewer starts · " +
+      fmt(sum("hold")) + " found no available account" : "") : "";
+    byId("statsHintNote").textContent = generated ? "Proxy retry hints (429) · " + fmt(confirmed) +
+      " confirmed · " + fmt(canceled) + " canceled · " + fmt(Math.max(0, generated - confirmed - canceled)) + " unknown" : "";
+    byId("statsPacingChecks").hidden = !checks.length;
+    if (checks.length) summaryTable("statsPacingChecks", ["Model", "Checks", "Reduce starts", "All blocked", "Inconclusive"],
+      checks.map(c => [modelTag(c.model), fmt(c.total), fmt(c.reduce), fmt(c.hold), fmt(c.uncertain)]));
+  }
+
+  function resumeSummary({ cache_resumptions: rows }) {
+    byId("statsResumptions").hidden = byId("statsResumeDetails").hidden = !rows?.length;
+    if (!rows?.length) return;
+    const gaps = { under_5m: "Under 5 min", "5m_to_1h": "5 to <60 min", "1h_to_150m": "1h to <2h 30m",
+      "150m_to_3h": "2h 30m to <3h", "3h_to_5h": "3h to <5h", "5h_to_7h": "5h to <7h", unknown: "No comparison" };
+    const labels = { same: "Same", switched: "Changed", unknown: "—" };
+    const totals = [], details = [];
+    for (const [gap, label] of Object.entries(gaps)) {
+      const subset = rows.filter(r => r.gap === gap);
+      if (!subset.length) continue;
+      const sum = key => subset.reduce((n, r) => n + r[key], 0);
+      const switches = subset.reduce((n, r) => n + (r.account_change === "switched" ? r.requests : 0), 0);
+      totals.push([label, fmt(sum("requests")), gap === "unknown" ? "—" : fmt(switches),
+        observedShare(sum("large"), sum("requests")), compact.format(sum("read_tokens")), compact.format(sum("written_tokens"))]);
+      for (const r of subset) details.push([label, labels[r.account_change], r.previous_ttl, fmt(r.requests),
+        fmt(r.large), fmt(r.read_tokens), fmt(r.written_tokens)]);
+    }
+    summaryTable("statsResumeRows", ["Interval", "Requests", "Switches", "Large writes", "Tokens read", "Tokens written"], totals);
+    summaryTable("statsResumeDetailRows", ["Interval", "Account", "Previous lifetime", "Requests", "Large writes", "Tokens read", "Tokens written"], details);
+  }
+
   function routing({ routing, routing_since, outcome_coverage, edges }) {
-    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded", "request_outcome"].includes(r.kind));
+    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded", "request_outcome", "pacing_hint"].includes(r.kind));
     byId("statsRouting").hidden = !routing?.length;
     byId("statsRoutingSummary").hidden = true;
     if (!routing?.length) return;
@@ -1605,9 +1662,11 @@ const usageReport = (() => {
     bindingEvents(report);
     recovery(report);
     routing(report);
+    pacingSummary(report, live);
+    resumeSummary(report);
     planLifetime(report, live);
     planValue(report, live);
-    byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden;
+    byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden || !byId("statsPacing").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
     updateDetailsButton();
     availability(report);
@@ -1748,8 +1807,8 @@ const usageReport = (() => {
   const detailViews = {
     overview: ["Request failures & data quality", "statsRequests"],
     usage: ["Usage details & heatmap", "statsUsage"],
-    cache: ["Cache details & saved accounts", "statsCacheHealth", "statsBindings", "statsEvents"],
-    routing: ["Account choices & retries", "statsRouting", "statsRecovery", "statsReset"],
+    cache: ["Cache details & saved accounts", "statsCacheHealth", "statsBindings", "statsEvents", "statsResumeDetails"],
+    routing: ["Account choices & retries", "statsRouting", "statsRecovery", "statsReset", "statsPacingDetails"],
     plans: ["Plan details & quota history", "statsPlans", "statsEquivalent", "statsQuota", "statsFiveHour", "statsForecast", "statsAvailability"],
   };
   function updateDetailsButton() {

@@ -89,6 +89,83 @@ function activeCooldowns(a, now) {
   return (a.cooldowns || []).filter((c) => Date.parse(c.retry_at) > now);
 }
 
+// Keep the host's exact model timer. A provider rejection also covers
+// the short interval before the next management snapshot sees that timer.
+function mergedCooldowns(native, holds, now) {
+  const confirmed = holds?.filter(h => ["team_daily", "model"].includes(h.reason) && Date.parse(h.retry_at) > now);
+  if (!confirmed?.length) return native;
+  const result = [...(native || [])];
+  for (const h of confirmed) {
+    const index = result.findIndex(c => c.scope === "model" && c.model_key === h.model && Date.parse(c.retry_at) > now);
+    if (index < 0) {
+      result.push({ scope: "model", model_key: h.model, reason: "quota", retry_at: h.retry_at, daily: h.reason === "team_daily" });
+    } else if (h.reason === "team_daily" && Math.abs(Date.parse(result[index].retry_at) - Date.parse(h.retry_at)) <= minute) {
+      result[index] = { ...result[index], daily: true };
+    }
+  }
+  return result;
+}
+
+function modelLabel(name) {
+  return name.replace(/^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?$/i,
+    (_, model, major, minor) => model[0].toUpperCase() + model.slice(1) + " " + major + (minor ? "." + minor : ""));
+}
+
+// A model can be rejected while both measured windows still have quota.
+// The host timer determines when it can retry. A matching rejection only
+// explains the timer, never creates a new hold from an old header.
+function modelLimits(a, now) {
+  if (a.provider !== "claude" || a.disabled || a.requiresSignIn || a.gate === "limit" ||
+      Date.parse(a.weekly_blocked_until) > now) return [];
+  for (const w of [a.weekly ?? a.sample, a.five_hour])
+    if (Date.parse(w?.reset) > now && (w.rejected || w.used >= 100)) return [];
+  const limits = [];
+  for (const c of activeCooldowns(a, now)) {
+    if (c.scope !== "model" || !c.model_key || c.reason !== "quota") continue;
+    const retry = Date.parse(c.retry_at);
+    const obs = a.model_quotas?.[c.model_key];
+    const signals = new Headers(obs?.signals);
+    const prefix = "anthropic-ratelimit-unified-";
+    const reset = Number(signals.get(prefix + "reset")) * 1000;
+    const daily = Date.parse(obs?.observed_at) <= now && Math.abs(retry - reset) <= minute &&
+      signals.get(prefix + "status") === "rejected" &&
+      signals.get(prefix + "overage-disabled-reason") === "team_daily_limit_reached";
+    limits.push({ model: c.model_key, retry, daily: daily || c.daily === true });
+  }
+  return limits.sort((x, y) => x.retry - y.retry);
+}
+
+// Check each affected model across the pool. Other models on the same
+// account may still work. Do not extrapolate demand through a model hold.
+function modelInterruption(accounts, now) {
+  const members = accounts.filter(poolMember);
+  const limits = members.flatMap(a => modelLimits(a, now));
+  if (!limits.length) return;
+  const blocked = [];
+  for (const model of new Set(limits.map(l => l.model))) {
+    let retry = Infinity;
+    for (const a of members) {
+      const restriction = activeCooldowns(a, now).find(c => c.scope === "model" && c.model_key === model);
+      if (!restriction && a.models?.length && !a.models.includes(model)) continue;
+      const ready = Math.max(availability(a, now).availableAt, restriction ? Date.parse(restriction.retry_at) : 0);
+      retry = Math.min(retry, ready);
+    }
+    if (retry > now && Number.isFinite(retry)) blocked.push({ model, retry });
+  }
+  const start = new Date(now).toISOString();
+  if (!blocked.length) {
+    // The usual estimate assumes demand can spill over to every account.
+    // Keep the remaining quota visible without promising that fallback.
+    return { at: start, restricted: true, gaps: [], blocks: {} };
+  }
+  const retry = Math.min(...blocked.map(b => b.retry));
+  const first = blocked.filter(b => Math.floor(b.retry / minute) === Math.floor(retry / minute));
+  const names = first.map(b => modelLabel(b.model)).sort().join(", ");
+  const team = limits.find(l => l.daily && first.some(b => b.model === l.model));
+  const end = new Date(retry).toISOString();
+  return { at: start, modelNames: names, teamRetry: team?.retry, gaps: [{ start, end }], blocks: {} };
+}
+
 function availability(a, now) {
   const indefinite = (blocked) => ({ blocked, availableAt: Infinity });
   if (a.disabled) return indefinite("Disabled");
@@ -296,8 +373,7 @@ function drawHistory(history, byModel, current) {
   mix.replaceChildren();
   for (const { label, active, color } of live.slice(0, 2)) {
     const item = el("span");
-    const name = label.replace(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i,
-      (_, model, major, minor) => model[0].toUpperCase() + model.slice(1) + " " + major + "." + minor);
+    const name = modelLabel(label);
     const dot = el("i");
     dot.style.backgroundColor = color;
     item.append(dot, el("span", name), el("b", "× " + active));
@@ -664,6 +740,7 @@ function currentOutlook(pool, accounts, now) {
 }
 
 function interruptionText(gap, now, outlook) {
+  if (outlook.modelNames) return outlook.modelNames + " blocked · earliest retry " + date(gap.end, true);
   const start = Date.parse(gap.start);
   const estimated = start > Date.parse(outlook.at) || Object.values(outlook.blocks || {}).some(
     b => !b.confirmed && Date.parse(b.start) <= start && Date.parse(b.end) > start);
@@ -677,7 +754,7 @@ function poolForecast(pool, accounts, now, display = {}, plan) {
   const weekly = weeklyPool(accounts, now, display, plan);
   display.warning = "";
   display.gap = false;
-  const outlook = (!plan || display.capacity) && currentOutlook(pool, accounts, now);
+  const outlook = modelInterruption(accounts, now) || ((!plan || display.capacity) && currentOutlook(pool, accounts, now));
   display.outlook = outlook;
   if (outlook) {
     if (display.capacity) display.capacity = { ...plan, short_term: outlook };
@@ -694,6 +771,9 @@ function poolForecast(pool, accounts, now, display = {}, plan) {
         : interruptionText(gap, now, outlook);
       if (display.gap) display.tone = Date.parse(joined ? pool.empty_at : gap.start) <= now + 60 * minute
         ? "metric-bad" : "metric-warn";
+    } else if (outlook.restricted) {
+      display.warning = "Some models have fewer accounts available";
+      display.tone = "metric-warn";
     } else if (blocks.length) {
       const { a, b } = blocks.find(({ b }) => !b.confirmed) || blocks[0];
       display.warning = label(a) + (b.confirmed ? " · 5-hour limit until " + date(b.end)
@@ -937,7 +1017,7 @@ function shortForecastCard(name, display, accounts, now) {
   const options = outlook?.options;
   // The joint simulation also covers weekly holds. Once a short limit
   // interrupts demand the seven-day curve can overstate early depletion.
-  const weekly = options ? [] : (display.capacity?.gaps ?? []).filter(g => Date.parse(g.start) < end);
+  const weekly = options || outlook?.modelNames ? [] : (display.capacity?.gaps ?? []).filter(g => Date.parse(g.start) < end);
   const gaps = options ? options.gaps ?? [] : outlook?.gaps ?? [];
   const possible = outlook?.possible_gaps ?? [];
   const ordered = [...gaps, ...weekly, ...possible].filter(g => Date.parse(g.end) > now)
@@ -953,10 +1033,11 @@ function shortForecastCard(name, display, accounts, now) {
   // A simulated empty balance cannot confirm an outage. Only use "blocked"
   // for a current hold or when every weekly allowance is spent or reserved.
   const weeklyEmpty = display.balances?.every(b => b.available === 0);
+  const modelNames = outlook?.modelNames;
   const blocked = first && Date.parse(first.start) <= now && !possible.includes(first) &&
-    (weeklyEmpty || (holds.length && !uncertain && !Object.values(outlook.blocks).some(
+    (modelNames || weeklyEmpty || (holds.length && !uncertain && !Object.values(outlook.blocks).some(
       b => !b.confirmed && Date.parse(b.start) <= now && Date.parse(b.end) > now)));
-  const period = !blocked ? "Next 5 hours" : weeklyEmpty ? "No usable weekly quota" : "5-hour limit reached";
+  const period = modelNames ? "Model limits" : !blocked ? "Next 5 hours" : weeklyEmpty ? "No usable weekly quota" : "5-hour limit reached";
   const card = forecastCard(name, period, name === "claude" ? "Plan options" : "Coverage", () => {
     if (name !== "claude") return byId("coverageDialog").showModal();
     usageReport.show("plans", name);
@@ -965,7 +1046,11 @@ function shortForecastCard(name, display, accounts, now) {
   let headline, aside = "", hint = "";
   if (first) {
     const start = Date.parse(first.start), stop = Date.parse(first.end);
-    if (blocked) {
+    if (modelNames) {
+      headline = "Earliest retry " + shortTime(stop, now);
+      aside = "Blocked now · " + timeUntil(stop, now) + " left";
+      hint = modelNames;
+    } else if (blocked) {
       headline = stop < end ? "Expected back at " + shortTime(stop, now) : "Blocked now";
       aside = stop < end ? "Blocked now · " + timeUntil(stop, now) + " left"
         : "for at least " + timeUntil(end, now);
@@ -975,7 +1060,9 @@ function shortForecastCard(name, display, accounts, now) {
     }
     card.className += blocked ? " interrupted" : " atRisk";
     const returns = accounts.find(a => Date.parse(a.five_hour?.reset) === stop || Date.parse(a.sample?.reset) === stop);
-    if (blocked && holds.length && !weeklyEmpty) {
+    if (modelNames) {
+      if (outlook.teamRetry) hint += " · Team daily limit, retry " + shortTime(outlook.teamRetry, now);
+    } else if (blocked && holds.length && !weeklyEmpty) {
       hint = "Resets · " + holds.slice(0, 2).map(({ account, block }) =>
         (account.plan?.name || label(account)) + " " + shortTime(block.end, now)).join(" · ");
     } else if (returns) {
@@ -995,6 +1082,9 @@ function shortForecastCard(name, display, accounts, now) {
         : "from " + shortTime(next.start, now);
       hint += (hint ? " · " : "") + "Possible interruption " + interval;
     }
+  } else if (outlook?.restricted) {
+    headline = "Limited availability";
+    hint = display.warning;
   } else if (outlook && !measured && !missing.length) {
     headline = "Too little recent usage";
     hint = "The forecast needs more activity";
@@ -1052,7 +1142,8 @@ function weeklyForecastCard(name, display, text) {
   const gap = capacity?.gaps[0];
   const count = balances.filter(row => row.available > 0).length;
   const status = !capacity ? "after reserves" : !count ? "No weekly quota available"
-    : gap ? "May run out " + date(gap.start) : "Enough for 7 days with resets";
+    : gap ? "May run out " + date(gap.start)
+    : display.outlook?.modelNames || display.outlook?.restricted ? "Model limits still apply" : "Enough for 7 days with resets";
   main.append(el("strong", usableLabel + " left"), el("span", status));
   const detail = count + " of " + balances.length + " accounts with quota left";
   card.append(main);
@@ -1485,9 +1576,10 @@ byId("providers").onkeydown = (e) => {
 
 function cardHeader({ account: a, state, light, upNext, blocked, count, quotaClass }, preferred, now) {
   const identity = el("div", undefined, "cardHead");
+  const limits = modelLimits(a, now);
   const meta = el("div", undefined, "cardMeta");
   meta.append(el("span", [a.provider, a.plan?.name, "Priority " + a.priority].filter(Boolean).join(" · "), "provider"));
-  if (preferred || upNext) {
+  if (!limits.length && (preferred || upNext)) {
     const badges = el("span", undefined, "routeBadges");
     if (preferred) badges.append(preferred);
     if (upNext) badges.append(routeBadge("Up next", "upNext", state));
@@ -1495,10 +1587,10 @@ function cardHeader({ account: a, state, light, upNext, blocked, count, quotaCla
   }
   identity.append(meta, el("b", label(a)));
   appendRefreshControls(identity, a, now);
-  if (upNext) return identity;
+  if (upNext && !limits.length) return identity;
 
   const routing = el("div", undefined, "routing");
-  routing.append(el("b", state, light));
+  routing.append(limits.length && !count ? el("b", "Model limits", "warn") : el("b", state, light));
   const active = Object.entries(a.active);
   if (active.length) {
     const names = (compact) => active.map(([model, n]) => {
@@ -1511,8 +1603,14 @@ function cardHeader({ account: a, state, light, upNext, blocked, count, quotaCla
   }
   if (blocked && count)
     routing.append(el("small", blocked + " for new requests", quotaClass || "warn"));
+  if (limits.length) routing.append(el("small", modelLimitText(limits), "warn"));
   identity.append(routing);
   return identity;
+}
+
+function modelLimitText(limits) {
+  return limits.map(l => modelLabel(l.model) + (l.daily ? " · Team daily limit" : "") +
+    " · retry " + date(l.retry, true)).join(" / ");
 }
 
 function statusLabel(route, now) {
@@ -1581,12 +1679,20 @@ function connectionCells(route, now) {
   const status = el("span", statusLabel(route, now), "connectionState " + light);
   if (state.startsWith("Weekly reserve")) status.className += " reserveHeld";
   status.title = state + (count && blocked ? " · " + blocked + " for new requests" : "");
+  const limits = modelLimits(a, now);
+  if (limits.length) {
+    const serving = count && Object.keys(a.active).some(model => !limits.some(l => l.model === model));
+    const reason = limits.every(l => l.daily) ? "Team daily limit" : "Model limit";
+    status.textContent = serving ? count + " active · model limit" : reason;
+    status.className = "connectionState blocked warn";
+    status.title = (count ? count + " active · " : "") + modelLimitText(limits);
+  }
   if (a.error) {
     status.title += " · " + quotaWarning(a, now);
     status.append(el("span", "!", "readError"));
   }
   return [identity, status, compactBalance(a, "five_hour", now), compactBalance(a, "weekly", now),
-    el("span", nextReset(a, now), "nextReset")];
+    el("span", limits.length ? "Retry " + shortTime(limits[0].retry, now) : nextReset(a, now), "nextReset")];
 }
 
 function drawConnections(routes, badges, plans, now) {
@@ -1602,7 +1708,7 @@ function drawConnections(routes, badges, plans, now) {
   for (const route of routes) {
     const id = route.account.id;
     const row = previous.get(id) || el("button");
-    row.className = "connectionRow" + (route.count ? " isServing" : "");
+    row.className = "connectionRow" + (route.count && !modelLimits(route.account, now).length ? " isServing" : "");
     row.dataset.id = id;
     row.setAttribute("aria-haspopup", "dialog");
     row.replaceChildren(...connectionCells(route, now));
@@ -1669,6 +1775,15 @@ function drawConnection(route, preferred, plan, now) {
     content.querySelectorAll("button, .routeBadge")[focused]?.focus({ preventScroll: true });
 }
 
+function workerWait(data, selected, now) {
+  const w = data.worker_pacing;
+  if (!["all", "claude"].includes(selected) || !w || w.mode !== "active" || !(w.waiting > 0) ||
+      !(w.observed_at * 1000 <= now && now < w.expires_at * 1000)) return "";
+  const check = w.next_check * 1000;
+  const when = check <= now ? "Check due" : "Next check " + (check - now > 86400000 ? date(check) : shortTime(check, now));
+  return w.waiting + (w.waiting === 1 ? " worker start waiting" : " worker starts waiting") + " · " + when;
+}
+
 function draw() {
   drawTabs();
   const refresh = byId("refresh");
@@ -1729,6 +1844,9 @@ function draw() {
     .map((r) => label(r.account) + " × " + r.count)
     .join(" · ");
   byId("inFlight").textContent = active + " active";
+  const waiting = byId("workerWait");
+  waiting.textContent = workerWait(snapshot, provider, now);
+  waiting.hidden = !waiting.textContent;
   byId("trafficButton").classList.toggle("busy", active > 0);
   byId("attempts").textContent = seconds > 0 ? Math.round(attempts * 60 / seconds) + " attempts/min" : "";
   byId("attempts").title = byId("throughput").textContent;
@@ -1810,7 +1928,7 @@ function coverageGaps(group, plan, axis) {
   if (axis.inline) {
     if (measured) summary = "5h forecast ends " + timeOfDay(horizon);
     else if (Date.parse(first?.start) <= now && Date.parse(first.end) < horizon)
-      summary = "5h limit until " + timeOfDay(first.end);
+      summary = (outlook.modelNames ? "Model retry " : "5h limit until ") + timeOfDay(first.end);
     else summary = outlook?.unknown ? "Incomplete 5h data" : "Weekly forecast only";
   }
   line.append(el("b", summary), bar);
@@ -1819,7 +1937,8 @@ function coverageGaps(group, plan, axis) {
   const weeklyFrom = measured ? horizon : now;
   function weeklyCoverage(start, stop, description) {
     if (outlook && !measured)
-      segment(bar, start, Math.min(horizon, stop), "unestimated", outlook.unknown ? "Incomplete 5h data" : "No recent pace");
+      segment(bar, start, Math.min(horizon, stop), "unestimated", outlook.modelNames || outlook.restricted
+        ? "Availability depends on the model" : outlook.unknown ? "Incomplete 5h data" : "No recent pace");
     segment(bar, Math.max(horizon || now, start), stop, "projected", description);
   }
   let from = weeklyFrom;
@@ -1870,6 +1989,8 @@ function coverageGaps(group, plan, axis) {
 // The server may not yet have a forecast, but a rejection still has an end.
 function timelineReset(a, plan, now) {
   if (!poolMember(a)) return {};
+  const [limit] = modelLimits(a, now);
+  if (limit) return { at: limit.retry, model: true, hold: true };
   const week = projectionReading(a, now, plan);
   const key = a.forecast?.pool_key;
   const win = plan?.windows[key];
@@ -1892,7 +2013,7 @@ function resetLabel(reset, now) {
   if (reset.missing) return reset.stale ? "5h stale" : "5h unknown";
   if (!reset.at) return "—";
   const day = localDay(new Date(reset.at)) === localDay(new Date(now)) ? "" : timelineDayName.format(reset.at) + " ";
-  return (reset.short ? "5h · " : "") + day + timeOfDay(reset.at);
+  return (reset.model ? "Retry " : reset.short ? "5h · " : "") + day + timeOfDay(reset.at);
 }
 
 function accountCoverage(a, plan, axis, nextReset) {
@@ -1916,6 +2037,7 @@ function accountCoverage(a, plan, axis, nextReset) {
   if (nextReset?.missing || nextReset?.hold) balance.className = "metric-warn";
   if (nextReset?.missing)
     balance.title = nextReset.stale ? "5h last measured " + date(a.five_hour.at) : "Missing 5h reading";
+  else if (nextReset?.model) balance.title = modelLimitText(modelLimits(a, now));
   else if (nextReset?.at)
     balance.title = (nextReset.short ? "5h" : "Weekly") + " reset " + date(nextReset.at);
   else if (sample) balance.title = (w === a.forecast?.pool_sample ? "Saved balance " : "Measured ") + date(w.at);
@@ -1948,6 +2070,8 @@ function accountCoverage(a, plan, axis, nextReset) {
       }
     }
   }
+  const limits = modelLimits(a, now);
+  if (limits.length) segment(bar, now, limits[0].retry, "shortGap", modelLimitText(limits));
   const block = plan?.short_term?.blocks?.[a.forecast?.pool_key] ??
     (nextReset?.hold && nextReset.short ? { start: a.five_hour.at, end: a.five_hour.reset, confirmed: true } : null);
   if (block) {
@@ -2002,7 +2126,7 @@ function coverageGroup(provider, accounts, now, plan, inline, day) {
     const n = plan.gaps.length;
     const temporary = plan.short_term?.gaps?.length;
     const uncertain = plan.short_term?.unknown;
-    const status = n ? "Weekly quota runs out " + (n === 1 ? "once" : n + " times") :
+    const status = plan.short_term?.modelNames || plan.short_term?.restricted ? "Model limits" : n ? "Weekly quota runs out " + (n === 1 ? "once" : n + " times") :
       temporary ? "5h limits interrupt service" : uncertain ? "Partial 5h forecast" : "Weekly quota lasts 7 days";
     name.append(el("span", status, n ? "metric-bad" : temporary || uncertain ? "metric-warn" : ""));
   }
@@ -2017,7 +2141,7 @@ function coverageGroup(provider, accounts, now, plan, inline, day) {
   }
   for (const a of accounts) group.append(accountCoverage(a, plan, axis));
   if (gaps?.childElementCount) {
-    if (plan.short_term?.gaps?.length)
+    if (plan.short_term?.gaps?.length && !plan.short_term.modelNames)
       group.append(el("small", "The weekly forecast assumes steady demand. A 5-hour limit can make the weekly quota last longer."));
     group.append(gaps);
   }
@@ -2167,7 +2291,8 @@ async function readDashboard(signal, workweekZone) {
       poolSnapshot,
       plan: a.provider === "claude" ? tier : undefined,
       hostRequests: f?.success > 0 || f?.failed > 0,
-      cooldowns: f?.cooldowns,
+      cooldowns: mergedCooldowns(f?.cooldowns, a.model_holds, now),
+      model_quotas: f?.model_quotas,
       requiresSignIn: f?.requires_sign_in,
       access_token_expires_at: f?.access_token_expires_at,
       next_refresh_after: f?.next_refresh_after,

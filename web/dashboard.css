@@ -250,6 +250,7 @@ a {
   .forecastCard .forecastHead :is(h3, .cardLink) { font-size: 11px; gap: 4px; }
 }
 .connectionsHead { margin: 16px 0 10px; flex-wrap: wrap; }
+#workerWait { color: var(--amber); font-size: 13px; font-weight: 550; font-variant-numeric: tabular-nums; }
 #trafficButton { gap: 16px; font-variant-numeric: tabular-nums; min-width: 0; padding: 0 4px; }
 #trafficButton:hover { color: var(--ink); }
 #trafficButton .live { flex: none; width: 8px; height: 8px; margin-right: -6px; }

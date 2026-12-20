@@ -80,6 +80,10 @@ func (h *usageHistory) retryEvidence(provider string, u usageRecord, at time.Tim
 		if ok && !at.After(last.completed) {
 			return ""
 		}
+		if u.policyRefusal() {
+			delete(h.failures, key)
+			return ""
+		}
 		if h.failures == nil {
 			h.failures = make(map[[32]byte]retryFailure)
 		}

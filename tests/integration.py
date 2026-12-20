@@ -1,5 +1,7 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
 Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.31 [--serve]
+Use --pacing for the isolated pre-selection HTTP pilot and marker checks.
+Use --pacing-claude to also run a Claude Code MCP worker against that host.
 Schema 14+ is detected automatically. Set QR_TEST_AFFINITY=1 for the local prototype.
 Set QR_MIGRATE_FROM to an older checkout to test a host upgrade at the first restart.
 The host and plugin use loopback upstreams. The plugin's manual double-click
@@ -57,6 +59,10 @@ class Provider(BaseHTTPRequestHandler):
     quota_entered = threading.Event()
     quota_release = threading.Event()
     leaked_reserve_header = threading.Event()
+    leaked_pacing_header = threading.Event()
+    daily_reset = 0
+    retry_after = 0
+    policy_refusal = False
 
     def log_message(self, *_):
         pass
@@ -126,6 +132,8 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(404)
         if "X-Override-Reserve" in self.headers:
             self.leaked_reserve_header.set()
+        if "X-Quota-Pacing" in self.headers:
+            self.leaked_pacing_header.set()
         token = self.headers.get("Authorization", "").removeprefix(
             "Bearer "
         ) or self.headers.get("x-api-key", "")
@@ -134,6 +142,17 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.hits.append(name)
+        if name == "team" and body["model"] == MODEL and self.daily_reset > time.time():
+            return self.reply(
+                json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "Daily limit"}}),
+                headers={
+                    "anthropic-ratelimit-unified-status": "rejected",
+                    "anthropic-ratelimit-unified-overage-disabled-reason": "team_daily_limit_reached",
+                    "anthropic-ratelimit-unified-reset": str(self.daily_reset),
+                    **({"Retry-After": str(self.retry_after)} if self.retry_after else {}),
+                },
+                status=429,
+            )
         quota_headers = {
             "anthropic-ratelimit-unified-5h-utilization": str(
                 self.five_hour_used[name] / 100
@@ -178,6 +197,23 @@ class Provider(BaseHTTPRequestHandler):
                 "cache_creation_input_tokens": 45,
             },
         }
+        if self.policy_refusal:
+            msg["content"] = []
+            msg["stop_reason"] = "refusal"
+            msg["stop_details"] = {"type": "refusal", "category": "reasoning_extraction"}
+            if not body.get("stream"):
+                return self.reply(json.dumps(msg))
+            details = msg.pop("stop_details")
+            delta = {"stop_reason": "refusal", "stop_details": details}
+            events = [
+                ("message_start", {"message": {**msg, "stop_reason": None}}),
+                ("message_delta", {"delta": delta, "usage": {"output_tokens": 0}}),
+                ("message_stop", {}),
+            ]
+            return self.reply("".join(
+                f"event: {event}\ndata: " + json.dumps({"type": event, **data}) + "\n\n"
+                for event, data in events
+            ), "text/event-stream")
         if body.get("stream"):
             self.entered.set()
             self.release.wait(15)
@@ -282,7 +318,7 @@ def capabilities(source):
     }, official
 
 
-def run(source, folder, serve):
+def run(source, folder, serve, pacing=False, claude=False):
     migrate_from = os.environ.get("QR_MIGRATE_FROM")
     expected, official = capabilities(source)
     initial, initial_official = capabilities(Path(migrate_from)) if migrate_from else (expected, official)
@@ -306,15 +342,18 @@ def run(source, folder, serve):
             checkout / "internal/runtime/executor" / ("claude_executor_" + s + ".go")
             for s in ("execute", "stream", "tokens")
         ]
-        build(
-            checkout,
-            {
-                p: [('baseURL = "https://api.anthropic.com"', 'baseURL = "' + base + '"')]
-                for p in paths
-            },
-            binary,
-            "./cmd/server",
-        )
+        overrides = {
+            p: [('baseURL = "https://api.anthropic.com"', 'baseURL = "' + base + '"')]
+            for p in paths
+        }
+        if pacing:
+            # Keep the original provider hold valid at the start of the 15s
+            # test burst. Production host jitter can itself exceed 15s.
+            overrides[checkout / "internal/runtime/executor/helps/claude_ratelimit.go"] = [
+                ("defaultClaudeRateLimitFuzzMinSeconds = 1", "defaultClaudeRateLimitFuzzMinSeconds = 5"),
+                ("defaultClaudeRateLimitFuzzMaxSeconds = 30", "defaultClaudeRateLimitFuzzMaxSeconds = 5"),
+            ]
+        build(checkout, overrides, binary, "./cmd/server")
         return binary
 
     host = build_host(source, "fixture-host")
@@ -409,6 +448,12 @@ def run(source, folder, serve):
         },
     }
     config = folder / "config.yaml"
+    if pacing:
+        assert official and not migrate_from
+        cfg["plugins"]["configs"][PLUGIN].update(
+            pacing_retry_after=True, pacing_long_retry_after=True,
+            pacing_clients=[client_scope], accounts={},
+        )
     config.write_text(json.dumps(cfg))
     log = (folder / "host.log").open("a")
 
@@ -450,7 +495,7 @@ def run(source, folder, serve):
         return {r["id"]: r for r in overview()["accounts"]}
 
     def message(
-        stream=False, model=MODEL, session=None, *, claude_session=None, token=client, opt_in=None
+        stream=False, model=MODEL, session=None, *, claude_session=None, token=client, opt_in=None, marker=None
     ):
         headers = (
             {"X-Claude-Code-Session-Id": claude_session}
@@ -459,6 +504,8 @@ def run(source, folder, serve):
         )
         if opt_in:
             headers["X-Override-Reserve"] = opt_in
+        if marker:
+            headers["X-Quota-Pacing"] = marker
         return api(
             "/v1/messages",
             "POST",
@@ -563,6 +610,161 @@ def run(source, folder, serve):
     p = start(initial_host)
     try:
         eventually(lambda: overview()["accounts"] == [])
+        if pacing:
+            add_accounts(["team"])
+            eventually(lambda: MODEL in status()["team.json"]["models"])
+            Provider.release.set()
+            Provider.quota_release.set()
+            for _ in range(2):
+                assert b"team" in message(marker="worker", claude_session=SESSION)
+            assert_five_hour("team.json", 55, "passive")
+            Provider.daily_reset = int(time.time()) + 25
+
+            def refusal(**options):
+                try:
+                    message(**options)
+                except HTTPError as error:
+                    with error:
+                        assert error.code == 429
+                        return json.load(error), error.headers.get("Retry-After")
+                raise AssertionError("Expected HTTP 429")
+
+            def daily_deadline():
+                # Wait until the inventory scan includes the fixture host's 5s jitter.
+                team = status()["team.json"]
+                if not team["unavailable"] or not team.get("model_holds"):
+                    return None
+                hold = team["model_holds"][0]
+                reason = "model" if Provider.retry_after else "team_daily"
+                assert hold["model"] == MODEL and hold["reason"] == reason, hold
+                retry = datetime.fromisoformat(hold["retry_at"]).timestamp()
+                return retry if retry > provider_deadline else None
+
+            provider_deadline = Provider.daily_reset
+            refusal(marker="worker")
+            retry = eventually(daily_deadline)
+            assert status()["team.json"]["five_hour"]["used"] == 55
+            time.sleep(max(0, retry - time.time() - 15))
+            hits = Provider.hits.copy()
+
+            def blocked_client(index):
+                body, delay = refusal(marker="worker", stream=bool(index % 2))
+                assert body["error"]["type"] == "rate_limit_error"
+                assert body["error"]["message"].startswith("No account can serve"), body
+                assert 1 <= int(delay) <= 15
+                assert time.time() + int(delay) >= retry
+                return time.time() + int(delay)
+
+            with concurrent.futures.ThreadPoolExecutor(15) as pool:
+                again = max(pool.map(blocked_client, range(15)))
+            assert Provider.hits == hits
+
+            def hint_outcomes():
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    return dict(db.execute(
+                        "SELECT detail, sum(events) FROM routing_5m WHERE account='' AND "
+                        "(kind='pacing_hint' OR (kind='request_outcome' AND detail='pacing_429')) GROUP BY detail"
+                    ))
+
+            # The host can independently cool down a whole credential. A
+            # different model must never see our synthetic rejection.
+            for options in (
+                {}, {"marker": "worker", "token": other_client},
+                {"marker": "worker", "opt_in": "true"}, {"marker": "worker", "model": SONNET},
+            ):
+                try:
+                    message(**options)
+                except HTTPError as error:
+                    with error:
+                        assert error.code == 429
+                        assert b"No account can serve" not in error.read()
+            time.sleep(max(0, again - time.time()))
+            hits = Provider.hits.copy()
+            with concurrent.futures.ThreadPoolExecutor(15) as pool:
+                replies = list(pool.map(lambda i: message(marker="worker", stream=bool(i % 2)), range(15)))
+                assert all(b"team" in response for response in replies)
+            assert Provider.hits == hits + ["team"] * 15
+
+            if claude:
+                from claude_retry_after import mcp_run
+
+                # The provider's Retry-After outlasts the daily window.
+                Provider.daily_reset = int(time.time()) + 30
+                Provider.retry_after = 85
+                provider_deadline = time.time() + Provider.retry_after + 3
+                refusal(marker="worker")
+                retry = eventually(daily_deadline)
+                Provider.retry_after = 0
+                hits = Provider.hits.copy()
+                started = time.time()
+                assert retry - started > 60
+                with tempfile.TemporaryDirectory() as home:
+                    assert mcp_run(Path(home), url, 21_600_000, 10, 160, worker_key=client)
+                assert time.time() >= retry and Provider.hits == hits + ["team"]
+                eventually(lambda: hint_outcomes().get("confirmed") == 16)
+                print(f"PASS: Claude Code resumed through the plugin after {time.time() - started:.1f}s, "
+                      f"host deadline +{retry - started:.1f}s.", flush=True)
+
+            # Ask for the deadline, without sleeping nearly five hours.
+            Provider.daily_reset = int(time.time()) + 17_960
+            provider_deadline = Provider.daily_reset
+            refusal(marker="worker")
+            retry = eventually(daily_deadline)
+            hits = Provider.hits.copy()
+            sent = time.time()
+            body, delay = refusal(marker="worker-long", stream=True)
+            received = time.time()
+            assert body["error"]["type"] == "rate_limit_error"
+            assert body["error"]["message"].startswith("No account can serve"), body
+            assert 30 < int(delay) <= 18_000
+            assert sent + int(delay) < retry + 1 and received + int(delay) >= retry
+            assert Provider.hits == hits
+            # A short-only worker may get the host's own cooldown response.
+            body, _ = refusal(marker="worker")
+            assert not body["error"]["message"].startswith("No account can serve"), body
+            add_accounts(["personal"])
+            eventually(lambda: MODEL in status()["personal.json"]["models"])
+            assert status()["team.json"]["model_holds"]
+            hits = Provider.hits.copy()
+            assert b"personal" in message(marker="worker-long")
+            assert Provider.hits == hits + ["personal"]
+            # A refusal in a successful HTTP stream is terminal. Even with
+            # another eligible account there must be just one upstream call.
+            Provider.samples["backup"] = 20
+            Provider.five_hour_used["backup"] = 5
+            add_accounts(["backup"])
+            eventually(lambda: MODEL in status()["backup.json"]["models"])
+            Provider.policy_refusal = True
+            for stream in (True, False):
+                attempts = len(Provider.hits)
+                try:
+                    response = message(marker="worker-long", stream=stream)
+                    assert stream and b"refusal" in response
+                except HTTPError as error:
+                    with error:
+                        assert error.code == 400
+                        assert "Retry-After" not in error.headers
+                        response = error.read()
+                assert b"reasoning_extraction" in response
+                assert len(Provider.hits) == attempts + 1
+                assert not status()[Provider.hits[-1] + ".json"].get("model_holds")
+            count = 17 if claude else 16
+            eventually(lambda: hint_outcomes() == {"generated": count, "confirmed": count, "pacing_429": count})
+
+            def policy_refusals():
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    return db.execute(
+                        "SELECT sum(events) FROM routing_5m WHERE kind='failure' AND detail='policy_refusal'"
+                    ).fetchone()[0]
+
+            eventually(lambda: policy_refusals() == 2)
+            with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                assert db.execute(
+                    "SELECT sum(requests) FROM cache_resumptions_5m WHERE gap='under_5m'"
+                ).fetchone()[0] == 1
+            assert not Provider.leaked_pacing_header.is_set()
+            print("PASS: 15/15 worker retries, long deadline, free alternative, no replay or switch on either policy refusal.")
+            return
         if outcomes and not migrate_from:
             # One reserved account, no fallback. Test the final HTTP response,
             # including a stream rejected before the first event is written.
@@ -1337,7 +1539,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("source", type=Path)
     cli.add_argument("--serve", action="store_true")
+    cli.add_argument("--pacing", action="store_true")
+    cli.add_argument("--pacing-claude", action="store_true")
     args = cli.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with tempfile.TemporaryDirectory(prefix="weekly-quota-test-") as work:
-        run(args.source.resolve(), Path(work), args.serve)
+        run(args.source.resolve(), Path(work), args.serve, args.pacing or args.pacing_claude, args.pacing_claude)

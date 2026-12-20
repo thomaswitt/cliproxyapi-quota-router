@@ -1,12 +1,46 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
 	"testing"
 	"time"
 )
+
+func TestClaudePolicyRefusalIsNotRetryEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	var h usageHistory
+	for _, tc := range []struct {
+		status     int
+		body, want string
+	}{
+		{400, "claude refusal (reasoning_extraction): private explanation", "policy_refusal"},
+		{400, "claude refusal (reasoning_extraction)", "policy_refusal"},
+		{400, "unrelated text quoting claude refusal (reasoning_extraction)", "other_client"},
+		{429, "claude refusal (reasoning_extraction)", "rate_limit"},
+	} {
+		var u usageRecord
+		raw := fmt.Sprintf(`{"Generate":true,"Failed":true,"Failure":{"StatusCode":%d,"Body":%q}}`, tc.status, tc.body)
+		if err := json.Unmarshal([]byte(raw), &u); err != nil {
+			t.Fatal(err)
+		}
+		if got := u.event().ErrorClass; got != tc.want {
+			t.Fatal(got)
+		}
+		if wire, err := json.Marshal(u); err != nil || bytes.Contains(wire, []byte(tc.body)) {
+			t.Fatal("retained error content")
+		}
+		if tc.want == "policy_refusal" {
+			u.TraceID, u.RequestID, u.Model, u.RequestedAt = "trace", "request", holdModel, now
+			h.retryEvidence("claude", u, now)
+			if len(h.failures) > 0 {
+				t.Fatal("recorded a refusal as retry evidence")
+			}
+		}
+	}
+}
 
 func TestUsageRPCFiltersAndCountsProviderAttempts(t *testing.T) {
 	r := newRouter()

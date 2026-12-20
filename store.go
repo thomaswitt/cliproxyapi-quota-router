@@ -20,7 +20,10 @@ type quotaPoint struct {
 	Used            float64
 }
 
-type historyStore struct{ db *sql.DB }
+type historyStore struct {
+	db      *sql.DB
+	resumes resumeCache
+}
 
 // Pre-create the database privately so SQLite's WAL and shared memory inherit
 // its permissions. Never change the permissions of an existing configured file.
@@ -83,7 +86,7 @@ func openHistory(path string) (*historyStore, error) {
 		db.Close()
 		return nil, err
 	}
-	return &historyStore{db}, nil
+	return &historyStore{db: db}, nil
 }
 
 func initHistorySchema(db *sql.DB) error {
@@ -105,6 +108,9 @@ func initHistorySchema(db *sql.DB) error {
 		return err
 	}
 	if err := migrateUsage(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(pacingSchema); err != nil {
 		return err
 	}
 	var hasGapEnd bool
@@ -172,6 +178,11 @@ func (s *historyStore) saveSnapshot(points []quotaPoint, states map[stateKey]quo
 		return err
 	}
 	before := now.Add(-storeRetention)
+	for _, table := range []string{"pacing_5m", "worker_pacing_5m"} {
+		if _, err := tx.Exec("DELETE FROM "+table+" WHERE bucket < ?", historyBucket(before)); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec("DELETE FROM quota_history WHERE bucket <= ? AND observed_ns < ?", historyBucket(before), before.UnixNano()); err != nil {
 		return err
 	}
@@ -215,4 +226,7 @@ func (s *historyStore) load(since time.Time) ([]quotaPoint, error) {
 	return points, rows.Err()
 }
 
-func (s *historyStore) close() error { return s.db.Close() }
+func (s *historyStore) close() error {
+	s.resumes = resumeCache{}
+	return s.db.Close()
+}

@@ -94,6 +94,13 @@ func (r *router) applySettings(s settings) {
 	r.starting = s.Enabled && !r.config.Enabled
 	r.notifyQuotaWaiters()
 	r.reconfigureGrants(s)
+	if !s.saveBindings() || !s.PacingObserve {
+		r.pacing = pacingMonitor{}
+	} else if pathChanged || !r.config.saveBindings() || !r.config.PacingObserve {
+		// The coordinator publishes rolling totals. A restart or a period
+		// with recording disabled must not backfill unobserved work.
+		r.pacing = pacingMonitor{since: now}
+	}
 	r.config = s
 	for id, o := range r.readings {
 		o.advanceNearReserve(s.Accounts[id], now)
@@ -245,6 +252,8 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 	var nextPrune time.Time
 	var nextForecast time.Time
 	var nextCalibration time.Time
+	pacing := newPacingWriter(path)
+	defer pacing.clear()
 	for {
 		stopping := ctx.Err() != nil
 		if err := r.flushBindings(store, true); err != nil {
@@ -323,6 +332,9 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 				r.mu.Unlock()
 			}
 			nextCalibration = now.Truncate(15 * time.Minute).Add(15 * time.Minute)
+		}
+		if !stopping {
+			pacing.sample(r, store, time.Now())
 		}
 		r.mu.Lock()
 		if usage != nil {

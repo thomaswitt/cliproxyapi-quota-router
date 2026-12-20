@@ -62,7 +62,7 @@ func weeklyHoldUntil(a row, now time.Time) time.Time {
 func (o *fiveHourOutlook) withoutPlan(rows []row) {
 	start, until := o.At, o.At.Add(fiveHours)
 	for _, a := range rows {
-		end := weeklyHoldUntil(a, o.At)
+		end := a.retryWithGrace(weeklyHoldUntil(a, o.At), o.At)
 		if b, ok := o.Blocks[a.Forecast.PoolKey]; ok && b.End.After(end) {
 			if b.Start.After(start) {
 				start = b.Start
@@ -110,11 +110,11 @@ func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOu
 		if a.Forecast.FiveHourPoolRate != 0 {
 			pooled = a.Forecast.FiveHourPoolRate
 		}
-		weekly := weeklyHoldUntil(a, now)
+		weekly := a.retryWithGrace(weeklyHoldUntil(a, now), now)
 		h := a.FiveHour
 		if confirmedFiveHour(h, now) {
-			if h.Reset.After(weekly) {
-				o.Blocks[key] = fiveHourBlock{interruption{now, h.Reset}, true}
+			if retry := a.retryWithGrace(h.Reset, now); retry.After(weekly) {
+				o.Blocks[key] = fiveHourBlock{interruption{now, retry}, true}
 			}
 			continue
 		}
@@ -146,6 +146,9 @@ func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOu
 		s := &members[i]
 		s.capacityMember = m
 		s.weeklyHold = a.WeeklyBlockedUntil
+		if reset := weeklyHoldUntil(a, now); a.retryWithGrace(reset, now).After(reset) {
+			s.weeklyHold = a.NextRetry
+		}
 		if !s.weeklyHold.Before(end) || (m.left <= 0 && (!m.reset.Before(end) || m.limit <= 0)) {
 			continue
 		}
@@ -202,6 +205,7 @@ func (o *fiveHourOutlook) applyShortBalance(m *shortMember, a row, pooled float6
 		m.fiveReset = h.Reset
 	}
 	if confirmedFiveHour(h, o.At) {
+		m.fiveReset = a.retryWithGrace(h.Reset, o.At)
 		return false
 	}
 	coverage := fiveHourCoverage(a.observation, o.At)

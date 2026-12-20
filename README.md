@@ -92,9 +92,11 @@ Under **Connections → Reserve access**, select **Claude**, the duration and th
 
 Any caller sharing the key can request the grant. Use separate keys for isolation. [Grant limits and revocation](TECHNICAL-BACKGROUND.md#reserve-access-for-individual-requests)
 
-### Let unattended workers wait for quota
+### Resume work automatically after a quota error
 
-**Requires a build with worker pacing.** The v0.7.0 download above predates this feature. In a compatible build, add these settings under `weekly-quota-router` and reload.
+**Off by default. Requires a build with worker pacing.** The v0.7.0 release predates this feature. When all accounts for the requested model are blocked and the router can confirm the earliest retry time, it sends HTTP 429 with `Retry-After`. Claude Code waits and retries the same request. This works independently of limits on starting new workers.
+
+**1. Enable the proxy.** Under `plugins.configs.weekly-quota-router`, add the following settings using the [caller scope](#optional-claude-code-headers) above. Save the config and let CLIProxyAPI reload it.
 
 ```yaml
 pacing_clients: ["<caller scope>"]
@@ -102,13 +104,28 @@ pacing_retry_after: true
 pacing_long_retry_after: true
 ```
 
-For short waits only, omit `pacing_long_retry_after` and use `X-Quota-Pacing: worker` (up to 30 seconds). For waits of up to five hours plus host cooldown, set the following on the selected worker only.
+**2. Enable Claude Code.** For your own sessions in one repository, merge these keys into `env` in the main checkout’s `.claude/settings.local.json`. Keep that file out of Git. This also covers linked worktrees and interactive chats in the project. No shared `.env` changes are needed.
 
-```dotenv
-CLAUDE_CODE_RETRY_WATCHDOG=1
-CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=21600000
-CLAUDE_CODE_MAX_RETRIES=10
-ANTHROPIC_CUSTOM_HEADERS="X-Quota-Pacing: worker-long"
+```json
+{
+  "env": {
+    "CLAUDE_CODE_RETRY_WATCHDOG": "1",
+    "CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS": "21600000",
+    "CLAUDE_CODE_MAX_RETRIES": "10",
+    "ANTHROPIC_CUSTOM_HEADERS": "X-Quota-Pacing: worker-long"
+  }
+}
 ```
+
+The proxy can suggest up to five hours plus one minute. Claude has six hours per request, including retry delays. It may retry slightly after the reset. Keep the process running. A finished job needs a manual restart. A long wait can outlast the prompt cache. For [selected workers only](docs/claude-pacing-plan.md#long-waits-for-one-worker-group), set the variables at launch instead.
+
+**3. Verify.** With history enabled at the default path, check the proxy after about 30 seconds.
+
+```sh
+jq -e '.expires_at > now and .hints_enabled and .max_retry_after_seconds == 18060' \
+  "$HOME/.local/share/cliproxyapi/weekly-quota-router/pacing.json"
+```
+
+`true` confirms the proxy setting. **Statistics → Routing → Claude worker starts** shows actual retry responses. To stop new hints, set `pacing_retry_after: false`. Restore your previous Claude settings to stop extended retries.
 
 [Worker setup and rollout](docs/claude-pacing-plan.md#long-waits-for-one-worker-group) · [Technical background](TECHNICAL-BACKGROUND.md) · [License](LICENSE)
