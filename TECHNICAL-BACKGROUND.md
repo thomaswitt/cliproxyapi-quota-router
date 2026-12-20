@@ -177,7 +177,9 @@ Filters use the last monitored account and the requested model. Separate client 
 
 **Request recovery and quota coverage** counts successful responses after waiting for a quota check, successful fallbacks after waiting and successful retries by the last provider error. A retry requires distinct executions on one proxy trace with the same provider, model and session field, with the retry starting within a minute of failure. Only the aggregate error class is retained. A client starting another request cannot be matched. Waits and retries can overlap.
 
-Five-hour coverage is sampled before each generation attempt and separates current readings, explicit absence and missing or stale data. For accounts with a weekly reserve the report also groups readings by age. Coverage and waits use the requested model. Retry statistics use the response model where available, so aliases can affect model filters.
+**Statistics → Routing → 5-hour quota checks** counts the evidence available before each account attempt. A single client request may try several accounts. A reading becomes outdated after five minutes or at reset, whichever comes first. **No window** means the provider explicitly reported none. **Missing field** means the full response omitted it. **Invalid** means the window could not be interpreted. **Unknown** includes older records without this distinction. Missing or invalid fields cannot erase a confirmed block. Its reset remains effective even after its percentage becomes outdated.
+
+Claude account availability requires a current five-hour reading as well as a usable weekly balance. A weekly balance on its own counts as unknown for availability and still contributes to weekly projections. Historical status records predating this distinction keep their original interpretation. For accounts with a weekly reserve the report also groups readings by age. Coverage and waits use the requested model. Retry statistics use the response model where available, so aliases can affect model filters.
 
 ### Usage and API cost
 

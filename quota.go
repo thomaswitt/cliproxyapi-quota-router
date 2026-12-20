@@ -21,6 +21,7 @@ const sampleTTL = 5 * time.Minute
 
 var noWindow = errors.New("No weekly quota window")
 var invalidQuota = errors.New("Invalid quota reading")
+var expiredFiveHour = errors.New("Expired five-hour quota window")
 var quotaUnreachable = errors.New("Quota service is unreachable")
 
 type temporaryQuotaError struct {
@@ -75,15 +76,19 @@ func measuredSession(s *sample) *sessionSample {
 }
 
 type quotaWindows struct {
-	Plan             *quotaPlan
-	Weekly           *sample
-	FiveHour         *sessionSample
-	FiveHourAbsentAt time.Time // Only a full quota response can establish absence.
+	Plan              *quotaPlan
+	Weekly            *sample
+	FiveHour          *sessionSample
+	FiveHourAbsentAt  time.Time // Only a full quota response can establish absence.
+	FiveHourInvalidAt time.Time
+	FiveHourMissingAt time.Time
+	FiveHourStaleAt   time.Time
 }
 
 func parseQuota(provider string, raw []byte, now time.Time) (*quotaWindows, error) {
 	var weekly, session *sample
 	var weeklyErr, sessionErr error
+	var omitted bool
 	switch provider {
 	case "claude":
 		// Decode windows separately: an invalid optional window must not hide a valid sibling.
@@ -96,9 +101,7 @@ func parseQuota(provider string, raw []byte, now time.Time) (*quotaWindows, erro
 		}
 		weekly, weeklyErr = claudeQuotaWindow(payload.Weekly, week, now)
 		session, sessionErr = claudeQuotaWindow(payload.Session, fiveHours, now)
-		if len(payload.Session) == 0 && weeklyErr != nil {
-			sessionErr = invalidQuota // an incomplete response cannot clear a known window
-		}
+		omitted = len(payload.Session) == 0
 	case "codex":
 		var payload struct {
 			Rate *struct {
@@ -118,11 +121,21 @@ func parseQuota(provider string, raw []byte, now time.Time) (*quotaWindows, erro
 		slots := []json.RawMessage{payload.Rate.Primary, payload.Rate.Secondary}
 		weekly, weeklyErr = codexQuotaWindow(slots, week, now)
 		session, sessionErr = codexQuotaWindow(slots, fiveHours, now)
+		// Codex can put either duration in either slot. Two reported non-5h
+		// slots or an explicit null establish absence; a lone weekly slot cannot.
+		omitted = (len(slots[0]) == 0 || len(slots[1]) == 0) && string(slots[0]) != "null" && string(slots[1]) != "null"
 	default:
 		return nil, noWindow
 	}
 	windows := &quotaWindows{Weekly: weekly, FiveHour: measuredSession(session)}
-	if errors.Is(sessionErr, noWindow) {
+	switch {
+	case errors.Is(sessionErr, invalidQuota):
+		windows.FiveHourInvalidAt = now.UTC()
+	case errors.Is(sessionErr, expiredFiveHour):
+		windows.FiveHourStaleAt = now.UTC()
+	case omitted && weeklyErr == nil:
+		windows.FiveHourMissingAt = now.UTC()
+	case !omitted && errors.Is(sessionErr, noWindow):
 		windows.FiveHourAbsentAt = now.UTC()
 	}
 	return windows, weeklyErr
@@ -183,7 +196,7 @@ func manualWindow(used *float64, reset time.Time, length time.Duration, now time
 	}
 	reset = reset.UTC().Truncate(time.Second)
 	if length == fiveHours && !reset.After(now) {
-		return nil, noWindow
+		return nil, expiredFiveHour
 	}
 	if !reset.After(now) || reset.After(now.Add(length+time.Minute)) {
 		return nil, invalidQuota

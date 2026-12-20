@@ -147,7 +147,7 @@ func TestManualFiveHourWindows(t *testing.T) {
 	}{
 		{"both Claude windows", "claude", `{"five_hour":{"utilization":100,"resets_at":"2026-12-08T09:00:00Z"},"seven_day":{"utilization":26,"resets_at":"2026-12-10T00:00:00Z"}}`, 100, 26, false, nil},
 		{"Claude without a session limit", "claude", `{"five_hour":null,"seven_day":{"utilization":26,"resets_at":"2026-12-10T00:00:00Z"}}`, -1, 26, true, nil},
-		{"expired Claude session", "claude", `{"five_hour":{"utilization":100,"resets_at":"2026-12-08T07:00:00Z"}}`, -1, -1, true, noWindow},
+		{"expired Claude session", "claude", `{"five_hour":{"utilization":100,"resets_at":"2026-12-08T07:00:00Z"}}`, -1, -1, false, noWindow},
 		{"invalid weekly cannot hide session", "claude", `{"five_hour":{"utilization":0,"resets_at":"2026-12-08T09:00:00Z"},"seven_day":{"utilization":"bad"}}`, 0, -1, false, invalidQuota},
 		{"invalid session cannot hide weekly", "claude", `{"five_hour":{"utilization":"bad"},"seven_day":{"utilization":5,"resets_at":"2026-12-10T00:00:00Z"}}`, -1, 5, false, nil},
 		{"incomplete response cannot clear session", "claude", `{}`, -1, -1, false, noWindow},
@@ -166,6 +166,51 @@ func TestManualFiveHourWindows(t *testing.T) {
 			}
 			if tc.fiveHour < 0 && got.FiveHour != nil || tc.fiveHour >= 0 && (got.FiveHour == nil || got.FiveHour.Used == nil || *got.FiveHour.Used != tc.fiveHour || !got.FiveHour.At.Equal(now)) {
 				t.Fatalf("fiveHour=%+v want used=%v", got.FiveHour, tc.fiveHour)
+			}
+		})
+	}
+}
+
+func TestFullQuotaFiveHourDiagnostics(t *testing.T) {
+	now := time.Date(2026, 12, 8, 7, 0, 0, 0, time.UTC)
+	const claudeWeek = `"seven_day":{"utilization":12,"resets_at":"2026-12-10T00:00:00Z"}`
+	const codexWeek = `"primary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_after_seconds":1000}`
+	for _, tc := range []struct{ provider, raw, detail string }{
+		{"claude", `{` + claudeWeek + `}`, "missing"},
+		{"claude", `{` + claudeWeek + `,"five_hour":null}`, "absent"},
+		{"claude", `{` + claudeWeek + `,"five_hour":{"utilization":"bad"}}`, "invalid"},
+		{"claude", `{` + claudeWeek + `,"five_hour":{"utilization":50,"resets_at":"2026-12-08T07:00:00Z"}}`, "stale"},
+		{"codex", `{"rate_limit":{` + codexWeek + `}}`, "missing"},
+		{"codex", `{"rate_limit":{` + codexWeek + `,"secondary_window":null}}`, "absent"},
+		{"codex", `{"rate_limit":{` + codexWeek + `,"secondary_window":{"limit_window_seconds":18000,"used_percent":"bad"}}}`, "invalid"},
+		{"codex", `{"rate_limit":{` + codexWeek + `,"secondary_window":{"limit_window_seconds":18000,"used_percent":0,"reset_after_seconds":0}}}`, "stale"},
+	} {
+		t.Run(tc.provider+"/"+tc.detail, func(t *testing.T) {
+			w, err := parseQuota(tc.provider, []byte(tc.raw), now)
+			if err != nil || w.Weekly == nil || w.Weekly.Used != 12 {
+				t.Fatalf("weekly reading lost: %+v, %v", w, err)
+			}
+			var o observation
+			applyQuotaWindows(&o, *w, "automatic")
+			if got := fiveHourReading(o, now); got != tc.detail {
+				t.Fatalf("got %s, want %s: %+v", got, tc.detail, o)
+			}
+			if tc.detail != "absent" && fiveHourCoverage(o, now) != "unknown" {
+				t.Fatalf("diagnostic became a usable balance: %+v", o)
+			}
+			for _, prior := range []*sessionSample{
+				{At: now.Add(-time.Minute), Reset: now.Add(time.Hour), Used: ptr(99)},
+				{At: now.Add(-time.Hour), Reset: now.Add(time.Hour), Used: ptr(100)},
+				{At: now.Add(-time.Hour), Reset: now.Add(time.Hour), Rejected: true},
+			} {
+				o := observation{FiveHour: prior, FiveHourSource: "passive"}
+				applyQuotaWindows(&o, *w, "automatic")
+				if o.FiveHour != prior || o.FiveHourSource != "passive" || !o.FiveHourAbsentAt.IsZero() {
+					t.Fatalf("lost unexpired window: %+v", o)
+				}
+				if !confirmedFiveHour(prior, now) && fiveHourReading(o, now) != "measured" {
+					t.Fatalf("diagnostic masked a fresh measurement: %+v", o)
+				}
 			}
 		})
 	}

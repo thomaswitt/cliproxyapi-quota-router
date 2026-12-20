@@ -102,7 +102,7 @@ func readQuotaSummary(ctx context.Context, tx *sql.Tx, labels map[string]string,
 			return nil, err
 		}
 		switch status {
-		case "available", "weekly", "five_hour", "reserve", "disabled", "unavailable", "unknown":
+		case "available", "weekly_only", "weekly", "five_hour", "reserve", "disabled", "unavailable", "unknown":
 		default:
 			continue
 		}
@@ -124,7 +124,12 @@ func readQuotaSummary(ctx context.Context, tx *sql.Tx, labels map[string]string,
 			prev = key
 		}
 		q := &out[len(out)-1]
-		q.Seconds[status] += until - from
+		if status == "weekly_only" {
+			// A missing short-term reading does not invalidate weekly reset data.
+			q.Seconds["unknown"] += until - from
+		} else {
+			q.Seconds[status] += until - from
+		}
 		if status == "disabled" || status == "unknown" {
 			continue
 		}

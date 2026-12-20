@@ -332,7 +332,7 @@ test("Team daily rejection overrides the projected 5h gap while keeping both bal
   assert.match(card.children.at(-1).textContent, /Opus 5.5, Sonnet 5.5 · team daily limit, retry 00:09 tomorrow/);
   assert.equal(display.outlook.gaps[0].end, iso(22, 50, 5));
   const cells = ui.connectionCells(ui.routeOrder([team], now)[0], now);
-  assert.equal(cells[1].textContent, "Daily limit");
+  assert.equal(cells[1].textContent, "1 active · Daily limit");
   assert.equal(cells[4].textContent, "Retry 00:09 tomorrow");
   assert.equal(ui.timelineReset(team, undefined, now).at, Date.parse(iso(24, 9, 5)));
   assert.equal(ui.modelLimits(max, now).length, 0);
@@ -462,7 +462,7 @@ test("connection rows show status and reset times without losing identity when t
   ];
   const render = () => Array.from(ui.routeOrder(accounts, now), r => ui.connectionCells(r, now));
   const rows = render();
-  assert.deepEqual(rows.map(r => r[1].textContent), ["2 active", "Available", "Next for Codex", "5h limit", "Disabled"]);
+  assert.deepEqual(rows.map(r => r[1].textContent), ["2 active", "5h unknown", "Next for Codex", "5h limit", "Disabled"]);
   assert.equal(rows[0][1].title, "2 active requests");
   assert.equal(rows[1][1].title, "First backup for Claude");
   assert.equal(rows[2][1].title, "Up next for Codex");
@@ -472,6 +472,74 @@ test("connection rows show status and reset times without losing identity when t
   const names = new Map(render().map(r => [r[0].children[1].textContent, r[1].textContent]));
   assert.equal(names.get("one@team.test"), "Next for Claude");
   assert.equal(names.get("two@team.test"), "1 active");
+});
+
+test("the overnight 1% reading shows elapsed time and cannot support an idle availability claim or an ETA", () => {
+  const at = "2026-12-20T02:23:14Z", now = Date.parse("2026-12-20T02:58:21Z");
+  const reset = "2026-12-20T04:30:00Z";
+  const a = connection("spare", 1, {
+    five_hour: { at, reset, used: 99 }, five_hour_fresh: true,
+    five_hour_estimate: { at, reset, rate: 10, limit_at: "2026-12-20T03:02:00Z" },
+    forecast: { rank: 2, pool_key: "spare" },
+  });
+  const settings = { routing_supported: true, claude_routing: true };
+  const route = () => ui.routeOrder([a], now, settings)[0];
+  const cells = () => ui.connectionCells(route(), now);
+  assert.equal(cells()[1].textContent, "5h unknown");
+  assert.equal(cells()[2].children[0].textContent, "1% · 35m ago");
+  assert.match(cells()[2]["aria-label"], /Last known · 1% left.*35m ago/);
+  const modal = ui.quotaWindow(a, "five_hour", now, 60);
+  assert.equal(modal.children[0].children[1].textContent, "Last known · 1% left · 35m ago");
+  assert.equal(modal.children.length, 2);
+  assert.equal(ui.accountRisk(a, null, now), undefined);
+  assert.equal(ui.sessionOrder([route()], "opus", now).eligible[0], a);
+  a.active = { opus: 3 };
+  assert.equal(cells()[1].textContent, "3 active");
+  a.five_hour.rejected = true;
+  assert.equal(cells()[1].textContent, "3 active · 5h limit");
+  assert.equal(cells()[2].children[1].textContent, "0%");
+  assert.equal(ui.quotaWindow(a, "five_hour", now, 60).children[0].children[1].textContent, "Limit reached");
+  assert.match(ui.cardHeader(route(), null, now).children.at(-1).children.at(-1).textContent, /5-hour limit reached.*for new requests/);
+  a.active = {};
+  assert.equal(cells()[1].textContent, "5h limit");
+});
+
+test("5h data expires at five minutes, including explicit no-window checks and their forecasts", () => {
+  const settings = { routing_supported: true, claude_routing: true };
+  const a = connection("member", 1, { five_hour_absent_at: at });
+  const atTTL = now + 300_000;
+  const cells = when => ui.connectionCells(ui.routeOrder([a], when, settings)[0], when);
+  const pool = { accounts: 1, short_term: { at: new Date(now + 120_000).toISOString(), rate: 5 } };
+  assert.equal(cells(atTTL - 1)[1].textContent, "No 5h window");
+  assert.equal(cells(atTTL - 1)[2].textContent, "Not reported");
+  assert.equal(ui.currentOutlook(pool, [a], atTTL - 1), pool.short_term);
+  assert.equal(cells(atTTL)[1].textContent, "5h unknown");
+  assert.equal(cells(atTTL)[2].textContent, "Last check 5m ago");
+  assert.equal(ui.currentOutlook(pool, [a], atTTL), undefined);
+  delete a.five_hour_absent_at;
+  a.five_hour = { at, reset, used: 16 };
+  a.five_hour_invalid_at = new Date(now + 60_000).toISOString();
+  assert.equal(cells(atTTL - 1)[1].textContent, "Available");
+  assert.equal(cells(atTTL - 1)[2].children[1].textContent, "84%");
+  assert.equal(cells(atTTL)[1].textContent, "5h unknown");
+  assert.equal(cells(atTTL)[2].children[0].textContent, "84% · 5m ago");
+  assert.equal(ui.quotaWindow(a, "five_hour", atTTL, 60).children.at(-1).textContent, "Invalid 5-hour reading · 4m ago");
+  assert.equal(ui.currentOutlook(pool, [a], atTTL), undefined);
+});
+
+test("unreported, malformed and expired 5h checks use the latest nonfuture evidence", () => {
+  const a = connection("member", 1);
+  const render = () => ui.compactBalance(a, "five_hour", now);
+  assert.equal(render().textContent, "No reading");
+  a.five_hour_missing_at = new Date(now - 120_000).toISOString();
+  a.five_hour_invalid_at = new Date(now + 1000).toISOString();
+  assert.equal(render().textContent, "No reading 2m ago");
+  assert.match(render().title, /missing from quota check/);
+  a.five_hour_invalid_at = new Date(now - 60_000).toISOString();
+  assert.equal(render().textContent, "Invalid reading 1m ago");
+  a.five_hour_stale_at = at;
+  assert.equal(render().textContent, "Stale at check <1m ago");
+  assert.equal(ui.quotaWindow(a, "five_hour", now, 60).children[0].children[1].textContent, "Outdated 5-hour reading");
 });
 
 test("warnings name the active account while missing backup readings keep the pool forecast uncertain", () => {

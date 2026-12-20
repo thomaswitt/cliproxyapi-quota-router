@@ -290,7 +290,7 @@ function routeOrder(accounts, now = Date.now(), settings) {
       route.light = a.disabled ? "disabled" : route.quotaClass || "blocked";
     } else if (settings?.routing_supported && settings[a.provider + "_routing"]) {
       const rank = staleEstimate(a) ? 0 : a.forecast?.rank;
-      route.state = rank ? "Choice for new sessions · #" + rank : "Available";
+      route.state = rank ? "Choice for new sessions · #" + rank : idleQuotaLabel(a, now);
       route.light = rank === 1 ? "next" : "fallback";
     } else {
       const first = a.priority === nextPriority.get(a.provider);
@@ -584,6 +584,41 @@ function timeUntil(reset, now) {
   return hours + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
 }
 
+// Elapsed time uses whole minutes. Countdown rounding would make a reading
+// appear five minutes old before it actually expires.
+function readingAge(at, now) {
+  const elapsed = Math.floor((now - at) / minute);
+  return elapsed > 0 ? timeUntil(elapsed * minute, 0) + " ago" : "<1m ago";
+}
+
+// An incomplete check cannot erase a reading or a confirmed limit. Only
+// explain the newest diagnostic once the original five-minute TTL expires.
+function fiveHourCheck(a, now) {
+  const w = a.five_hour;
+  const absent = Date.parse(a.five_hour_absent_at);
+  if (freshReading(w, now) && (Number.isFinite(w.used) || w.rejected))
+    return { known: true, measured: true };
+  if (!w && absent <= now && now < absent + 5 * minute)
+    return { known: true, at: absent, text: "Not reported", detail: "No window reported" };
+  let last = { text: "No reading", detail: "No quota data yet" };
+  for (const [at, text, detail, stale] of [
+    [Date.parse(w?.at), "Last reading", Date.parse(w?.reset) > now ? "Last 5h reading" : "No update since reset", true],
+    [absent, "Last check", "No window reported", true],
+    [Date.parse(a.five_hour_invalid_at), "Invalid reading", "Invalid 5-hour reading"],
+    [Date.parse(a.five_hour_missing_at), "No reading", "5-hour limit missing from quota check"],
+    [Date.parse(a.five_hour_stale_at), "Stale at check", "Outdated 5-hour reading", true],
+  ]) {
+    if (at <= now && at > (last.at ?? 0)) last = { at, text, detail, stale };
+  }
+  return last;
+}
+
+function idleQuotaLabel(a, now) {
+  const check = fiveHourCheck(a, now);
+  if (!check.known) return "5h unknown";
+  return check.measured || a.provider !== "claude" ? "Available" : "No 5h window";
+}
+
 // Host data can supersede an estimate between the two management reads.
 function staleEstimate(a) {
   return ["weekly", "five_hour"].some((kind) =>
@@ -754,7 +789,7 @@ function currentOutlook(pool, accounts, now) {
   if (members.length !== pool.accounts) return;
   for (const a of members) {
     if (a.requiresSignIn || (!a.poolSnapshot && a.quota_changed)) return;
-    const w = (a.poolSnapshot || a).five_hour;
+    const snapshot = a.poolSnapshot || a, w = snapshot.five_hour;
     const live = a.five_hour;
     // The host retains expired headers across restarts. A missing window
     // in the snapshot conflicts only with a current measurement or hold.
@@ -763,6 +798,7 @@ function currentOutlook(pool, accounts, now) {
     if (reset > at && reset <= now) return;
     if ((reset > now || hold || freshReading(live, now)) && windowConflict(w, live, 100)) return;
     if (freshReading(w, at) && !freshReading(w, now) && !w.rejected && w.used < 100) return;
+    if (!w && fiveHourCheck(snapshot, at).known && !fiveHourCheck(snapshot, now).known) return;
     const b = outlook.blocks?.[a.forecast?.pool_key];
     if (b && (!w || Math.abs(Date.parse(b.end) - Date.parse(w.reset)) > 1000 ||
       b.confirmed !== Boolean(w.rejected || w.used >= 100))) return;
@@ -1081,11 +1117,12 @@ function accountRiskCard(card, risk, accounts, missing, now) {
 
 function missingReadingText(accounts, now) {
   return accounts.map(a => {
-    const checked = Date.parse(a.five_hour?.at || a.five_hour_absent_at);
+    const check = fiveHourCheck(a, now);
     const label = connectionLabel(a);
     if (a.gate === "unknown") return label + " · weekly quota needs checking";
-    return label + (now - checked >= 5 * minute
-      ? " · 5h check " + timeUntil(now, checked) + " ago" : " · no 5h reading");
+    if (!check.at || check.known) return label + " · no 5h reading";
+    const reason = check.stale ? "5h check" : check.detail;
+    return label + " · " + reason + " " + readingAge(check.at, now);
   }).join(" / ");
 }
 
@@ -1385,16 +1422,18 @@ function quotaWindow(account, kind, now, horizon, projection) {
   const sample = weekly ? weeklyReading(account, now) : account[kind];
   const saved = sample && sample === account.forecast?.pool_sample;
   const source = saved ? "saved" : account[kind + "_source"];
-  const fresh = !saved && account[kind + "_fresh"] && !(weekly && account.gate === "unknown");
-  const estimate = weekly ? projection : fresh && account.five_hour_estimate;
+  const check = !weekly && fiveHourCheck(account, now);
+  const fresh = weekly ? !saved && account.weekly_fresh && account.gate !== "unknown" : freshReading(sample, now);
+  const held = !weekly && Date.parse(sample?.reset) > now && (sample.rejected || sample.used >= 100);
+  const estimate = weekly ? projection : fresh && !held && account.five_hour_estimate;
   const reserve = weekly && account.policy.limit != null ? complement(account.policy.limit) : null;
-  const checked = Date.parse(account[kind + "_absent_at"]);
+  const checked = weekly ? Date.parse(account.weekly_absent_at) : check.at;
   const cell = el("div", undefined, "quotaWindow " + kind);
   const head = el("div", undefined, "windowHead");
   head.append(el("span", weekly ? "Weekly quota" : "5-hour limit", "cellTitle"));
   cell.append(head);
-  if (!sample) {
-    head.append(el("small", checked > 0 ? "No window reported" : "No quota data yet"));
+  if (!sample || (!weekly && !(Date.parse(sample.reset) > now))) {
+    head.append(el("small", weekly ? (checked > 0 ? "No window reported" : "No quota data yet") : check.detail));
     if (checked > 0) cell.append(el("small", "Last checked " + date(checked)));
     return cell;
   }
@@ -1404,9 +1443,9 @@ function quotaWindow(account, kind, now, horizon, projection) {
     cell.append(el("small", "Last reset " + date(reset)));
     return cell;
   }
-  const prefix = fresh ? "" : "Last known · ";
+  const prefix = fresh || held ? "" : "Last known · ";
   const limitClass = weekly ? "weeklyExhausted" : "fiveHourLimited";
-  if (sample.used == null) {
+  if (sample.used == null || held && sample.rejected) {
     head.append(el("b", prefix + "Limit reached", limitClass));
   } else {
     const left = complement(sample.used);
@@ -1415,7 +1454,9 @@ function quotaWindow(account, kind, now, horizon, projection) {
     let tone = remainingTone(left, account.override ? 0 : reserve ?? 0);
     if (!weekly && tone === "metric-bad") tone = "metric-warn";
     if (!fresh && now - Date.parse(sample.at) > 75 * minute) tone = "";
-    head.append(el("b", prefix + balance + " left", "num " + (exhausted ? limitClass : tone)));
+    const age = !weekly && !fresh && !held && Date.parse(sample.at) <= now
+      ? " · " + readingAge(Date.parse(sample.at), now) : "";
+    head.append(el("b", prefix + balance + " left" + age, "num " + (exhausted ? limitClass : tone)));
     const meter = el("span", undefined, fresh ? "meter" : "meter historical");
     const bar = el("i", undefined, exhausted ? (weekly ? "metric-bad" : "metric-warn") : tone);
     bar.style.width = left + "%";
@@ -1431,6 +1472,8 @@ function quotaWindow(account, kind, now, horizon, projection) {
   const origin = saved ? " · saved balance" : source === "passive" ? " · from requests" : source === "automatic" ? " · automatic" : "";
   head.append(el("small", "Resets " + date(reset) + " · in " + timeUntil(reset, now), "reset"));
   cell.append(el("small", (fresh ? "Updated " : "Measured ") + date(sample.at) + origin));
+  if (!weekly && !held && check.at > Date.parse(sample.at))
+    cell.append(el("small", check.detail + " · " + readingAge(check.at, now), "warn"));
   if (estimate && (weekly ? estimate.remaining > 0 : !estimate.reached)) {
     const limit = Date.parse(estimate.limit_at);
     const soon = limit < now + horizon * minute;
@@ -1716,17 +1759,17 @@ function modelLimitText(limits) {
 }
 
 function statusLabel(route, now) {
-  const { count, state, light, upNext, account: a } = route;
-  if (count) return count + " active";
+  const { count, blocked, light, upNext, account: a } = route;
+  if (count && !blocked) return count + " active";
   if (a.disabled) return "Disabled";
   if (a.requiresSignIn) return "Sign in";
-  if (light === "weeklyExhausted") return "Weekly limit";
-  if (light === "fiveHourLimited") return "5h limit";
-  if (state.startsWith("Weekly reserve")) return "At reserve";
-  if (light === "blocked") return a.gate === "unknown" ? "Check quota" : "Unavailable";
+  if (route.quotaClass === "weeklyExhausted") return "Weekly limit";
+  if (route.quotaClass === "fiveHourLimited") return "5h limit";
+  if (blocked?.startsWith("Weekly reserve")) return "At reserve";
+  if (blocked) return a.gate === "unknown" ? "Check quota" : "Unavailable";
   if (upNext) return "Next for " + (a.provider === "codex" ? "Codex" : "Claude");
   if (a.override || clientAccess(a, now)) return "Reserve access";
-  return light === "next" ? "Preferred" : "Available";
+  return light === "next" ? "Preferred" : idleQuotaLabel(a, now);
 }
 
 function compactBalance(a, kind, now) {
@@ -1737,9 +1780,15 @@ function compactBalance(a, kind, now) {
   const valid = Date.parse(sample?.reset) > now;
   const left = !valid ? NaN : sample.rejected ? 0 : Number.isFinite(sample.used) ? complement(sample.used) : NaN;
   if (!Number.isFinite(left)) {
-    const absent = a[kind + "_absent_at"];
-    cell.title = period + (absent ? " · no window reported at " + date(absent) : " · current quota unknown");
-    cell.append(el("span", absent ? "—" : "?"));
+    if (weekly) {
+      const absent = a.weekly_absent_at;
+      cell.title = period + (absent ? " · no window reported at " + date(absent) : " · current quota unknown");
+      cell.append(el("span", absent ? "—" : "?"));
+    } else {
+      const check = fiveHourCheck(a, now);
+      cell.title = period + " · " + check.detail + (check.at ? " · " + date(check.at) : "");
+      cell.textContent = check.text + (check.at && !check.known ? " " + readingAge(check.at, now) : "");
+    }
   } else {
     const reserve = weekly ? complement(weeklyLimit(a)) : 0;
     const stale = left > 0 && !freshReading(sample, now);
@@ -1756,9 +1805,11 @@ function compactBalance(a, kind, now) {
     const balance = left > 0 && left < 0.1 ? "<0.1%" : pct(Math.round(left * 10) / 10);
     cell.title = period + " · " + (stale ? "Last known · " : "") + balance + " left" +
       (reserve ? " · " + pct(reserve) + " reserved" : "") + " · Measured " + date(sample.at);
-    if (stale && Date.parse(sample.at) <= now)
-      cell.title += " (" + timeUntil(now, Date.parse(sample.at)) + " ago)";
-    cell.append(meter, el("span", balance, stale ? "historicalValue" : ""));
+    const age = stale && Date.parse(sample.at) <= now ? readingAge(Date.parse(sample.at), now) : "";
+    if (age) cell.title += " (" + age + ")";
+    if (!weekly && stale)
+      cell.append(el("span", balance + " · " + (age || "Last known"), "historicalValue"));
+    else cell.append(meter, el("span", balance, stale ? "historicalValue" : ""));
   }
   cell.setAttribute("aria-label", cell.title);
   return cell;
@@ -1780,16 +1831,17 @@ function connectionCells(route, now) {
   const identity = el("span", undefined, "connectionName");
   identity.append(rank ? el("span", rank, rank === 1 ? "sessionRank first" : "sessionRank") : providerMark(a.provider), el("b", connectionLabel(a)));
   identity.title = label(a);
-  const status = el("span", statusLabel(route, now), "connectionState " + light);
-  if (state.startsWith("Weekly reserve")) status.className += " reserveHeld";
+  const activity = count ? count + " active · " : "";
+  const status = el("span", (blocked ? activity : "") + statusLabel(route, now),
+    "connectionState " + (count && blocked ? route.quotaClass || "blocked" : light));
+  if (blocked?.startsWith("Weekly reserve")) status.className += " reserveHeld";
   status.title = state + (count && blocked ? " · " + blocked + " for new requests" : "");
   const limits = modelLimits(a, now).filter(l => !model || l.model === model);
   if (limits.length) {
-    const serving = count && Object.keys(a.active).some(model => !limits.some(l => l.model === model));
     const reason = limits.every(l => l.daily) ? "Daily limit" : "Model limit";
-    status.textContent = serving ? count + " active · model limit" : reason;
+    status.textContent = activity + reason;
     status.className = "connectionState blocked warn";
-    status.title = (count ? count + " active · " : "") + modelLimitText(limits);
+    status.title = activity + modelLimitText(limits);
   }
   if (a.error) {
     status.title += " · " + quotaWarning(a, now);
@@ -1801,11 +1853,7 @@ function connectionCells(route, now) {
     status.title = status.textContent;
   }
   const short = compactBalance(a, "five_hour", now);
-  if (!(Date.parse(a.five_hour?.reset) > now)) {
-    const checked = Date.parse(a.five_hour_absent_at);
-    short.textContent = blocked ? "—" : !(checked <= now) ? "No reading" :
-      now - checked < 5 * minute ? "Not reported" : "Last check " + timeUntil(now, checked) + " ago";
-  }
+  if (blocked && !(Date.parse(a.five_hour?.reset) > now)) short.textContent = "—";
   if (risk) short.append(el("small", "~" + timeUntil(risk.crossing, now) + " at this rate", "warn"));
   const week = compactBalance(a, "weekly", now);
   const reserve = complement(weeklyLimit(a));
@@ -1884,7 +1932,7 @@ function drawSessionOrder(routes, name, now) {
     route.rank = eligible.indexOf(route.account) + 1;
     route.retry = retries.find(r => r.account === route.account)?.retry;
     if (!route.count && !route.blocked) {
-      route.state = route.rank ? "Choice for new " + modelLabel(model) + " sessions · #" + route.rank : "Available";
+      route.state = route.rank ? "Choice for new " + modelLabel(model) + " sessions · #" + route.rank : idleQuotaLabel(route.account, now);
       route.light = route.rank === 1 ? "next" : "fallback";
     }
   }
@@ -1908,11 +1956,10 @@ function drawSessionOrder(routes, name, now) {
     choice.dataset.choice = a.id;
     choice.title = label(a) + " · preference for new sessions only";
     choice.append(el("span", i + 1, i === 0 ? "sessionRank first" : "sessionRank"), connectionLabel(a));
-    const absence = Date.parse(a.five_hour_absent_at);
-    if (!freshReading(a.five_hour, now) && !(absence <= now && now - absence < 5 * minute)) {
-      const last = Date.parse(a.five_hour?.at ?? a.five_hour_absent_at);
-      const marker = el("small", last <= now ? "5h stale" : "5h ?");
-      marker.title = last <= now ? "Last 5h check " + date(last) : "No current 5-hour reading";
+    const check = fiveHourCheck(a, now);
+    if (!check.known) {
+      const marker = el("small", check.stale ? "5h stale" : "5h ?");
+      marker.title = check.at ? check.detail + " · " + date(check.at) : "No current 5-hour reading";
       choice.append(marker);
     }
     choices.append(choice);
@@ -2438,7 +2485,8 @@ function hostQuotaWindow(provider, observation, now, windowMinutes) {
     const prefix = windowMinutes === 300 ? "anthropic-ratelimit-unified-5h-" : "anthropic-ratelimit-unified-7d-";
     rejected = headers.get(prefix + "status")?.toLowerCase() === "rejected";
     const fraction = numeric(prefix + "utilization");
-    if (rejected && !headers.has(prefix + "utilization")) used = null;
+    if (rejected && (!headers.has(prefix + "utilization") ||
+        (windowMinutes === 300 && (!Number.isFinite(fraction) || fraction < 0)))) used = null;
     else {
       if (!Number.isFinite(fraction) || fraction < 0) return null;
       // Match headerWindow in passive_quota.go, including exact percentage cutoffs.
@@ -2494,11 +2542,17 @@ function mergeQuotaWindows(account, file, now) {
   function merge(windowMinutes, sample, source, absent) {
     const original = sample;
     const absentAt = Date.parse(absent);
-    for (const obs of observations) {
-      const candidate = hostQuotaWindow(account.provider, obs, now, windowMinutes);
-      if (!candidate) continue;
+    const candidates = observations.map(obs => hostQuotaWindow(account.provider, obs, now, windowMinutes)).filter(Boolean);
+    // Apply holds before evaluating later headers, regardless of model order.
+    if (windowMinutes === 300) candidates.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    for (const candidate of candidates) {
       const at = Date.parse(candidate.at);
       if (at <= absentAt || (["manual", "automatic"].includes(source) && at <= Date.parse(sample.at))) continue;
+      // The host may retain an expired window on another model, or a stale
+      // balance from before a reload. Neither can cancel a confirmed hold.
+      if (windowMinutes === 300 && Date.parse(sample?.reset) > now &&
+          (Date.parse(candidate.reset) <= now || (sample.rejected || sample.used >= 100) &&
+            !candidate.rejected && candidate.used < 100 && !freshReading(candidate, now))) continue;
       // Match recordUsage. A lower traffic reading cannot reopen a locked
       // reserve in the same week or refresh the age of its original reading.
       if (windowMinutes === 10080 && account.gate === "limit" && original && !candidate.rejected &&

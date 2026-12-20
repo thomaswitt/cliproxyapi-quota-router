@@ -206,7 +206,7 @@ func (h *quotaHistory) adaptivePeriods(tx *sql.Tx, p poolReading, start time.Tim
 				continue
 			}
 			switch state {
-			case "available", "reserve":
+			case "available", "weekly_only", "reserve":
 			case "five_hour", "weekly":
 				policy.limit, policy.override = 0, 0
 			default:

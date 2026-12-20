@@ -6,6 +6,29 @@ import (
 	"time"
 )
 
+// Only the diagnostic counters distinguish why a current reading is missing.
+// The forecast and routing continue to use measured / absent / unknown.
+func fiveHourReading(o observation, now time.Time) string {
+	if coverage := fiveHourCoverage(o, now); coverage != "unknown" {
+		return coverage
+	}
+	var latest time.Time
+	reason := "unknown"
+	check := func(at time.Time, detail string) {
+		if at.After(latest) && !at.After(now) {
+			latest, reason = at, detail
+		}
+	}
+	if h := o.FiveHour; h != nil {
+		check(h.At, "stale")
+	}
+	check(o.FiveHourAbsentAt, "stale")
+	check(o.FiveHourInvalidAt, "invalid")
+	check(o.FiveHourMissingAt, "missing")
+	check(o.FiveHourStaleAt, "stale")
+	return reason
+}
+
 // Capture evidence at the first gate, before an on-demand check can make the
 // reading look fresher than it was. A host retry is another candidate attempt.
 func (r *router) recordCoverage(id, model string, now time.Time) {
@@ -14,7 +37,7 @@ func (r *router) recordCoverage(id, model string, now time.Time) {
 		return
 	}
 	o, key := r.readings[id], accountKey(a)
-	r.routeEvent(now, a.Provider, key, model, "", "five_hour_reading", fiveHourCoverage(o, now))
+	r.routeEvent(now, a.Provider, key, model, "", "five_hour_reading", fiveHourReading(o, now))
 	p := r.config.Accounts[id]
 	if p.Limit == nil || *p.Limit <= 0 || *p.Limit >= 100 {
 		return

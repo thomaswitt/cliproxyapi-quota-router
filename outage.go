@@ -77,7 +77,7 @@ func (t *poolTimeline) advance(until int64) {
 		switch m.state {
 		case "reserve", "weekly":
 			blocked++
-		case "available":
+		case "available", "weekly_only":
 			available = true
 		}
 	}

@@ -247,6 +247,29 @@ func TestPacingNewWindowSupersedesRejection(t *testing.T) {
 	}
 }
 
+func TestNullReadingCannotReleaseFiveHourModelHold(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	r := holdRouter(now, "a")
+	reset := now.Add(time.Hour)
+	u := teamRejection("a", now, reset)
+	// A stale response date can leave a verified model hold without a
+	// corresponding account sample. Null still does not prove a new window.
+	u.ResponseHeaders = http.Header{
+		unified + "5h-status": {"rejected"}, unified + "5h-reset": u.ResponseHeaders[unified+"reset"],
+		"Date": {now.Add(-sampleTTL).Format(http.TimeFormat)},
+	}
+	r.recordUsage(u, now)
+	at := now.Add(time.Second)
+	r.record(t.Context(), "a", "automatic", &quotaWindows{FiveHourAbsentAt: at}, nil, at)
+	a := r.inventory["a"]
+	if r.readings["a"].FiveHour != nil || !r.modelHoldLocked(a, holdModel, at).RetryAt.Equal(reset) {
+		t.Fatal("explicit null canceled a rejected model")
+	}
+	if r.modelHoldLocked(a, holdModel, reset).Reason != "" {
+		t.Fatal("hold survived its deadline")
+	}
+}
+
 func TestPacingStreamOrderAndRestart(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	r := holdRouter(now, "a")

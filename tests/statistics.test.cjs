@@ -578,10 +578,18 @@ test("recovery counts completed waits separately from retries, coverage and rese
   assert.deepEqual(rows[0], ["Claude", "5 of 8", "2 of 8", "3", "3 of 9", "2 of 4"]);
   assert.deepEqual(rows[1], ["Codex", "—", "—", "0", "0 of 1", "—"]);
   assert.match(claude.textContent, /rejected 1.*rate limit 3.*no window reported 2.*≥1 hour 1.*missing 1/);
+  for (const [detail, events] of [["measured", 4], ["stale", 2], ["invalid", 3], ["missing", 5], ["unknown", 1]])
+    data.routing.push({ provider: "claude", account: "A", kind: "five_hour_reading", detail, events });
+  data.routing.push({ provider: "claude", account: "B", kind: "five_hour_reading", detail: "absent", events: 3 });
+  await report.refresh();
+  assert.equal(elements.statsFiveChecks.hidden, false);
+  assert.match(renderedText(elements.statsFiveCheckRows), /A 4 0 2 5 3 1 B 0 3 0 0 0 0/);
+  assert.match(renderedText(elements.statsRecoveryRows), /14 of 27/);
   assert.match(elements.statsResetRows.children[2].textContent, /8 only one account available.*3 outdated weekly/);
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsRecovery.hidden, true);
+  assert.equal(elements.statsFiveChecks.hidden, true);
   assert.equal(elements.statsReset.hidden, true);
 });
 

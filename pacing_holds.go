@@ -220,11 +220,10 @@ func (r *router) modelHoldLocked(a account, model string, now time.Time) pacingH
 	if !h.RetryAt.After(now) {
 		return pacingHold{}
 	}
-	// An authoritative reading can establish a new window before an
-	// older estimated deadline. A daily hold is independent of both.
+	// A changed reset can establish a new window before an older deadline.
+	// Null or incomplete quota data cannot cancel an explicit rejection.
 	o := r.readings[a.ID]
-	if h.Reason == "five_hour" && (o.FiveHourAbsentAt.After(s.started) ||
-		o.FiveHour != nil && o.FiveHour.At.After(s.started) && o.FiveHour.Reset.Sub(h.RetryAt).Abs() > time.Second) ||
+	if h.Reason == "five_hour" && o.FiveHour != nil && o.FiveHour.At.After(s.started) && o.FiveHour.Reset.Sub(h.RetryAt).Abs() > time.Second ||
 		h.Reason == "weekly" && o.Current != nil && o.Current.At.After(s.started) && o.Current.Reset.Sub(h.RetryAt).Abs() > time.Second {
 		return pacingHold{}
 	}

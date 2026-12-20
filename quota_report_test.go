@@ -36,7 +36,7 @@ func TestQuotaSummaryClipsCoverageAndStateChanges(t *testing.T) {
 		minute int
 		state  string
 	}{
-		{-10, "available"}, {15, "five_hour"}, {40, "weekly"}, {65, "reserve"}, {70, "unknown"}, {80, "disabled"}, {180, "removed"},
+		{-10, "available"}, {5, "weekly_only"}, {15, "five_hour"}, {40, "weekly"}, {65, "reserve"}, {70, "unknown"}, {80, "disabled"}, {180, "removed"},
 	} {
 		log.put(quotaState{key: "a", provider: "claude", at: at(transition.minute).UnixNano(), availability: transition.state})
 	}
@@ -46,7 +46,7 @@ func TestQuotaSummaryClipsCoverageAndStateChanges(t *testing.T) {
 	got := getQuotaSummary(t, store.db, start, at(240))
 	// No time counted from 50 to 65, including the first 5 minutes after
 	// restart with no account state. The missing heartbeat caps disabled time.
-	want := map[string]int64{"available": 900, "five_hour": 1500, "weekly": 600, "reserve": 300, "unknown": 600, "disabled": 4500}
+	want := map[string]int64{"available": 300, "five_hour": 1500, "weekly": 600, "reserve": 300, "unknown": 1200, "disabled": 4500}
 	if len(got) != 1 || got[0].Account != "Alice" || got[0].Provider != "claude" || !reflect.DeepEqual(got[0].Seconds, want) || len(got[0].Resets) != 0 {
 		t.Fatal(got)
 	}
@@ -72,6 +72,7 @@ func TestQuotaSummaryLastReadingAtReset(t *testing.T) {
 		expected      float64
 	}{
 		{"reserve", "available", 10 * time.Minute, 0, 10},
+		{"stale five-hour balance", "weekly_only", 10 * time.Minute, 0, 10},
 		{"exactly 75 minutes", "available", 75 * time.Minute, 0, 10},
 		{"stale", "available", 75*time.Minute + 1, 0, -1},
 		{"same week override", "available", 30 * time.Minute, time.Second, 30},

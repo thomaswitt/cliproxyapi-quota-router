@@ -24,6 +24,40 @@ const weeklyReading = (utilization, at = observed) => ({
   },
 });
 
+test("a bad or expired host window cannot reopen a live 5h hold, while a new measurement can", () => {
+  const reset = new Date(now + 3_600_000).toISOString();
+  const hold = { reset, at: new Date(now - 40 * 60_000).toISOString(), used: 100 };
+  const account = { provider: "claude", five_hour: hold, five_hour_missing_at: observed };
+  const quota = (age, resetAt, used = "0.12", status = "allowed") => ({
+    observed_at: new Date(now - age).toISOString(),
+    signals: {
+      "Anthropic-Ratelimit-Unified-5h-Utilization": used,
+      "Anthropic-Ratelimit-Unified-5h-Reset": String(resetAt / 1000),
+      "Anthropic-Ratelimit-Unified-5h-Status": status,
+    },
+  });
+  const read = observation => ui.mergeQuotaWindows(account, { quota: observation }, now);
+  assert.equal(read(quota(60_000, now)).five_hour, hold);
+  assert.equal(read(quota(300_000, Date.parse(reset))).five_hour, hold);
+  assert.equal(read(quota(1_000, Date.parse(reset), "bad")).five_hour, hold);
+  const valid = read(quota(299_999, Date.parse(reset)));
+  assert.equal(valid.five_hour.used, 12);
+  assert.equal(valid.five_hour_fresh, true);
+  assert.equal(valid.quota_changed, true);
+  const rejected = read(quota(1_000, Date.parse(reset), "bad", "rejected"));
+  assert.equal(rejected.five_hour.rejected, true);
+  assert.equal(rejected.five_hour.used, null);
+  const held = quota(40 * 60_000, Date.parse(reset), "1", "rejected");
+  for (const later of [quota(60_000, now), quota(300_000, Date.parse(reset))]) {
+    for (const [general, model] of [[held, later], [later, held]]) {
+      const file = { quota: general, model_quotas: { opus: model } };
+      const merged = ui.mergeQuotaWindows({ provider: "claude" }, file, now);
+      assert.equal(merged.five_hour.rejected, true);
+      assert.equal(merged.five_hour.at, held.observed_at);
+    }
+  }
+});
+
 test("the dashboard recovers an exhausted weekly window from host traffic after a reload", () => {
   const file = {
     model_quotas: {

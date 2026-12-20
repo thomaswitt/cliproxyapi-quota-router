@@ -30,12 +30,20 @@ func TestQuotaReadingCoverage(t *testing.T) {
 	s := &sample{40, now.Add(week), now}
 	check(observation{Current: s, FiveHour: measuredSession(s)}, "under_5m", "measured")
 	s.At = now.Add(-sampleTTL)
-	check(observation{Current: s, FiveHour: measuredSession(s)}, "5m_to_1h", "unknown")
+	check(observation{Current: s, FiveHour: measuredSession(s)}, "5m_to_1h", "stale")
 	s.At = now.Add(-time.Hour)
 	check(observation{Current: s, FiveHourAbsentAt: now}, "at_least_1h", "absent")
 	s.Reset = now
-	check(observation{Current: s, FiveHourAbsentAt: now.Add(-sampleTTL)}, "missing", "unknown")
+	check(observation{Current: s, FiveHourAbsentAt: now.Add(-sampleTTL)}, "missing", "stale")
 	check(observation{FiveHour: &sessionSample{Rejected: true, At: now, Reset: now.Add(time.Hour)}}, "missing", "measured")
+	check(observation{FiveHour: &sessionSample{Used: ptr(25), At: now.Add(-time.Minute), Reset: now}}, "missing", "stale")
+	check(observation{FiveHour: &sessionSample{Rejected: true, At: now.Add(-sampleTTL), Reset: now.Add(time.Hour)}}, "missing", "stale")
+	check(observation{FiveHourInvalidAt: now}, "missing", "invalid")
+	check(observation{FiveHourMissingAt: now}, "missing", "missing")
+	check(observation{FiveHourStaleAt: now}, "missing", "stale")
+	check(observation{FiveHourInvalidAt: now.Add(time.Second)}, "missing", "unknown")
+	check(observation{FiveHourAbsentAt: now.Add(-time.Minute), FiveHourInvalidAt: now}, "missing", "absent")
+	check(observation{FiveHourAbsentAt: now.Add(-sampleTTL), FiveHourMissingAt: now}, "missing", "missing")
 	for _, limit := range []*float64{nil, ptr(0), ptr(100)} {
 		r.config.Accounts["b"] = rule{Limit: limit}
 		check(observation{}, "", "unknown")

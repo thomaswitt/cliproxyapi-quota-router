@@ -1041,8 +1041,23 @@ const usageReport = (() => {
 
   const recoveryKinds = ["quota_wait", "retry_success", "five_hour_reading", "reserve_reading"];
 
+  function fiveHourChecks(records) {
+    const checks = records.filter(r => r.kind === "five_hour_reading" && r.account);
+    byId("statsFiveChecks").hidden = !checks.length;
+    byId("statsFiveCheckRows").replaceChildren();
+    if (!checks.length) return;
+    const groups = groupRows(checks, r => r.account);
+    const rows = Array.from(groups, ([name, values]) => {
+      const count = key => fmt(values.reduce((sum, r) => sum + (r.detail === key ? r.events : 0), 0));
+      return [name, ...["measured", "absent", "stale", "missing", "invalid", "unknown"].map(count)];
+    });
+    summaryTable("statsFiveCheckRows", ["Account", "Current", "No window", "Outdated", "Missing field", "Invalid", "Unknown"],
+      rows.sort((a, b) => a[0].localeCompare(b[0])));
+  }
+
   function recovery({ routing, cache_context_since, edges }) {
     const records = (routing || []).filter(r => recoveryKinds.includes(r.kind));
+    fiveHourChecks(records);
     const section = byId("statsRecovery"), list = byId("statsRecoveryRows");
     section.hidden = !records.length;
     list.replaceChildren();
@@ -1059,17 +1074,19 @@ const usageReport = (() => {
         n + (r.kind === kind && (!detail || r.detail === detail) ? r.events : 0), 0);
       const ratio = (value, total) => total ? fmt(value) + " of " + fmt(total) : "—";
       const waits = count("quota_wait"), five = count("five_hour_reading"), weekly = count("reserve_reading");
+      const unknown = five - count("five_hour_reading", "measured") - count("five_hour_reading", "absent");
       const name = provider === "claude" ? "Claude" : "Codex";
       const tr = body.insertRow();
       tr.append(el("th", name), el("td", ratio(count("quota_wait", "succeeded"), waits)),
         el("td", ratio(count("quota_wait", "fallback_succeeded"), waits)),
-        el("td", fmt(count("retry_success"))), el("td", ratio(count("five_hour_reading", "unknown"), five)),
+        el("td", fmt(count("retry_success"))), el("td", ratio(unknown, five)),
         el("td", ratio(weekly - count("reserve_reading", "under_5m"), weekly)));
       const parts = [];
       for (const [kind, label, labels] of [
         ["quota_wait", "Other wait outcomes", { failed: "failed", canceled: "canceled", rejected: "rejected", unknown: "unknown" }],
         ["retry_success", "Errors before successful retries", null],
-        ["five_hour_reading", "5-hour limits", { measured: "measured", absent: "no window reported", unknown: "unknown" }],
+        ["five_hour_reading", "5-hour limits", { measured: "measured", absent: "no window reported",
+          stale: "outdated", missing: "missing field", invalid: "invalid", unknown: "unknown" }],
         ["reserve_reading", "Age of weekly reading for reserve checks", { under_5m: "<5 min", "5m_to_1h": "5 min to <1 hour", at_least_1h: "≥1 hour", missing: "missing" }],
       ]) {
         const keys = labels ? Object.keys(labels) : [...new Set(rows.filter(r => r.kind === kind).map(r => r.detail))];
@@ -1847,7 +1864,8 @@ const usageReport = (() => {
     resumeSummary(report);
     planLifetime(report, live);
     planValue(report, live);
-    byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden || !byId("statsPacing").hidden;
+    byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden ||
+      !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
     updateDetailsButton();
     availability(report);

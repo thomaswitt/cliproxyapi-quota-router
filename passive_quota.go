@@ -36,27 +36,17 @@ func responseQuotaWindows(provider string, headers http.Header, requestedAt, now
 	if date, err := http.ParseTime(quotaHeader(headers, "date")); err == nil && !date.After(now) {
 		at = date
 	}
-	if at.IsZero() || at.After(now) || !now.Before(at.Add(sampleTTL)) {
+	if at.IsZero() || at.After(now) {
 		return quotaWindows{}
 	}
 	var windows quotaWindows
 	switch provider {
 	case "claude":
-		claudeWindow := func(prefix string, length time.Duration) *sample {
-			return headerWindow(quotaHeader(headers, prefix+"utilization"), quotaHeader(headers, prefix+"reset"), true, length, at, now)
-		}
-		windows.Weekly = claudeWindow("anthropic-ratelimit-unified-7d-", week)
+		const weekly = "anthropic-ratelimit-unified-7d-"
+		windows.Weekly = headerWindow(quotaHeader(headers, weekly+"utilization"), quotaHeader(headers, weekly+"reset"), true, week, at, now)
 		const session = "anthropic-ratelimit-unified-5h-"
-		windows.FiveHour = measuredSession(claudeWindow(session, fiveHours))
-		if strings.EqualFold(quotaHeader(headers, session+"status"), "rejected") {
-			reset := headerReset(quotaHeader(headers, session+"reset"), fiveHours, now)
-			if !reset.IsZero() {
-				if windows.FiveHour == nil {
-					windows.FiveHour = &sessionSample{Reset: reset, At: at.UTC()}
-				}
-				windows.FiveHour.Rejected = true
-			}
-		}
+		rejected := strings.EqualFold(quotaHeader(headers, session+"status"), "rejected")
+		windows.readSessionHeaders(quotaHeader(headers, session+"utilization"), quotaHeader(headers, session+"reset"), true, rejected, at, now)
 	case "codex":
 		for _, prefix := range []string{"x-codex-primary-", "x-codex-secondary-"} {
 			used, reset := quotaHeader(headers, prefix+"used-percent"), quotaHeader(headers, prefix+"reset-at")
@@ -74,12 +64,42 @@ func responseQuotaWindows(provider string, headers http.Header, requestedAt, now
 							reset = strconv.FormatInt(at.Unix()+int64(seconds), 10)
 						}
 					}
-					windows.FiveHour = measuredSession(headerWindow(used, reset, false, fiveHours, at, now))
+					windows.readSessionHeaders(used, reset, false, false, at, now)
 				}
 			}
 		}
 	}
+	if !now.Before(at.Add(sampleTTL)) {
+		if windows.FiveHour != nil || !windows.FiveHourStaleAt.IsZero() {
+			return quotaWindows{FiveHourStaleAt: at.UTC()}
+		}
+		return quotaWindows{}
+	}
 	return windows
+}
+
+func (w *quotaWindows) readSessionHeaders(used, reset string, fractional, rejected bool, at, now time.Time) {
+	// Traffic often carries only part of the window. It cannot establish
+	// absence or an omitted field in a full quota response.
+	if reset == "" || used == "" && !rejected {
+		return
+	}
+	w.FiveHour = measuredSession(headerWindow(used, reset, fractional, fiveHours, at, now))
+	if rejected {
+		if until := headerReset(reset, fiveHours, now); !until.IsZero() {
+			if w.FiveHour == nil {
+				w.FiveHour = &sessionSample{Reset: until, At: at.UTC()}
+			}
+			w.FiveHour.Rejected = true
+		}
+	}
+	if w.FiveHour == nil {
+		if seconds, err := strconv.ParseInt(reset, 10, 64); err == nil && seconds > 0 && seconds <= now.Unix() {
+			w.FiveHourStaleAt = at.UTC()
+		} else {
+			w.FiveHourInvalidAt = at.UTC()
+		}
+	}
 }
 
 func headerWindow(utilization, reset string, fractional bool, length time.Duration, at, now time.Time) *sample {

@@ -236,7 +236,8 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		}
 		return
 	}
-	if windows := r.observePacingUsageLocked(a, u, now); windows.Weekly != nil || windows.FiveHour != nil {
+	if windows := r.observePacingUsageLocked(a, u, now); windows.Weekly != nil || windows.FiveHour != nil ||
+		!windows.FiveHourInvalidAt.IsZero() || !windows.FiveHourStaleAt.IsZero() {
 		o := r.readings[u.AuthID]
 		// Traffic and the quota endpoint can round differently. A reserve
 		// request must not reopen the same week for unmarked workers.

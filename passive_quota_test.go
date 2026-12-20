@@ -181,16 +181,78 @@ func TestFiveHourSamplesRespectOmissionAndObservationOrder(t *testing.T) {
 	if o.FiveHour != original || o.FiveHourSource != "manual" {
 		t.Fatal("partial, older or less conservative reading replaced five-hour window", o)
 	}
-	absent := now.Add(time.Minute)
+	absent := reset
 	applyQuotaWindows(&o, quotaWindows{FiveHourAbsentAt: absent}, "manual")
 	applyQuotaWindows(&o, quotaWindows{FiveHour: original}, "passive")
 	if o.FiveHour != nil || o.FiveHourSource != "" || !o.FiveHourAbsentAt.Equal(absent) {
 		t.Fatal("old traffic resurrected a window the manual read no longer reported", o)
 	}
-	current := &sessionSample{Used: ptr(0), At: absent.Add(time.Minute), Reset: reset}
+	current := &sessionSample{Used: ptr(0), At: absent.Add(time.Minute), Reset: reset.Add(time.Hour)}
 	applyQuotaWindows(&o, quotaWindows{FiveHour: current}, "passive")
 	if o.FiveHour != current || !o.FiveHourAbsentAt.IsZero() {
 		t.Fatal("ignored new session after explicit absence", o)
+	}
+}
+
+func TestPassiveFiveHourDiagnostics(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0).UTC()
+	reset := strconv.FormatInt(now.Add(time.Hour).Unix(), 10)
+	expired := strconv.FormatInt(now.Unix(), 10)
+	const used = "anthropic-ratelimit-unified-5h-utilization"
+	const until = "anthropic-ratelimit-unified-5h-reset"
+	for _, tc := range []struct {
+		name, provider, detail string
+		headers                http.Header
+	}{
+		{"weekly only", "claude", "unknown", http.Header{unified + "7d-utilization": {"0.23"}, unified + "7d-reset": {reset}}},
+		{"partial", "claude", "unknown", http.Header{used: {"0.6"}}},
+		{"bad fraction", "claude", "invalid", http.Header{used: {"NaN"}, until: {reset}}},
+		{"bad reset", "claude", "invalid", http.Header{used: {"0.2"}, until: {"bad"}}},
+		{"elapsed", "claude", "stale", http.Header{used: {"0.2"}, until: {expired}}},
+		{"bad Codex percentage", "codex", "invalid", http.Header{
+			"X-Codex-Primary-Window-Minutes": {"300"}, "X-Codex-Primary-Used-Percent": {"-1"}, "X-Codex-Primary-Reset-At": {reset}}},
+		{"expired Codex relative", "codex", "stale", http.Header{
+			"X-Codex-Secondary-Window-Minutes": {"300"}, "X-Codex-Secondary-Used-Percent": {"9"}, "X-Codex-Secondary-Reset-After-Seconds": {"0"}}},
+		{"old callback", "claude", "stale", http.Header{
+			used: {"0.2"}, until: {reset}, "Date": {now.Add(-sampleTTL).Format(http.TimeFormat)}, unified + "7d-utilization": {"0.23"}, unified + "7d-reset": {reset}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRouter()
+			r.inventory["a"] = account{ID: "a", Provider: tc.provider}
+			due := now.Add(time.Hour)
+			r.readings["a"] = observation{NextAutoRefresh: due}
+			r.recordUsage(usageRecord{AuthID: "a", RequestedAt: now, ResponseHeaders: tc.headers}, now)
+			o := r.readings["a"]
+			if got := fiveHourReading(o, now); got != tc.detail || !o.NextAutoRefresh.Equal(due) || fiveHourCoverage(o, now) != "unknown" {
+				t.Fatalf("got %s, want %s without refresh or forecast changes: %+v", got, tc.detail, o)
+			}
+			if tc.name == "old callback" && (o.Current != nil || !o.FiveHourStaleAt.Equal(now.Add(-sampleTTL))) {
+				t.Fatalf("old response revived quota or lost timestamp: %+v", o)
+			}
+		})
+	}
+}
+
+func TestFiveHourDiagnosticOrdering(t *testing.T) {
+	at := time.Unix(1_800_000_000, 0).UTC()
+	diagnostic := at.Add(time.Minute)
+	var o observation
+	applyQuotaWindows(&o, quotaWindows{FiveHourInvalidAt: diagnostic}, "automatic")
+	applyQuotaWindows(&o, quotaWindows{FiveHourInvalidAt: at}, "passive")
+	applyQuotaWindows(&o, quotaWindows{FiveHourMissingAt: at}, "manual")
+	if !o.FiveHourInvalidAt.Equal(diagnostic) || fiveHourReading(o, diagnostic) != "invalid" {
+		t.Fatalf("older callback replaced a newer diagnostic: %+v", o)
+	}
+	live := &sessionSample{At: at, Used: ptr(60), Reset: at.Add(time.Hour)}
+	applyQuotaWindows(&o, quotaWindows{FiveHour: live}, "passive")
+	if o.FiveHour != live || fiveHourReading(o, diagnostic) != "measured" || fiveHourReading(o, at.Add(sampleTTL)) != "invalid" {
+		t.Fatalf("a newer failure hid a valid reading or renewed its age: %+v", o)
+	}
+	next := &sessionSample{At: diagnostic.Add(time.Minute), Used: ptr(70), Reset: live.Reset}
+	applyQuotaWindows(&o, quotaWindows{FiveHour: next}, "automatic")
+	applyQuotaWindows(&o, quotaWindows{FiveHourInvalidAt: diagnostic}, "passive")
+	if o.FiveHour != next || !o.FiveHourInvalidAt.IsZero() || !o.FiveHourMissingAt.IsZero() || fiveHourReading(o, next.At.Add(sampleTTL)) != "stale" {
+		t.Fatalf("superseded diagnostic survived a new measurement: %+v", o)
 	}
 }
 

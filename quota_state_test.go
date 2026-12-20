@@ -101,6 +101,27 @@ func TestQuotaStateScheduleAndRejection(t *testing.T) {
 	}
 }
 
+func TestOldFiveHourReadingCannotEstablishAvailability(t *testing.T) {
+	at := time.Date(2026, 12, 20, 2, 23, 14, 0, time.UTC)
+	now := at.Add(35*time.Minute + 7*time.Second)
+	a := account{ID: "a", Provider: "claude"}
+	o := observation{Current: &sample{Used: 88, At: at, Reset: at.Add(week)},
+		FiveHour: measuredSession(&sample{Used: 99, At: at, Reset: at.Add(time.Hour)})}
+	state := func(t time.Time) string { return quotaStateAt(a, o, rule{}, t).availability }
+	if state(at.Add(sampleTTL-time.Nanosecond)) != "available" ||
+		state(at.Add(sampleTTL)) != "weekly_only" || state(now) != "weekly_only" {
+		t.Fatal("weekly evidence renewed an old 5h reading")
+	}
+	o.FiveHour.Rejected = true
+	if state(now) != "five_hour" {
+		t.Fatal("confirmed rejection expired before reset")
+	}
+	o.FiveHour, o.FiveHourAbsentAt = nil, now
+	if state(now) != "weekly_only" {
+		t.Fatal("a missing window was treated as positive evidence")
+	}
+}
+
 func TestQuotaStateTransitionsPrivacyAndRetention(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
 	store := testHistoryStore(t, path)

@@ -106,6 +106,9 @@ type observation struct {
 	FiveHour            *sessionSample `json:"five_hour"`
 	FiveHourSource      string         `json:"five_hour_source,omitempty"`
 	FiveHourAbsentAt    time.Time      `json:"five_hour_absent_at,omitzero"`
+	FiveHourInvalidAt   time.Time      `json:"five_hour_invalid_at,omitzero"`
+	FiveHourMissingAt   time.Time      `json:"five_hour_missing_at,omitzero"`
+	FiveHourStaleAt     time.Time      `json:"five_hour_stale_at,omitzero"`
 	Previous            *sample        `json:"previous,omitempty"`
 	Error               string         `json:"error,omitempty"`
 	SampleSource        string         `json:"sample_source,omitempty"`
@@ -499,9 +502,27 @@ func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
 			o.FiveHour, o.FiveHourSource, o.FiveHourAbsentAt = merged, source, time.Time{}
 		}
 	}
-	if absent := windows.FiveHourAbsentAt; absent.After(o.FiveHourAbsentAt) && (o.FiveHour == nil || !absent.Before(o.FiveHour.At)) {
+	// A null window cannot cancel a measurement or rejection before its reset.
+	if absent := windows.FiveHourAbsentAt; absent.After(o.FiveHourAbsentAt) && (o.FiveHour == nil || !absent.Before(o.FiveHour.Reset)) {
 		o.FiveHour, o.FiveHourSource, o.FiveHourAbsentAt = nil, "", absent
 	}
+	// Diagnostic observations never advance a balance's age or suppress a
+	// delayed valid sample. Drop them once a measurement catches up.
+	at := o.FiveHourAbsentAt
+	if o.FiveHour != nil {
+		at = o.FiveHour.At
+	}
+	merge := func(last *time.Time, next time.Time) {
+		if next.After(*last) {
+			*last = next
+		}
+		if !last.After(at) {
+			*last = time.Time{}
+		}
+	}
+	merge(&o.FiveHourInvalidAt, windows.FiveHourInvalidAt)
+	merge(&o.FiveHourMissingAt, windows.FiveHourMissingAt)
+	merge(&o.FiveHourStaleAt, windows.FiveHourStaleAt)
 }
 
 func mergeSession(prev, next *sessionSample) *sessionSample {

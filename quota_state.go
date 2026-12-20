@@ -147,7 +147,7 @@ func quotaStateAt(a account, o observation, p rule, now time.Time) quotaState {
 		s.override = stateNS(*p.Until)
 	}
 	h := o.FiveHour
-	if h != nil && (h.Rejected || (h.Used != nil && *h.Used >= 100)) && h.Reset.After(now) {
+	if confirmedFiveHour(h, now) {
 		s.rejected, s.rejectedReset = stateNS(h.At), stateNS(h.Reset)
 	}
 	if o.WeeklyBlockedUntil.After(now) {
@@ -170,6 +170,10 @@ func quotaStateAt(a account, o observation, p rule, now time.Time) quotaState {
 		s.availability = "unavailable"
 	case gate == "unknown" || !o.Current.validForPool(now):
 		s.availability = "unknown"
+	case a.Provider == "claude" && fiveHourCoverage(o, now) != "measured":
+		// Weekly capacity is still known. It cannot establish that the account
+		// can serve traffic now, even when no five-hour window was reported.
+		s.availability = "weekly_only"
 	default:
 		s.availability = "available"
 	}
