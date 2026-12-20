@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS pacing_5m (
  factor REAL, baseline REAL NOT NULL, rate REAL NOT NULL,
  PRIMARY KEY(bucket,model,action,reason,quality)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pacing_gap_ends (
+ observed_at INTEGER NOT NULL, model TEXT NOT NULL, gap_end INTEGER NOT NULL,
+ PRIMARY KEY(observed_at,model)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS worker_pacing_5m (
  bucket INTEGER NOT NULL, model TEXT NOT NULL, queue TEXT NOT NULL, mode TEXT NOT NULL,
  observed_at INTEGER NOT NULL, deferred INTEGER NOT NULL, would_defer INTEGER NOT NULL,
@@ -264,15 +268,39 @@ func (s *historyStore) savePacing(snapshot pacingSnapshot, f *workerFeedback, re
 	}
 	defer tx.Rollback()
 	for model, d := range snapshot.Models {
-		if _, err = tx.Exec(`INSERT INTO pacing_5m VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)
+		result, err := tx.Exec(`INSERT INTO pacing_5m
+			(bucket,model,action,reason,quality,checks,observed_at,gap_at,retry_at,reduce_until,factor,baseline,rate)
+			VALUES(?,?,?,?,?,1,?,?,?,?,?,?,?)
 			ON CONFLICT(bucket,model,action,reason,quality) DO UPDATE SET
 			checks=checks+1,observed_at=excluded.observed_at,gap_at=excluded.gap_at,
 			retry_at=excluded.retry_at,reduce_until=excluded.reduce_until,factor=excluded.factor,
 			baseline=excluded.baseline,rate=excluded.rate WHERE observed_at<excluded.observed_at`,
 			snapshot.Observed/300, model, d.Action, d.Reason, d.Quality, snapshot.Observed, d.GapAt, d.RetryAt,
-			d.ReduceUntil, d.GapFreeFactor, d.Baseline, d.Rate); err != nil {
+			d.ReduceUntil, d.GapFreeFactor, d.Baseline, d.Rate)
+		if err != nil {
 			return err
 		}
+		// Older plugin versions insert pacing_5m by position. Keep the forecast
+		// end separate and never attach a replay's end to an older observation.
+		if d.GapAt <= 0 || d.gapEnd <= d.GapAt {
+			continue
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			continue
+		}
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO pacing_gap_ends(observed_at,model,gap_end)
+			VALUES(?,?,?)`, snapshot.Observed, model, d.gapEnd); err != nil {
+			return err
+		}
+	}
+	// A later check can supersede an earlier observation in the same bucket.
+	// Limit cleanup to that bucket, preserving other reasons and models.
+	if _, err = tx.Exec(`DELETE FROM pacing_gap_ends AS e WHERE observed_at>=?1*300 AND observed_at<(?1+1)*300
+		AND NOT EXISTS (SELECT 1 FROM pacing_5m AS p WHERE p.bucket=?1 AND p.model=e.model AND p.observed_at=e.observed_at)`,
+		snapshot.Observed/300); err != nil {
+		return err
 	}
 	if f != nil {
 		if err := writeWorkerEndings(tx, f.Finished); err != nil {
@@ -314,11 +342,12 @@ type workerSummary struct {
 }
 
 type pacingReport struct {
-	Retries []retrySummary  `json:"retries,omitempty"`
-	Endings []endingSummary `json:"endings,omitempty"`
-	Current *workerStatus   `json:"current,omitempty"`
-	Checks  []pacingChecks  `json:"checks,omitempty"`
-	Workers []workerSummary `json:"workers,omitempty"`
+	Warnings []warningScore  `json:"warnings,omitempty"`
+	Retries  []retrySummary  `json:"retries,omitempty"`
+	Endings  []endingSummary `json:"endings,omitempty"`
+	Current  *workerStatus   `json:"current,omitempty"`
+	Checks   []pacingChecks  `json:"checks,omitempty"`
+	Workers  []workerSummary `json:"workers,omitempty"`
 }
 
 func (p *pacingReport) readPacing(ctx context.Context, tx *sql.Tx, q statisticsQuery) error {
@@ -331,6 +360,9 @@ func (p *pacingReport) readPacing(ctx context.Context, tx *sql.Tx, q statisticsQ
 	}
 	args := []any{q.Edges[0] / 300, q.Edges[len(q.Edges)-1] / 300, q.Model}
 	if err := p.readRetries(ctx, tx, args); err != nil {
+		return err
+	}
+	if err := p.readWarnings(ctx, tx, q); err != nil {
 		return err
 	}
 	const where = " WHERE bucket>=?1 AND bucket<?2 AND (?3='' OR model=?3)"

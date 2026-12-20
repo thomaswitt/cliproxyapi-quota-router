@@ -1300,6 +1300,34 @@ test("Plans keeps the weekly budget separate from pooled 5h sizing and withholds
   assert.match(await read(), /Waiting for updated quotas/);
 });
 
+test("5-hour warnings show each model's coverage, timing samples and unverified warnings without provider attempts", async () => {
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [], routing: [],
+    pacing: { warnings: [
+      { model: "claude-opus-5-5", incidents: 5, warned: 3, missed: 1, unclear: 1, false_alarms: 1, unverified: 2,
+        median_lead_seconds: 1440, median_first_error_seconds: 900, median_start_error_seconds: 480, median_end_error_seconds: 240, start_samples: 3, end_samples: 2, unknown_ends: 1 },
+      { model: "claude-sonnet-5-5", incidents: 2, warned: 1, missed: 0, unclear: 1, false_alarms: 0, unverified: 0,
+        median_lead_seconds: 3900, median_start_error_seconds: 0, start_samples: 1, end_samples: 0 },
+      { model: "claude-haiku-5-5", incidents: 0, warned: 0, missed: 0, unclear: 0, false_alarms: 0, unverified: 1 },
+    ] },
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsNoRouting.hidden, true);
+  assert.equal(elements.statsWarnings.hidden, false);
+  const text = renderedText(elements.statsWarningRows);
+  assert.match(text, /Warned Missed Unclear incidents Lead time Start error End error False alarms Unverified warnings/);
+  assert.match(text, /Opus 5\.5 3 1 1 24m 15m → 8m \(n=3\) 4m \(n=2\) 1 2/);
+  assert.match(renderedText(elements.statsUnclearEnds), /Recovery time unknown for 1 of 5/);
+  assert.match(text, /Sonnet 5\.5 1 0 1 1h 5m 0m \(n=1\) — 0 0/);
+  assert.match(text, /Haiku 5\.5 0 0 0 — — — 0 1/);
+  data.pacing = {};
+  await report.refresh();
+  assert.equal(elements.statsWarnings.hidden, true);
+  assert.equal(elements.statsNoRouting.hidden, false);
+});
+
 test("worker queues, proxy 429s and cache returns keep separate counts and clear expired reports", async () => {
   const model = "claude-opus-5-5";
   const data = {
@@ -1328,7 +1356,7 @@ test("worker queues, proxy 429s and cache returns keep separate counts and clear
   await report.refresh();
   assert.match(renderedText(elements.statsPacingNote), /6 of 10 model checks conclusive.*3 recommended fewer starts.*1 found no available account/);
   assert.match(renderedText(elements.statsHintNote), /3 confirmed · 1 canceled · 1 unknown/);
-  assert.match(renderedText(elements.statsRetryRows), /Prompts 8 4 2 5m 6m 0 1 1/);
+  assert.match(renderedText(elements.statsRetryRows), /Prompts 8 4 2 5m 0s 5m 15s 0 1 1/);
   assert.match(renderedText(elements.statsRetryNote), /3 responses without a matching ID/);
   assert.match(renderedText(elements.statsFinishedWorkers), /1 completed · 1 stopped by quota/);
   assert.match(renderedText(elements.statsWorkerRows), /Simulation 3 predicted — 8 6 1 0.*Active 2 1m 5s 3 1 0 1/);

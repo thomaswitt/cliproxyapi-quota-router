@@ -334,6 +334,12 @@
                 <small id="statsRetryNote"></small>
                 <small id="statsFinishedWorkers"></small>
               </section>
+              <section id="statsWarnings" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Advance warnings vs. interruptions</h3><span>5 min intervals with 429s and no successful requests</span></div>
+                <div id="statsWarningRows" class="statsScroll"></div>
+                <small>Median start error · First warning → last update at least 5 min before the interruption.</small>
+                <small id="statsUnclearEnds"></small>
+              </section>
               <section id="statsAttempts" class="statsChart">
                 <h3>Provider attempts &amp; retries</h3>
                 <div id="statsAttemptHead" class="statsKPI"></div>

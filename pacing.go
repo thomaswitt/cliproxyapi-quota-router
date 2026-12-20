@@ -21,6 +21,7 @@ type pacingDecision struct {
 	Reason        string   `json:"reason"`
 	RetryAt       int64    `json:"retry_at,omitempty"`
 	GapAt         int64    `json:"gap_at,omitempty"`
+	gapEnd        int64    // History only. ReduceUntil can span several gaps.
 	ReduceUntil   int64    `json:"reduce_until,omitempty"`
 	GapFreeFactor *float64 `json:"gap_free_factor,omitempty"`
 	Rate          float64  `json:"rate,omitempty"`
@@ -100,6 +101,9 @@ func (t *pacingTrend) decide(now time.Time, pool pacingPool, o *fiveHourOutlook)
 		Baseline: o.Rate, GapFreeFactor: &factor}
 	if len(opt.Gaps) > 0 {
 		d.GapAt, d.ReduceUntil = opt.Gaps[0].Start.Unix(), opt.ReduceUntil.Unix()
+		if opt.Gaps[0].End.After(opt.Gaps[0].Start) {
+			d.gapEnd = opt.Gaps[0].End.Unix()
+		}
 		d.Reason = "outside_threshold"
 	}
 	if t.held.Action == "hold" {

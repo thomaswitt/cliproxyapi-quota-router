@@ -1121,18 +1121,24 @@ const usageReport = (() => {
     return [label || kind.replaceAll("_", " "), observations?.[detail] || detail.replaceAll("_", " ")];
   }
 
+  function wait(seconds) {
+    if (seconds == null) return "—";
+    if (seconds > 0 && seconds < 1) return "<1s";
+    const s = Math.round(seconds);
+    if (s < 60) return fmt(s) + "s";
+    return (s >= 3600 ? Math.floor(s / 3600) + "h " : "") + Math.floor(s % 3600 / 60) + "m " + s % 60 + "s";
+  }
+
   function retrySummary({ retries = [], endings = [] } = {}) {
     byId("statsRetries").hidden = !retries.length;
     if (!retries.length) return;
-    const time = s => s == null ? "—" : s < 1 ? "<1s" :
-      s < 60 ? fmt(Math.round(s)) + "s" : timeUntil(Math.round(s) * 1000, 0);
     const names = {prompt: "Prompts", request: "Requests", worker: "Worker sessions"};
     const rows = retries.filter(r => r.jobs);
     byId("statsRetryRows").hidden = !rows.length;
     if (rows.length) summaryTable("statsRetryRows",
       ["Model", "Matched by", "429s", "Affected", "Resumed", "Retry-After", "To success", "Failed", "Canceled", "Unresolved"],
       rows.map(r => [modelLabel(r.model), names[r.kind], fmt(r.responses), fmt(r.jobs), fmt(r.resumed),
-        time(r.median_hint_seconds), time(r.median_wait_seconds), fmt(r.failed), fmt(r.canceled),
+        wait(r.median_hint_seconds), wait(r.median_wait_seconds), fmt(r.failed), fmt(r.canceled),
         fmt(r.jobs - r.resumed - r.failed - r.canceled)]));
     const missing = retries.filter(r => !r.jobs).reduce((sum, r) => sum + r.responses, 0);
     byId("statsRetryNote").textContent = [missing ? fmt(missing) + " responses without a matching ID" : "",
@@ -1142,8 +1148,25 @@ const usageReport = (() => {
       fmt(e.other_aborted) + " stopped for other reasons").join(" / ");
   }
 
+  function warningSummary({ warnings = [] } = {}) {
+    byId("statsWarnings").hidden = !warnings.length;
+    if (!warnings.length) return;
+    const error = (seconds, samples) => seconds == null || !samples ? "—" : elapsed(seconds) + " (n=" + fmt(samples) + ")";
+    const startError = w => (w.median_first_error_seconds == null ? "" : elapsed(w.median_first_error_seconds) + " → ") +
+      error(w.median_start_error_seconds, w.start_samples);
+    summaryTable("statsWarningRows",
+      ["Model", "Warned", "Missed", "Unclear incidents", "Lead time", "Start error", "End error", "False alarms", "Unverified warnings"],
+      warnings.map(w => [modelLabel(w.model), fmt(w.warned), fmt(w.missed), fmt(w.unclear), elapsed(w.median_lead_seconds),
+        startError(w), error(w.median_end_error_seconds, w.end_samples),
+        fmt(w.false_alarms), fmt(w.unverified)]));
+    byId("statsUnclearEnds").textContent = warnings.filter(w => w.unknown_ends || w.weekly_only)
+      .map(w => [modelLabel(w.model), w.weekly_only && ("Only weekly quota or reserve errors in " + fmt(w.weekly_only) + " of " + fmt(w.incidents)),
+        w.unknown_ends && ("Recovery time unknown for " + fmt(w.unknown_ends) + " of " + fmt(w.incidents))].filter(Boolean).join(" · ")).join(" / ");
+  }
+
   function pacingSummary({ pacing, routing }, live) {
     retrySummary(pacing);
+    warningSummary(pacing);
     const checks = pacing?.checks || [], workers = pacing?.workers || [];
     const hints = (routing || []).filter(r => r.kind === "pacing_hint");
     const count = key => hints.reduce((n, r) => n + (r.detail === key ? r.events : 0), 0);
@@ -1154,7 +1177,6 @@ const usageReport = (() => {
     byId("statsPacingDetails").hidden = !checks.length && !workers.length;
     const mode = w => w.mode === "active" ? "Active" : "Simulation";
     const group = w => modelLabel(w.model) + " · " + w.queue + " · " + mode(w);
-    const wait = s => s == null ? "—" : s < 60 ? fmt(s) + "s" : Math.floor(s / 60) + "m " + Math.floor(s % 60) + "s";
     byId("statsPacingMode").textContent = failed ? "Recording incomplete" :
       current ? group(current) + " · " + fmt(current.open) + " open · " + fmt(current.waiting) + " waiting now" :
       workers.length ? "" : "No coordinator reports";
@@ -1668,13 +1690,15 @@ const usageReport = (() => {
     byId("statsAdaptiveRows").append(table);
   }
 
+  function elapsed(seconds) {
+    if (seconds == null) return "—";
+    if (seconds === 0) return "0m";
+    if (seconds < 60) return "<1m";
+    const minutes = Math.round(seconds / 60);
+    return minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
+  }
+
   function outageAccuracy(item, score) {
-    const elapsed = seconds => {
-      if (seconds === 0) return "0m";
-      if (seconds < 60) return "<1m";
-      const minutes = Math.round(seconds / 60);
-      return minutes < 60 ? minutes + "m" : Math.floor(minutes / 60) + "h" + (minutes % 60 ? " " + minutes % 60 + "m" : "");
-    };
     const details = el("div"), summary = el("h4", "When weekly quota ran out · ");
     details.id = "outage-" + score.provider;
     const n = score.warned + score.missed;
@@ -1887,7 +1911,8 @@ const usageReport = (() => {
     planLifetime(report, live);
     planValue(report, live);
     byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden ||
-      !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden || !byId("statsRetries").hidden;
+      !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden || !byId("statsRetries").hidden ||
+      !byId("statsWarnings").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
     updateDetailsButton();
     availability(report);

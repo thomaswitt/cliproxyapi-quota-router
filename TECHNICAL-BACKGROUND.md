@@ -191,6 +191,14 @@ SQLite keeps these digests and response timing in `retry_blocks` and `retry_work
 
 Claude account availability requires a current five-hour reading as well as a usable weekly balance. A weekly balance on its own counts as unknown for availability and still contributes to weekly projections. Historical status records predating this distinction keep their original interpretation. For accounts with a weekly reserve the report also groups readings by age. Coverage and waits use the requested model. Retry statistics use the response model where available, so aliases can affect model filters.
 
+#### Advance warnings vs. interruptions
+
+The comparison uses confirmed Claude responses per model. A full five-minute interval with at least one 429 and no success starts an interruption. This measures the client experience across all quota causes. A reserve rejection alone cannot identify a five-hour limit. The table flags incidents with only weekly quota or reserve errors. The next success on the same model closes the incident. A quiet period, an incomplete interval or a recording gap makes its end uncertain.
+
+An advance warning is a recorded recommendation to reduce starts 5–90 minutes before the first interrupted interval. Both warned and missed interruptions require a successful request in the preceding interval. A missed warning also requires a full 90 minutes of conclusive checks. Otherwise the incident is unclear. Consecutive warning updates count once. A false alarm requires successful traffic without a 429 throughout the warning and the following 90 minutes, with no reported deferral. Incomplete evidence leaves the warning unverified.
+
+Lead time uses the first stored warning in that window. The table compares median absolute start errors for the first and last eligible forecasts. End error uses the latter forecast's first gap end. Older records only saved a reduction deadline, so their end error is unavailable. Errors compare forecasts with five-minute boundaries, which limits their precision. The selected dates apply to the start of an interruption or an unmatched warning. Matching reads adjacent history across date boundaries.
+
 ### Usage and API cost
 
 **New input** excludes cache reads and writes. **Cache read share** is the fraction of all input tokens served from cache. P95 values use histogram upper bounds and require at least 20 measurements. Hatching marks intervals where usage recording was incomplete. Quota bars show the last weekly and five-hour balances observed in each interval, with gaps for missing observations. Only traffic observed since usage recording began is included.

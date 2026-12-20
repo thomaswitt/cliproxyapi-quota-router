@@ -63,6 +63,81 @@ func TestPacingDecisionDebouncesAndRecovers(t *testing.T) {
 	}
 }
 
+func TestFirstPacingGapEndIsLocalHistoryOnly(t *testing.T) {
+	now := time.Now().UTC().Truncate(5 * time.Minute).Add(time.Minute)
+	options := &fiveHourOptions{
+		GapFreeFactor: .8,
+		Gaps: []interruption{
+			{now.Add(time.Hour), now.Add(80 * time.Minute)},
+			{now.Add(2 * time.Hour), now.Add(3 * time.Hour)},
+		},
+		ReduceUntil: now.Add(4 * time.Hour),
+	}
+	d := new(pacingTrend).decide(now, pacingPool{Known: true}, &fiveHourOutlook{At: now, Rate: 90, Options: options})
+	if d.GapAt != options.Gaps[0].Start.Unix() || d.gapEnd != options.Gaps[0].End.Unix() || d.ReduceUntil != options.ReduceUntil.Unix() {
+		t.Fatal("first gap confused with reduction deadline", d)
+	}
+	raw, err := json.Marshal(d)
+	var wire pacingDecision
+	if err != nil || json.Unmarshal(raw, &wire) != nil || wire.GapAt != d.GapAt || wire.ReduceUntil != d.ReduceUntil ||
+		strings.Contains(string(raw), "gap_end") || strings.Contains(string(raw), "gapEnd") {
+		t.Fatal("changed the coordinator payload", string(raw), err)
+	}
+
+	s := testHistoryStore(t, filepath.Join(t.TempDir(), "history.db"))
+	// Both an existing database and a rolled-back writer use the old shape.
+	const legacy = `INSERT INTO pacing_5m VALUES (?,?,?,?,?,1,?,?,?,?,?,?,?)`
+	writeLegacy := func(model string) {
+		t.Helper()
+		if _, err := s.db.Exec(legacy, historyBucket(now), model, d.Action, d.Reason, d.Quality,
+			now.Unix(), d.GapAt, d.RetryAt, d.ReduceUntil, d.GapFreeFactor, d.Baseline, d.Rate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec("DROP TABLE pacing_gap_ends"); err != nil {
+		t.Fatal(err)
+	}
+	writeLegacy("before")
+	if err := initHistorySchema(s.db); err != nil {
+		t.Fatal(err)
+	}
+	writeLegacy("after")
+	snapshot := pacingSnapshot{Observed: now.Unix(), Models: map[string]pacingDecision{
+		holdModel: d, siblingModel: {Quality: "blocked", Action: "hold", RetryAt: d.ReduceUntil},
+	}}
+	write := func() {
+		t.Helper()
+		if err := s.savePacing(snapshot, nil, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const read = `SELECT coalesce(gap_end,0) FROM pacing_5m LEFT JOIN pacing_gap_ends USING(observed_at,model) WHERE model=?`
+	write()
+	for _, model := range []string{"before", "after", siblingModel} {
+		if usageValue(t, s, read, model) != 0 {
+			t.Fatal("invented a gap end", model)
+		}
+	}
+	later := d
+	later.gapEnd += 120
+	snapshot.Models[holdModel] = later
+	write()
+	if usageValue(t, s, read, holdModel) != d.gapEnd {
+		t.Fatal("duplicate observation replaced first gap")
+	}
+	snapshot.Observed += 30
+	write()
+	if usageValue(t, s, read, holdModel) != later.gapEnd || usageValue(t, s, "SELECT count(*) FROM pacing_gap_ends") != 1 {
+		t.Fatal("first gap did not follow latest check in the same bucket")
+	}
+	if err := s.save(nil, now.Add(storeRetention+time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if usageValue(t, s, "SELECT count(*) FROM pacing_gap_ends") != 0 {
+		t.Fatal("expired gap end retained")
+	}
+}
+
 func TestPacingWriterAndWorkerReports(t *testing.T) {
 	now := time.Now().UTC().Truncate(5 * time.Minute).Add(time.Minute)
 	path := filepath.Join(t.TempDir(), "history.db")

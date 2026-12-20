@@ -183,6 +183,9 @@ func (s *historyStore) saveSnapshot(points []quotaPoint, states map[stateKey]quo
 			return err
 		}
 	}
+	if _, err := tx.Exec("DELETE FROM pacing_gap_ends WHERE observed_at < ?", before.Unix()); err != nil {
+		return err
+	}
 	if _, err := tx.Exec("DELETE FROM quota_history WHERE bucket <= ? AND observed_ns < ?", historyBucket(before), before.UnixNano()); err != nil {
 		return err
 	}
