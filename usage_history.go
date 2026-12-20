@@ -29,15 +29,18 @@ type restoreKey struct {
 }
 
 type usageBatch struct {
-	outcomes        bool
-	routing         map[routingKey]int64
-	resumedAt       time.Time
-	run             [16]byte
-	seq, dropped    int64
-	start, through  time.Time
-	deltas          []usageDelta
-	restores        map[restoreKey]int64
-	restoreTracking bool
+	projects         map[[32]byte]projectRegistration
+	projectsResolved bool
+	projectDir       string
+	outcomes         bool
+	routing          map[routingKey]int64
+	resumedAt        time.Time
+	run              [16]byte
+	seq, dropped     int64
+	start, through   time.Time
+	deltas           []usageDelta
+	restores         map[restoreKey]int64
+	restoreTracking  bool
 }
 
 type usageHistory struct {

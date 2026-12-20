@@ -10,6 +10,10 @@ plugins:
       codex_routing: false
       # Set to false to stop saving quota readings, usage and session bindings.
       history_enabled: true
+      # Optional. Install the local Claude Code hook first (docs/projects.md).
+      # project_registry_dir: "~/.local/share/weekly-quota-router/projects"
+      # project_aliases:
+      #   "<64 lowercase hex characters from quota-project identify>": "My Project"
       # Observe model limits and write pacing.json beside history.db every 30s.
       # This alone cannot delay a worker or generate a Retry-After response.
       pacing_observe: true

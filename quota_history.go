@@ -313,10 +313,12 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 		if usage != nil {
 			r.mu.RLock()
 			enabled := r.config.HistoryEnabled
+			registry := r.config.ProjectRegistryDir
 			r.mu.RUnlock()
 			if !enabled {
 				return nil
 			}
+			usage.resolveProjects(registry, now)
 			if err := store.saveUsage(usage, now); err != nil {
 				return err
 			}

@@ -86,6 +86,34 @@
 #statsChartUnit, #statsCacheBars:not(:empty) { padding-top: 12px; border-top: 1px solid var(--line); }
 #statsPlot { height: 105px; }
 #statsPriced { text-align: right; }
+#projectsBack, .projectLink {
+  border: none;
+  background: none;
+  color: var(--green);
+  padding: 0;
+  font: inherit;
+}
+#projectName::before, .projectLink::after {
+  content: "›";
+  color: var(--muted);
+  margin: 0 7px;
+}
+#projectName, .projectLink { overflow-wrap: anywhere; }
+.projectLink { color: var(--ink); text-align: left; }
+.projectLink:hover { color: var(--green); }
+.issueLink { color: var(--green); text-decoration: underline; text-underline-offset: 3px; }
+.issueLink:hover { color: var(--ink); }
+#projectsBack:hover, .projectLink:hover { text-decoration: underline; }
+#projectsContent .statsChart { margin: 18px 0; padding: 16px 20px; }
+#projectsContent .statsScroll tbody { font-size: 14px; }
+#projectsContent .statsScroll :is(tbody, tfoot) th { font-weight: 600; white-space: normal; }
+#projectsContent .statsScroll tfoot > tr > * { border-bottom: none; }
+#projectsContent .statsScroll button:focus-visible { outline-offset: -2px; }
+.projectShare { width: 32%; }
+.projectMeter { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
+.projectMeter span { min-width: 62px; }
+.projectMeter .statsTrack { flex: 1; height: 10px; }
+.projectUnknown { color: var(--muted); }
 #statsApplied .statsTrack { height: 10px; }
 #statsCapacity .statsHeading { margin-bottom: 12px; }
 #statsCapacity .statsHeading + small { padding: 8px 0; }
@@ -139,6 +167,20 @@ dialog.statsDialog {
 .statsDialog h4 { margin: 16px 0 6px; font-size: 14px; }
 .statsDialog small { line-height: 1.55; }
 @media (max-width: 820px) {
+  #projectsContent .statsChart { padding: 14px; }
+  #projectsContent .statsStack, #projectsContent .statsStack tfoot { display: block; }
+  #projectsContent .statsStack :is(tbody, tfoot) tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding-block: 12px;
+    border-top: 1px solid var(--line);
+  }
+  #projectsContent .statsStack :is(th, td) { text-align: left; padding: 0; border: 0; }
+  #projectsContent .statsStack :is(th, .projectShare) { grid-column: 1/-1; width: auto; }
+  #projectsContent .statsStack td[data-label]::before { display: block; float: none; font-size: 12px; font-weight: 400; }
+  #projectsContent .statsStack td.projectShare::before { float: left; }
+  .projectMeter { text-align: right; }
   #statsContent .statsChart, #statsTotals { padding: 15px; }
   .statsKPI, #statsTotals { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
   .statsKPI > div:nth-child(odd), #statsTotals > div:nth-child(odd) { border-left: none; padding-left: 0; }

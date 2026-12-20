@@ -58,6 +58,12 @@ Under **Connections**, refresh an account and confirm its weekly balance and res
 
 If readings fail, check outbound HTTPS access to `api.anthropic.com` and `platform.claude.com` for Claude or `chatgpt.com` for Codex. See [quota checks and recovery](TECHNICAL-BACKGROUND.md#connections-and-quota-checks).
 
+## Optional project statistics
+
+For a build with **Projects**, keep SQLite history enabled, [install the bundled SessionStart hook](docs/projects.md#enable-a-private-registry) in your personal Claude Code settings and set `project_registry_dir` to the same private directory. Start Claude Code inside a Git repository and send a request through this proxy. Open **Projects** next to **Statistics** to see usage by repository. Worktrees share a project.
+
+[Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. They are optional. Leave the registry unset to keep the standard dashboard.
+
 ## Optional Claude Code headers
 
 **Use these only for a process pointed at your local CLIProxyAPI with the matching plugin loaded.** Leave shared settings and global `.env` files alone. The plugin removes these headers before forwarding. If you already set `ANTHROPIC_CUSTOM_HEADERS`, append one header on a new line. A reserve override excludes a pacing hint.

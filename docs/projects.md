@@ -1,0 +1,105 @@
+# Claude project statistics
+
+**Projects** is optional. Leave `project_registry_dir` unset to keep the standard **Statistics** view. Plain Claude Code sessions in Git repositories need no issue tracker, worker launcher or extra request headers. Project data has no effect on routing, retries, reserve access or worker starts.
+
+## Enable a private registry
+
+The helper needs macOS or Linux, Python 3.9 or later and Git with `rev-parse --path-format=absolute`. Run the helper and proxy as the same user. The proxy needs read access to the private registry. For a container, mount that directory read-only and use the container's absolute path in the plugin configuration. Only enable this feature on a proxy whose management users may see repository names and any worker metadata.
+
+From the repository or an extracted release, install the helper in your own account.
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 scripts/quota-project "$HOME/.local/bin/quota-project"
+mkdir -p -m 700 "$HOME/.local/share/weekly-quota-router/projects"
+```
+
+Add the following under `weekly-quota-router` and reload the plugin. SQLite history must be enabled.
+
+```yaml
+project_registry_dir: ~/.local/share/weekly-quota-router/projects
+```
+
+Append a [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart) in your personal `~/.claude/settings.json`. Preserve existing hooks and other settings. If using a custom registry, add `--registry /absolute/path` to the command.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.local/bin/quota-project\" register",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Start or resume Claude Code inside a Git repository and send a request through CLIProxyAPI. Once usage has been written, open **Projects** next to **Statistics** and choose the repository. Existing sessions without a registration need a new hook invocation. Earlier usage cannot be assigned retroactively.
+
+To disable collection, remove the registry setting, reload the plugin and remove only this hook. Previously recorded aggregates remain subject to normal SQLite retention.
+
+## Names and worktrees
+
+The helper reads the local Git origin to identify a repository across worktrees. It groups GitHub SSH and HTTPS origins under the same identity. For a repository with no recognized remote it uses the canonical Git common directory. Moving a local-only repository can therefore change its identity.
+
+Run the following inside a repository to get the opaque project key and label without writing a registration.
+
+```sh
+"$HOME/.local/bin/quota-project" identify
+```
+
+For a custom display name add the returned `project` value as a key under `project_aliases`. Replace the placeholder with the actual 64-character lowercase hex key before reloading the configuration.
+
+```yaml
+project_aliases:
+  "<project key>": Airfield Directory
+```
+
+## Optional Vendis metadata
+
+To include Vendis groups and issue numbers, append `--vendis /absolute/path/to/main/checkout` to the hook command. This scope applies only to the named checkout and its Git worktrees. Other projects continue to register normally.
+
+To include existing Vendis workers, preview the eligible count, then import the mappings. Use the same `--registry` option on both commands if you changed the default.
+
+```sh
+"$HOME/.local/bin/quota-project" seed --vendis "$HOME/Dev/vendis" --dry-run
+"$HOME/.local/bin/quota-project" seed --vendis "$HOME/Dev/vendis"
+```
+
+The importer verifies a current Git worktree, a private worker marker and a matching version 2 reservation with a confirmed launch and an explicit session ID. This associates future usage. The count does not establish that the processes are still running. A live hook can also recognize a pending reservation with the exact session ID. A reservation alone creates no usage.
+
+The group comes from the launch queue. An Epic worker's issue is its child task. The current reservation format omits the verified parent number and the worker tier, so the helper never infers either from a title, prompt, branch or model. An interactive session with another ID in the same worktree still belongs to the project.
+
+Issue and parent numbers open in a new tab when the project identity matches a GitHub.com origin. Display aliases leave the links intact. Other origins show plain numbers. The plugin makes no GitHub requests.
+
+## Other launchers
+
+A compatible local launcher can write a private registration before the first request. Use the same project fields returned by `quota-project identify`. Create a temporary file with mode `0600` inside the user-owned `0700` registry, then publish it atomically. Use a single writer per root session and preserve existing worker fields on resume. The filename is the lowercase SHA-256 hex digest of the ASCII bytes `quota-project:v1`, one NUL byte and the lowercase canonical UUID, followed by `.json`.
+
+```json
+{
+  "version": 1,
+  "project": "<64 lowercase hex characters>",
+  "owner": "example",
+  "name": "sample",
+  "group": "epic",
+  "issue": 1042,
+  "parent": 1000
+}
+```
+
+The owner, group, issue and parent are optional. Valid groups are `epic`, `bug`, `issue`, `backlog` and `micro`. Supply a parent only alongside its verified child. Keep each registration within 2 KiB.
+
+## Coverage and privacy
+
+- **Unassigned** means the registry was readable and the recorded session had no matching project. Short-lived or unsupported session formats can appear here.
+- **Not measured** includes usage before activation, missing registration data during a registry outage and periods with collection disabled. Start with the directory owner and permissions if coverage unexpectedly drops.
+- Sessions with a known project and no worker information still contribute to the project's usage. Filters and pricing coverage affect comparisons with Claude totals in **Statistics**. Token share and API price estimates do not measure subscription quota directly.
+
+The helper uses only the hook's `cwd` and `session_id` for identification. It reads no transcripts and makes no network requests. Registry entries contain local labels, digests and optional worker metadata. The helper refreshes a matching registration on repeat events and prunes entries older than 90 days during periodic housekeeping. Losing the registry requires new registrations for future requests. Losing SQLite history loses the aggregates.

@@ -223,9 +223,16 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		at = now
 	}
 	a, monitored := r.inventory[u.AuthID]
+	enqueue := func(a account, event usageEvent) {
+		if r.config.projectsEnabled() && (a.Provider == "claude" || a.Provider == "") {
+			event.projectRoot = projectRoot(u.SessionID)
+			event.projectDir = r.config.ProjectRegistryDir
+		}
+		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, event)
+	}
 	if !monitored {
 		if u.Generate && !r.inventoryReady {
-			r.enqueueUsage(account{ID: u.AuthID}, u.historyModel(), u.RequestID, at, now, u.historicalEvent(at, r.trends.resumedAt))
+			enqueue(account{ID: u.AuthID}, u.historicalEvent(at, r.trends.resumedAt))
 		}
 		return
 	}
@@ -263,7 +270,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if at.Unix() < oldest || at.Before(r.startedAt) {
 		// The host can deliver queued attempts after a reload. Only the
 		// persistent history can recognize an attempt from the previous run.
-		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, u.historicalEvent(at, r.trends.resumedAt))
+		enqueue(a, u.historicalEvent(at, r.trends.resumedAt))
 		return
 	}
 	perAccount := r.usage[u.AuthID]
@@ -277,7 +284,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		}
 		r.linkSelection(u.SelectionID, selectionReport{provider: a.Provider, account: accountKey(a), model: u.historyModel(), failed: u.Failed, at: now})
 		event.Visit = r.trackSession(b, &event.Totals, a.Provider, u, at)
-		r.enqueueUsage(a, u.historyModel(), u.RequestID, at, now, event)
+		enqueue(a, event)
 	}
 }
 

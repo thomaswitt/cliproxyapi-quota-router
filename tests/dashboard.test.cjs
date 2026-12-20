@@ -6,7 +6,9 @@ const vm = require("node:vm");
 
 function element() {
   return {
-    children: [], style: {},
+    children: [], style: {}, dataset: {},
+    querySelectorAll() { return []; },
+    contains() { return false; },
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children.splice(0, this.children.length, ...nodes); },
     setAttribute(name, value) { this[name] = String(value); },
@@ -327,10 +329,10 @@ test("Team daily rejection overrides the projected 5h gap while keeping both bal
     accounts, now, display);
   const card = ui.shortForecastCard("claude", display, accounts, now);
   assert.equal(card.children[1].children[0].textContent, "Earliest retry 22:50");
-  assert.match(card.children.at(-1).textContent, /Opus 5.5, Sonnet 5.5 · Team daily limit, retry 00:09 tomorrow/);
+  assert.match(card.children.at(-1).textContent, /Opus 5.5, Sonnet 5.5 · team daily limit, retry 00:09 tomorrow/);
   assert.equal(display.outlook.gaps[0].end, iso(22, 50, 5));
   const cells = ui.connectionCells(ui.routeOrder([team], now)[0], now);
-  assert.equal(cells[1].textContent, "Team daily limit");
+  assert.equal(cells[1].textContent, "Daily limit");
   assert.equal(cells[4].textContent, "Retry 00:09 tomorrow");
   assert.equal(ui.timelineReset(team, undefined, now).at, Date.parse(iso(24, 9, 5)));
   assert.equal(ui.modelLimits(max, now).length, 0);
@@ -351,7 +353,7 @@ test("model holds only block the affected model and need matching evidence for a
   const backup = connection("backup", 1, { models: ["sonnet"] });
   const outlook = ui.modelInterruption([held, backup], now);
   assert.equal(outlook.modelNames, "opus");
-  assert.equal(outlook.teamRetry, undefined);
+  assert.equal(outlook.daily, undefined);
   assert.match(ui.connectionCells(ui.routeOrder([held], now)[0], now)[1].textContent, /1 active/);
   backup.models = models;
   assert.equal(ui.modelInterruption([held, backup], now).gaps.length, 0);
@@ -472,6 +474,81 @@ test("connection rows show status and reset times without losing identity when t
   assert.equal(names.get("two@team.test"), "1 active");
 });
 
+test("warnings name the active account while missing backup readings keep the pool forecast uncertain", () => {
+  const crossing = new Date(now + 16 * 60_000).toISOString();
+  const accounts = ui.connectionLabels([
+    connection("a", 1, { email: "alerts@shared.test", active: { opus: 7 }, forecast: { pool_key: "a" },
+      five_hour: { at, reset, used: 81 }, five_hour_estimate: { limit_at: crossing } }),
+    connection("b", 2, { email: "one@unique.test", active: { opus: 2 }, forecast: { pool_key: "b" } }),
+    connection("c", 3, { email: "two@SHARED.test", provider: "codex", disabled: true }),
+    connection("d", 4, { name: "Non-email account" }),
+  ]);
+  assert.deepEqual(Array.from(accounts, a => a.shortLabel),
+    ["alerts@shared.test", "unique.test", "two@SHARED.test", "Non-email account"]);
+  const outlook = { at, unknown: 1, missing_keys: ["b"], rate: 42, possible_gaps: [{ start: crossing, end: reset }] };
+  const render = () => ui.shortForecastCard("claude", { outlook }, accounts.slice(0, 2), now);
+  const card = render();
+  assert.match(card.className, /atRisk/);
+  assert.doesNotMatch(card.className, /interrupted/);
+  assert.equal(card.children[1].children[0].textContent, "alerts@shared.test");
+  assert.equal(card.children[1].children[1].textContent, "5h limit ~" + ui.timeOfDay(crossing));
+  assert.match(card.children[2].textContent, /7 of 9 active requests · 19% left/);
+  assert.match(card.children[3].textContent, /Pool forecast uncertain · 1 account/);
+  accounts[0].five_hour.at = new Date(now - 5 * 60_000).toISOString();
+  assert.equal(render().children[1].children[0].textContent, "Forecast uncertain");
+});
+
+test("new sessions follow the selected model's eligible forecast ranks independently of active requests", () => {
+  const { ui, elements } = createDashboard();
+  const settings = { routing_supported: true, claude_routing: true };
+  ui.settings = settings;
+  vm.runInContext("snapshot.settings = settings", ui);
+  const accounts = ui.connectionLabels([
+    connection("a", 1, { email: "a@first.test", forecast: { rank: 1 },
+      cooldowns: [{ scope: "model", model_key: "opus", reason: "quota", retry_at: reset }] }),
+    connection("b", 2, { email: "b@second.test", forecast: { rank: 2 } }),
+    connection("c", 3, { email: "c@third.test", active: { opus: 2 }, forecast: { rank: 3 } }),
+    connection("d", 4, { models: ["sonnet"], forecast: { rank: 4 } }),
+  ]);
+  const refresh = () => {
+    ui.drawConnections(ui.displayRoutes(accounts, now, settings), new Map(), new Map(), now);
+    return elements.accounts.children[0].children.slice(1);
+  };
+  const choices = () => elements.claudeChoices.children.map(c => c.dataset.choice);
+  const initial = refresh();
+  assert.equal(elements.claudeModel.value, "opus");
+  assert.deepEqual(choices(), ["b", "c"]);
+  assert.equal(initial[0].dataset.id, "b");
+  assert.equal(initial[0].children[0].children[1].textContent, "second.test");
+  assert.match(initial.find(r => r.dataset.id === "a").children[1].textContent, /Model limit/);
+  elements.connectionOrder.value = "active";
+  assert.equal(refresh()[0].dataset.id, "c");
+  assert.deepEqual(choices(), ["b", "c"]);
+  elements.claudeModel.value = "sonnet";
+  refresh();
+  assert.deepEqual(choices(), ["a", "b", "c", "d"]);
+  accounts[1].forecast.rank = 0;
+  refresh();
+  assert.deepEqual(elements.claudeChoices.children, ["Order unavailable"]);
+  settings.claude_routing = false;
+  refresh();
+  assert.equal(elements.claudeOrder.hidden, true);
+});
+
+test("unknown availability cannot prove a model outage or a retry order", () => {
+  const held = connection("held", 1, {
+    cooldowns: [{ scope: "model", model_key: "opus", reason: "quota", retry_at: reset }],
+  });
+  const unknown = connection("unknown", 2, { gate: "unknown", policy: { limit: 80 } });
+  const accounts = [held, unknown];
+  assert.equal(ui.modelInterruption(accounts, now).restricted, true);
+  const order = ui.sessionOrder(ui.routeOrder(accounts, now), "opus", now);
+  assert.equal(order.unknown, true);
+  assert.equal(order.eligible.length, 0);
+  assert.equal(order.retries.length, 1);
+  assert.equal(order.retries[0].account.id, "held");
+});
+
 test("weekly pool share weighs Max and Team balances after removing reserves", () => {
   const rows = [42, 68, 0, 0, 0, 19, 14].map((left, i) => connection("member" + i, 1, {
     plan: { weight: i === 1 ? 5 : 20 }, sample: { at, reset, used: 100 - left },
@@ -500,9 +577,9 @@ test("5h forecast marks uncertainty, identifies stale accounts and distinguishes
   const gap = { start: new Date(now + 12 * 60_000).toISOString(), end: reset };
   const render = outlook => ui.shortForecastCard("claude", { outlook: { at, ...outlook } }, [team], now);
   const possible = render({ unknown: 1, missing_keys: ["member"], possible_gaps: [gap], rate: 42 });
-  assert.match(possible.children[1].children[0].textContent, /May run out in 12m/);
+  assert.match(possible.children[1].children[0].textContent, /Forecast uncertain/);
   assert.match(possible.children[3].className, /unmeasured/);
-  assert.ok(possible.children[3].children.some(c => c.className === "shortGap possible"));
+  assert.ok(possible.children[3].children.every(c => c.className !== "shortGap possible"));
   assert.match(possible.children.at(-1).textContent, /team · last checked 8m ago/);
   const known = render({ rate: 42, options: { gaps: [gap], gap_free_factor: .85, reduce_until: reset } });
   assert.match(known.children.at(-1).textContent, /Reduce usage by 15% until/);
@@ -535,7 +612,7 @@ test("a confirmed 5-hour hold shows both resets, the remaining wait and the next
   const render = () => ui.shortForecastCard("claude", { outlook, usable: 7.4 }, accounts, Date.parse(at));
   const card = render();
   assert.match(card.children[0].children[0].children[1], /Claude · 5-hour limit reached/);
-  assert.equal(card.children[1].children[0].textContent, "Expected back at 22:10");
+  assert.equal(card.children[1].children[0].textContent, "Earliest retry 22:10");
   assert.equal(card.children[1].children[1].textContent, "Blocked now · 1h 58m left");
   assert.equal(card.children.at(-1).textContent, "Resets · Team 22:10 · Max 20x 22:50 · Possible interruption 22:43–22:50");
   outlook.options.gaps = [gaps[0], gaps[2]];
@@ -555,7 +632,7 @@ test("the 5-hour horizon is not a promised reset and recovery times after midnig
     const outlook = { at, gaps: [gap], blocks: { team: { ...gap, confirmed: true } } };
     return ui.shortForecastCard("claude", { outlook }, [account], now).children[1].children;
   };
-  assert.equal(render(2)[0].textContent, "Expected back at 00:30 tomorrow");
+  assert.equal(render(2)[0].textContent, "Earliest retry 00:30 tomorrow");
   assert.equal(render(5)[0].textContent, "Blocked now");
   assert.equal(render(5)[1].textContent, "for at least 5h");
 });
@@ -564,7 +641,7 @@ test("the compact weekly balance labels each of the next seven days", () => {
   const capacity = { ...projection(), gaps: [] };
   const card = ui.weeklyForecastCard("claude", { capacity, usableLabel: "7.4%", balances: [{ available: 12 }] });
   assert.equal(card.children[1].children[0].textContent, "7.4% left");
-  assert.equal(card.children[1].children[1].textContent, "Enough for 7 days with resets");
+  assert.equal(card.children[1].children[1].textContent, "No weekly shortfall expected");
   const chart = card.children[2];
   const ticks = chart.children[1].children;
   assert.equal(ticks.length, 8);
@@ -1245,37 +1322,43 @@ test("inline coverage sorts next returns, respects the five-hour horizon and kee
     return row;
   });
   const extra = connection("idle", 1, { provider: "codex" });
-  const render = rows => ui.drawTimeline(rows, begin, new Map([["claude", plan]]));
-  render([...accounts, extra]);
-  const [group, codex] = elements.coveragePreview.children;
-  const [header, pool, team, max, weekly] = group.children;
-  const onBar = (row, cls) => row.children[1].children.filter(s => s.className === cls);
+  const render = rows => {
+    ui.drawConnections(ui.routeOrder(rows, begin), new Map(), new Map([["claude", plan]]), begin);
+    return elements.accounts.children[0].children;
+  };
+  ui.document.getElementById("connectionOrder").value = "reset";
+  ui.draw = () => render(accounts);
+  const initial = render([...accounts, extra]);
+  assert.equal(elements.timelineShort["aria-pressed"], "true");
+  assert.deepEqual(initial.slice(1).map(row => row.dataset.id), ["team", "max", "weekly", "idle"]);
+  const onBar = (row, cls) => row.children[5].children.filter(s => s.className === cls);
+  assert.equal(onBar(initial[1], "projected").length, 0);
+  assert.equal(onBar(initial[1], "blocked").length, 1);
+  assert.equal(onBar(initial[1], "expected").length, 1);
+  assert.equal(onBar(initial[4], "unestimated").length, 1);
+  elements.timelineDay.onclick();
+  const [header, team, max, weekly] = render(accounts);
   assert.equal(elements.timelineDay["aria-pressed"], "true");
-  assert.equal(codex.children[0].children[0].children[0].textContent, "No usage yet");
-  assert.ok(header.children[1].children.some(tick => tick.textContent === "Sun 00:00"));
-  assert.equal(team.children[0].children[0].textContent, "5h · 22:10");
-  assert.equal(max.children[0].children[0].textContent, "5h · 22:50");
-  assert.equal(weekly.children[0].children[0].textContent, "Sun 09:00");
-  assert.equal(onBar(pool, "poolGap").length, 0);
-  assert.equal(onBar(pool, "shortGap").length, 2);
-  const marker = onBar(pool, "horizonTick")[0].style.left;
-  assert.equal(onBar(pool, "jointCoverage").length, 2);
-  assert.deepEqual(onBar(team, "jointCoverage")[0].style, onBar(pool, "jointCoverage")[0].style);
-  assert.deepEqual(onBar(max, "jointCoverage")[0].style, onBar(pool, "jointCoverage")[1].style);
+  assert.ok(header.children[5].children.some(tick => tick.textContent === "Sun 00:00"));
+  assert.match(team.children[4].textContent, /22:10/);
+  assert.match(max.children[4].textContent, /22:50/);
+  assert.match(weekly.children[4].textContent, /09:00/);
+  const marker = onBar(team, "horizonTick")[0].style.left;
   assert.equal(onBar(team, "projected")[0].style.left, marker);
   assert.equal(onBar(max, "projected")[0].style.left, marker);
-  const last = onBar(max, "jointCoverage")[0].style;
+  const last = onBar(max, "expected")[0].style;
   assert.ok(Math.abs(parseFloat(last.left) + parseFloat(last.width) - parseFloat(marker)) < 1e-8);
   assert.ok(Math.abs(parseFloat(marker) - 100 * 5 / 24) < 1e-8);
   assert.equal(onBar(weekly, "resetTick")[0].style.left, onBar(weekly, "projected")[0].style.left);
   elements.timelineWeek.onclick();
-  render(accounts);
+  const [week, first] = render(accounts);
   assert.equal(elements.timelineWeek["aria-pressed"], "true");
-  assert.equal(elements.coveragePreview.children.length, 1);
-  const [week, weekPool] = elements.coveragePreview.children[0].children;
-  assert.ok(week.children[1].children.some(tick => tick.textContent === "Mon 21"));
-  assert.ok(Math.abs(parseFloat(onBar(weekPool, "horizonTick")[0].style.left) - 100 * 5 / 168) < 1e-8);
-  assert.equal(onBar(weekPool, "poolGap").length, 1);
+  assert.ok(week.children[5].children.some(tick => tick.textContent === "Mon 21"));
+  assert.ok(Math.abs(parseFloat(onBar(first, "horizonTick")[0].style.left) - 100 * 5 / 168) < 1e-8);
+  const pool = ui.coverageGroup("claude", accounts, begin, plan).children[1].children[1];
+  assert.equal(pool.children.filter(s => s.className === "poolGap").length, 1);
+  assert.equal(pool.children.filter(s => s.className === "shortGap").length, 2);
+  assert.deepEqual(onBar(first, "expected")[0].style, pool.children.find(s => s.className === "jointCoverage").style);
   elements.timelineDay.onclick();
   assert.equal(elements.timelineWeek["aria-pressed"], "false");
   render([]);
@@ -1289,12 +1372,13 @@ test("uncertain five-hour data shows stale and missing readings without green co
   plan.short_term = { at, rate: 2, unknown: 1, missing_keys: ["member"], possible_gaps: [{ start: at, end: reset }] };
   for (const stale of [false, true]) {
     if (stale) row.five_hour = { at: new Date(now - 300000).toISOString(), used: 99, reset };
-    ui.drawTimeline([row], now, new Map([["claude", plan]]));
-    const [, pool, member] = elements.coveragePreview.children[0].children;
-    assert.ok(!pool.children[1].children.some(s => s.className === "jointCoverage"));
-    assert.ok(pool.children[1].children.some(s => s.className === "shortGap possible"));
-    assert.ok(member.children[1].children.some(s => s.className === "unestimated"));
-    assert.equal(member.children[0].children[0].textContent, stale ? "5h stale" : "5h unknown");
+    ui.drawConnections(ui.routeOrder([row], now), new Map(), new Map([["claude", plan]]), now);
+    const member = elements.accounts.children[0].children[1];
+    const segments = member.children[5].children;
+    assert.ok(!segments.some(s => s.className === "jointCoverage" || s.className === "shortGap"));
+    assert.ok(segments.some(s => s.className === "unestimated"));
+    if (stale) assert.match(member.children[2].title, /Last known/);
+    else assert.equal(member.children[2].textContent, "No reading");
   }
 });
 

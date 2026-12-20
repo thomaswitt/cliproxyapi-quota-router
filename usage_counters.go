@@ -8,6 +8,8 @@ import (
 
 // One generation attempt, with no request, session or account identifiers.
 type usageEvent struct {
+	projectRoot                               [32]byte
+	projectDir                                string
 	resume                                    resumeSample
 	retryAfter                                string
 	Visit                                     *visitSample

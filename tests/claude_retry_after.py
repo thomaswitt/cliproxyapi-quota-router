@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import signal
+import sys
 import statistics
 import subprocess
 import tempfile
@@ -56,7 +57,7 @@ def worker_checkout(root, env, settings):
     return worker
 
 
-def mcp_run(root, endpoint, budget, retries, timeout, *, worker_key=None):
+def mcp_run(root, endpoint, budget, retries, timeout, *, worker_key=None, project_registry=None):
     mcp = binary("mcp-agents")
     env = {
         "HOME": str(root),
@@ -84,7 +85,16 @@ def mcp_run(root, endpoint, budget, retries, timeout, *, worker_key=None):
             CLAUDE_CODE_RETRY_WATCHDOG="1",
             CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS=str(budget),
         )
-    if worker_key:
+    if project_registry:
+        import shlex
+
+        cwd = worker_checkout(root, env, settings)
+        helper = Path(__file__).resolve().parents[1] / "scripts" / "quota-project"
+        command = shlex.join([sys.executable, str(helper), "register", "--registry", str(project_registry)])
+        hooks = {"SessionStart": [{"hooks": [{"type": "command", "command": command, "timeout": 4}]}]}
+        (root / ".claude").mkdir()
+        (root / ".claude/settings.json").write_text(json.dumps({"hooks": hooks}))
+    elif worker_key:
         settings["ANTHROPIC_CUSTOM_HEADERS"] = "X-Quota-Pacing: worker-long"
         cwd = worker_checkout(root, env, settings)
     else:

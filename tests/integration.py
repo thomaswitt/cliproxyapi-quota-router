@@ -1,5 +1,6 @@
 """Exercise CPA's native plugin loader, HTTP management, real retries and SSE.
 Usage: python3 tests/integration.py /path/to/CLIProxyAPI-8.1.31 [--serve]
+Use --projects to test the Claude Code MCP SessionStart hook with a linked worktree.
 Use --pacing for the isolated pre-selection HTTP pilot and marker checks.
 Use --pacing-claude to also run a Claude Code MCP worker against that host.
 Schema 14+ is detected automatically. Set QR_TEST_AFFINITY=1 for the local prototype.
@@ -318,7 +319,7 @@ def capabilities(source):
     }, official
 
 
-def run(source, folder, serve, pacing=False, claude=False):
+def run(source, folder, serve, pacing=False, claude=False, projects=False):
     migrate_from = os.environ.get("QR_MIGRATE_FROM")
     expected, official = capabilities(source)
     initial, initial_official = capabilities(Path(migrate_from)) if migrate_from else (expected, official)
@@ -447,6 +448,10 @@ def run(source, folder, serve, pacing=False, claude=False):
             },
         },
     }
+    if projects:
+        registry = folder / "projects"
+        registry.mkdir(mode=0o700)
+        cfg["plugins"]["configs"][PLUGIN].update(project_registry_dir=str(registry), accounts={})
     config = folder / "config.yaml"
     if pacing:
         assert official and not migrate_from
@@ -610,6 +615,28 @@ def run(source, folder, serve, pacing=False, claude=False):
     p = start(initial_host)
     try:
         eventually(lambda: overview()["accounts"] == [])
+        if projects:
+            from claude_retry_after import mcp_run
+
+            add_accounts(["team"])
+            eventually(lambda: MODEL in status()["team.json"]["models"])
+            assert overview()["projects_enabled"]
+            Provider.release.set()
+            Provider.quota_release.set()
+            with tempfile.TemporaryDirectory() as home:
+                assert mcp_run(Path(home), url, 0, 1, 45, worker_key=client, project_registry=registry)
+            assert list(registry.glob("*.json")), "SessionStart did not register a session"
+            start = int(time.time()) // 300 * 300
+            query = {"edges": [start - 300, start + 300], "provider": "claude"}
+            def project_rows():
+                report = json.loads(api(MANAGEMENT + "/statistics", "POST", {**query, "projects": True})[0])
+                return report["projects"]["rows"]
+
+            rows = eventually(project_rows)
+            assert any(row["project"] == "main" and row["success"] for row in rows), rows
+            assert "projects" not in json.loads(api(MANAGEMENT + "/statistics", "POST", query)[0])
+            print("PASS: Claude Code MCP linked worktree → SessionStart → local proxy → SQLite → Projects")
+            return
         if pacing:
             add_accounts(["team"])
             eventually(lambda: MODEL in status()["team.json"]["models"])
@@ -1539,9 +1566,10 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("source", type=Path)
     cli.add_argument("--serve", action="store_true")
+    cli.add_argument("--projects", action="store_true")
     cli.add_argument("--pacing", action="store_true")
     cli.add_argument("--pacing-claude", action="store_true")
     args = cli.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     with tempfile.TemporaryDirectory(prefix="weekly-quota-test-") as work:
-        run(args.source.resolve(), Path(work), args.serve, args.pacing or args.pacing_claude, args.pacing_claude)
+        run(args.source.resolve(), Path(work), args.serve, args.pacing or args.pacing_claude, args.pacing_claude, args.projects)

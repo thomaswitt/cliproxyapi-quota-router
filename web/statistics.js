@@ -227,6 +227,8 @@ const usageReport = (() => {
   const filters = { provider: "", account: "", model: "" };
   let range = "today", metric = "total", group = "model";
   let report, pending;
+  let project, projectBy, savedFilters;
+  let choices = { accounts: {}, models: [] };
 
   function groupRows(rows, key) {
     const groups = new Map();
@@ -236,6 +238,156 @@ const usageReport = (() => {
       groups.get(label).push(row);
     }
     return groups;
+  }
+
+  const projectColors = ["var(--green)", "#a3b8f5", "#c6abed", "#f2bc71"];
+  const projectGroups = new Map([
+    ["epic", { label: "Epic task", title: "Epic tasks", color: projectColors[0] }],
+    ["bug", { label: "Bug", title: "Bugs", color: projectColors[1] }],
+    ["issue", { label: "Issue", title: "Issues", color: projectColors[2] }],
+    ["backlog", { label: "Backlog", title: "Backlog", color: projectColors[3] }],
+    ["micro", { label: "Micro", title: "Micro", color: "#7ad1e6" }],
+  ]);
+  const projectLabels = { project_id: "Project", group: "Worker group", issue: "GitHub issue", model: "Model" };
+  const isProject = id => id && id !== "unassigned" && id !== "unmeasured";
+
+  function projectName(dimension, key, rows) {
+    if (dimension === "project_id") return rows[0].project;
+    if (dimension === "group") return projectGroups.get(key)?.title || key || "No worker group";
+    if (dimension === "issue") return key ? "#" + key : "No issue linked";
+    return modelLabel(key);
+  }
+
+  function issueCell(tag, label, rows) {
+    const repo = rows?.[0]?.github_repo;
+    if (!/^#[1-9]\d*$/.test(label) || !repo || !rows.every(row => row.github_repo === repo))
+      return el(tag, label);
+    const cell = el(tag);
+    const link = el("a", label, "issueLink");
+    link.href = "https://github.com/" + repo + "/issues/" + label.slice(1);
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = "Open " + repo + label + " on GitHub in a new tab";
+    cell.append(link);
+    return cell;
+  }
+
+  function projectTable(rows, sum) {
+    const table = el("table");
+    const header = table.createTHead().insertRow();
+    const issue = projectBy === "issue";
+    const showGroup = issue && rows.some(r => r.group);
+    const showParent = issue && rows.some(r => r.parent);
+    const labels = [projectLabels[projectBy]];
+    if (showGroup) labels.push("Worker group");
+    if (showParent) labels.push("Parent epic");
+    labels.push("Attempts", "Tokens", "Token share", "Est. API cost");
+    header.append(...labels.map(name => el("th", name)));
+    const groups = groupRows(rows, r => r[projectBy] || "");
+    const entries = Array.from(groups, ([id, values]) => ({
+      id, values, name: projectName(projectBy, id, values), totals: usageTotals(values),
+      unknown: projectBy === "project_id" ? !isProject(id) : !id,
+    })).sort((a, b) => a.unknown - b.unknown || b.totals.total - a.totals.total || a.name.localeCompare(b.name));
+    const body = table.createTBody(), foot = table.createTFoot();
+    function line(parent, entry, index) {
+      const { id, name, totals, values, unknown } = entry;
+      const tr = parent.insertRow();
+      const first = issue ? issueCell("th", name, values) : el("th");
+      first.scope = "row";
+      if (unknown) tr.className = "projectUnknown";
+      if (values && !project && !unknown) {
+        const button = el("button", name, "projectLink");
+        button.onclick = () => {
+          project = { id, name };
+          projectBy = values.some(r => r.group) ? "group" : "model";
+          renderProjects();
+          byId("projectsBack").focus();
+        };
+        first.append(button);
+      } else if (!issue) first.textContent = name;
+      tr.append(first);
+      if (issue) {
+        // A ticket can move between groups or epics during the selected period.
+        const attribute = (key, format) => {
+          if (!values || !id) return "—";
+          const set = new Set(values.map(r => r[key] || ""));
+          return set.size > 1 ? "Multiple" : format(values[0][key]);
+        };
+        if (showGroup) tr.append(el("td", attribute("group", group => projectGroups.get(group)?.label || group || "—")));
+        if (showParent) tr.append(issueCell("td", attribute("parent", n => n ? "#" + n : values[0].group === "epic" ? "Unknown" : "—"), values));
+      }
+      const tokens = el("td", compact.format(totals.total));
+      tokens.title = fmt(totals.total);
+      const shareCell = el("td", undefined, "projectShare");
+      const meter = el("div", undefined, "projectMeter");
+      if (values && sum.total) {
+        const track = el("div", undefined, "statsTrack");
+        const bar = el("i");
+        bar.style.width = totals.total * 100 / sum.total + "%";
+        const color = (projectBy === "group" || issue) && projectGroups.get(values[0].group)?.color;
+        bar.style.background = unknown ? "#898e82" : color || projectColors[index % projectColors.length];
+        track.append(bar);
+        meter.append(track);
+      }
+      meter.append(el("span", observedShare(totals.total, sum.total)));
+      shareCell.append(meter);
+      tr.append(el("td", fmt(totals.attempts)), tokens, shareCell, el("td", estimated(totals)));
+    }
+    entries.forEach((entry, i) => line(body, entry, i));
+    line(foot, { name: "Total", totals: sum });
+    stackLabels(table, header, body);
+    stackLabels(table, header, foot);
+    byId("projectRows").replaceChildren(table);
+  }
+
+  function renderProjects() {
+    const { projects, available, enabled, run_dropped } = report;
+    const all = projects?.rows || [];
+    const rows = project ? all.filter(row => row.project_id === project.id) : all;
+    const sum = project ? usageTotals(rows) : report.sum;
+    const info = [];
+    if (!enabled) info.push("SQLite history is paused.");
+    if (run_dropped) info.push("Some usage reports were dropped. Totals may be incomplete.");
+    if (!available) info.push("No SQLite history available.");
+    else if (!projects) info.push("Project tracking is disabled. Reload the dashboard.");
+    else {
+      if (!projects.available) info.push("Project data source unavailable. Check the local project registry.");
+      if (!rows.length) info.push("No recorded Claude usage for these dates and filters.");
+      else if (rows.every(r => r.project_id === "unmeasured"))
+        info.push("Only new Claude usage after setup can be linked to projects.");
+      else if (rows.every(r => r.project_id === "unassigned"))
+        info.push("No project matches. Check the SessionStart hook and start Claude Code in a Git repository.");
+      else if (rows.some(r => r.project_id === "unmeasured")) {
+        if (projects.first_bucket >= report.edges[0])
+          info.push("Project data starts around " + stamp(projects.first_bucket) + ".");
+        info.push("Not measured includes earlier usage and gaps in tracking.");
+      }
+    }
+    notice(info.join(" "));
+    byId("statsTitle").hidden = !!project;
+    byId("projectsBack").hidden = byId("projectName").hidden = !project;
+    byId("projectName").textContent = project ? rows[0]?.project || project.name : "";
+    byId("projectsContent").hidden = !available || !rows.length;
+    if (!rows.length || !available) return;
+    const groups = byId("projectGroup");
+    const dimensions = project ? ["model", ...["group", "issue"].filter(field => rows.some(r => r[field]))] : ["project_id"];
+    if (!dimensions.includes(projectBy)) projectBy = dimensions[0];
+    groups.hidden = dimensions.length < 2;
+    for (const button of groups.children) {
+      button.hidden = !dimensions.includes(button.value);
+      button.setAttribute("aria-pressed", String(projectBy === button.value));
+    }
+    byId("projectBreakdown").textContent = projectBy === "issue" ? "By GitHub issue" : "By " + projectLabels[projectBy].toLowerCase();
+    const attributed = rows.reduce((tokens, r) => tokens + (isProject(r.project_id) ? r.total_tokens : 0), 0);
+    metrics("projectTotals", [
+      ["Tokens", compact.format(sum.total)], ["Provider attempts", fmt(sum.attempts)],
+      ["Est. API cost", estimated(sum)],
+      project ? ["Input from cache", share(sum)] :
+        ["Tokens linked to projects", observedShare(attributed, sum.total), "", attributed ? "metric-good" : ""],
+    ]);
+    projectTable(rows, sum);
+    byId("projectPricing").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) +
+      " attempts priced at API rates" + (sum.priced < sum.attempts ? " · * Partial estimates" : "");
   }
 
   function metrics(id, entries) {
@@ -1605,13 +1757,22 @@ const usageReport = (() => {
   }
 
   function options({ accounts = {}, models = [] }) {
-    const choices = [
+    choices = { accounts, models };
+    const projects = provider === "projects";
+    const fields = [
       ["provider", "All providers", Object.values(accounts)],
       ["account", "All accounts", Object.keys(accounts).filter(a => !filters.provider || accounts[a] === filters.provider)],
       ["model", "All models", models],
     ];
-    for (const [field, label, values] of choices) {
+    for (const [field, label, values] of fields) {
       const node = filterNode(field);
+      if (projects && field === "provider") {
+        const claude = el("option", "Claude");
+        claude.value = "claude";
+        node.replaceChildren(claude);
+        node.title = "Project usage is available for Claude Code only";
+        continue;
+      }
       node.title = filters[field] || label;
       const all = el("option", label);
       all.value = "";
@@ -1686,7 +1847,7 @@ const usageReport = (() => {
     byId("statsFootnote").textContent = notes.join(" ");
   }
 
-  function close() {
+  function close(leaving = true) {
     const dialog = byId("more-" + section);
     if (dialog.open) dialog.close();
     pending?.abort();
@@ -1694,11 +1855,30 @@ const usageReport = (() => {
     report = null;
     byId("statsExport").disabled = true;
     byId("statsContent").hidden = true;
+    byId("projectsContent").hidden = true;
+    if (leaving && savedFilters) {
+      Object.assign(filters, savedFilters);
+      project = savedFilters = undefined;
+      byId("projectRows").replaceChildren();
+      byId("projectName").textContent = "";
+    }
     byId("statisticsPanel").removeAttribute("aria-busy");
   }
 
   async function refresh() {
-    if (provider !== "statistics" || !key) return;
+    if (!reportTab() || !key) return;
+    const projects = provider === "projects";
+    if (projects && !savedFilters) {
+      savedFilters = { ...filters };
+      if (filters.provider === "codex" || choices.accounts[filters.account] === "codex" || filters.model.startsWith("gpt-"))
+        filters.account = filters.model = "";
+      filters.provider = "claude";
+    }
+    byId("statsTitle").textContent = projects ? "Projects" : "Statistics";
+    byId("statsTitle").hidden = !!project;
+    byId("projectsBack").hidden = byId("projectName").hidden = !project;
+    byId("statsProvider").disabled = byId("statsExport").hidden = byId("statsTabs").hidden = projects;
+    if (!report) options(choices);
     pending?.abort();
     const now = new Date();
     const earliest = new Date(now);
@@ -1714,7 +1894,7 @@ const usageReport = (() => {
     byId("statsFromLabel").textContent = from.value || "From";
     byId("statsThroughLabel").textContent = through.value || "Through";
     if (!edges.length) {
-      close();
+      close(false);
       byId("statsDates").textContent = "";
       notice("Choose a start and end date within the last 90 days.");
       return;
@@ -1725,6 +1905,7 @@ const usageReport = (() => {
       report = null;
       byId("statsExport").disabled = true;
       byId("statsContent").hidden = true;
+      byId("projectsContent").hidden = true;
     }
     byId("statsDates").textContent = title(edges[0]) + (hourly ? "" : " – " + title(edges.at(-2)));
     byId("statisticsPanel").setAttribute("aria-busy", "true");
@@ -1734,7 +1915,7 @@ const usageReport = (() => {
       const res = await request(api + "/statistics", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ edges, ...filters }),
+        body: JSON.stringify({ edges, ...filters, ...(projects && { projects: true }) }),
         signal: read.signal,
       });
       const data = await res.json();
@@ -1742,7 +1923,7 @@ const usageReport = (() => {
       // Overview polling pauses on this tab. Reuse its host-validated live
       // projection, independently of the selected history period.
       let live;
-      if (data.available && data.plan_lifetimes) {
+      if (!projects && data.available && data.plan_lifetimes) {
         try {
           live = await readDashboard(read.signal, Intl.DateTimeFormat().resolvedOptions().timeZone);
         } catch (e) {
@@ -1752,10 +1933,14 @@ const usageReport = (() => {
       }
       const coverageBySlot = statisticsCoverage(edges, data.coverage ?? [], Math.floor(Date.now() / 1000));
       report = { ...data, edges, hourly, filters: { ...filters }, coverageBySlot, sum: usageTotals(data.usage) };
-      render(live);
+      if (projects) {
+        options(report);
+        renderProjects();
+      } else render(live);
     } catch (e) {
       if (pending !== read) return;
       byId("statsContent").hidden = true;
+      byId("projectsContent").hidden = true;
       byId("statsExport").disabled = true;
       if (!key) {
         provider = "all";
@@ -1781,7 +1966,7 @@ const usageReport = (() => {
     };
   }
   function reload() {
-    close();
+    close(false);
     void refresh();
   }
   function filterNode(field) {
@@ -1791,12 +1976,13 @@ const usageReport = (() => {
     filterNode(field).onchange = e => {
       filters[field] = e.target.value;
       if (field === "provider") filters.account = filters.model = "";
+      if (savedFilters) savedFilters = { ...filters };
       if (report) options(report);
       reload();
     };
   }
   byId("statsExport").onclick = () => {
-    if (!report?.usage.length) return;
+    if (provider !== "statistics" || !report?.usage.length) return;
     const link = el("a");
     link.download = "usage-" + title(report.edges[0]) + "-to-" + title(report.edges.at(-2)) + ".csv";
     link.href = URL.createObjectURL(new Blob([statisticsCSV(report)], { type: "text/csv;charset=utf-8" }));
@@ -1849,8 +2035,17 @@ const usageReport = (() => {
     group = value;
     if (report) breakdown();
   });
+  select("projectGroup", value => {
+    projectBy = value;
+    if (report) renderProjects();
+  });
+  byId("projectsBack").onclick = () => {
+    project = undefined;
+    if (report) renderProjects();
+    byId("tab-projects").focus();
+  };
   setInterval(() => {
-    if (!document.hidden && !pending && provider === "statistics") void refresh();
+    if (!document.hidden && !pending && reportTab()) void refresh();
   }, 60000);
   return { refresh, close, show };
 })();

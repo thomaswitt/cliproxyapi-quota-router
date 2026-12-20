@@ -219,6 +219,9 @@ a {
 .forecastMetric { align-items: baseline; gap: 0 10px; flex-wrap: wrap; }
 .forecastMetric strong { font-size: clamp(24px, 2.6vw, 29px); font-weight: 670; letter-spacing: -.04em; line-height: 1.3; }
 .forecastMetric span { color: var(--muted); font-size: 14px; }
+.forecastMetric.accountRisk { margin: 12px 0; }
+.forecastMetric.accountRisk span { color: var(--ink); font-size: 19px; font-weight: 600; }
+.forecastCard .riskNote { margin-top: 16px; padding-top: 10px; border-top: 1px solid var(--line); }
 .forecastCard .chartScale { color: var(--muted); font-size: 11px; }
 .forecastCard .chartScale > :first-child { color: var(--ink); }
 .forecastCard .lane { height: 15px; overflow: hidden; margin: 3px 0; }
@@ -269,20 +272,13 @@ a {
 #trafficDialog .requestChart { flex-grow: 2; }
 #trafficDialog #history { height: 90px; }
 #trafficDialog #activeCount { font-size: 40px; }
-#accounts {
-  border: 1px solid var(--line);
-  border-radius: 13px;
-  background: var(--surface);
-  overflow: hidden;
-  font-variant-numeric: tabular-nums;
-}
 .connectionRow {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(112px, 1fr) repeat(2, minmax(0, 1fr)) minmax(134px, 1.05fr) 9px;
+  grid-template-columns: minmax(178px, 1.58fr) minmax(94px, .75fr) repeat(2, minmax(96px, .8fr)) minmax(100px, .78fr) minmax(284px, 2.7fr) 8px;
   align-items: center;
-  gap: 21px;
-  padding: 7px 17px;
+  gap: 14px;
+  padding: 8px 17px;
   font-size: 13px;
   text-align: left;
 }
@@ -291,17 +287,21 @@ button.connectionRow {
   border-top: 1px solid var(--line);
   border-radius: 0;
   background: none;
-  min-height: 46px;
+  min-height: 55px;
 }
-button.connectionRow.isServing { background: #1b2c25; }
+button.connectionRow.isServing { background: #1b2c25; box-shadow: inset 3px 0 var(--green); }
+button.connectionRow.isAtRisk { background: #2a271e; box-shadow: inset 3px 0 var(--amber); }
 button.connectionRow:hover { background: #ffffff09; }
-button.connectionRow:focus-visible { outline-offset: -2px; }
+button.connectionRow:focus { outline: 2px solid var(--green); outline-offset: -2px; }
 .connectionRow > span { min-width: 0; }
-.connectionLabels { color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 550; font-size: 11px; min-height: 34px; }
+.connectionLabels { background: #1c1e1a; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 550; font-size: 11px; min-height: 34px; }
+.connectionLabels .dates { text-transform: none; letter-spacing: normal; }
 .connectionLabels::after { display: none; }
 .connectionName { gap: 9px; overflow-wrap: anywhere; }
 .connectionName b { font-weight: 530; }
 .connectionState, .nextReset { color: var(--muted); }
+.connectionRow > .nextReset { display: block; }
+.nextReset small { display: block; font-size: 11px; }
 .connectionState { gap: 8px; }
 .connectionState::before { flex: none; width: 10px; height: 10px; content: ""; border: 1.5px solid #93998c; border-radius: 50%; }
 .connectionState.serving { color: var(--green); font-weight: 600; }
@@ -335,7 +335,11 @@ button.connectionRow:focus-visible { outline-offset: -2px; }
 }
 .connectionState.disabled::before { background: var(--line); border: none; }
 .readError { color: var(--amber); font-weight: bold; }
-.compactBalance { gap: 7px; color: var(--muted); }
+.connectionState.reserveHeld, .compactBalance .meter.low + span { color: var(--amber); }
+.connectionState.weeklyExhausted, .connectionState.fiveHourLimited { color: var(--red); }
+.compactBalance { gap: 2px 6px; flex-wrap: wrap; color: var(--muted); }
+.compactBalance small { width: 100%; font-size: 11px; }
+.compactBalance .meter.low i { background: var(--amber); }
 .compactBalance .meter { flex: 1; height: 6px; margin: 0; }
 .compactBalance .meter + span { width: 49px; text-align: right; color: var(--ink); }
 .compactBalance .meter + .historicalValue {
@@ -728,14 +732,54 @@ summary span {
   font-weight: 400;
 }
 #quotaTimeline {
-  margin: 20px 0 7px;
-  padding: 14px 18px;
+  margin-bottom: 7px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 13px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
 }
-.timelineHead, .timelineRange { display: flex; align-items: center; }
-.timelineHead { justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sessionOrder, .sessionChoices, .sessionChoice, .timelineHead, .timelineRange, #quotaTimeline label {
+  display: flex;
+  align-items: center;
+}
+.sessionOrder, .timelineHead {
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  padding: 9px 17px;
+  border-bottom: 1px solid var(--line);
+}
+.sessionOrder { background: #23261f; font-size: 13px; font-weight: 550; }
+#quotaTimeline label { gap: 10px; white-space: nowrap; flex-wrap: wrap; max-width: 100%; }
+#quotaTimeline select {
+  max-width: min(230px, 100%);
+  border: 1px solid #44493f;
+  border-radius: 8px;
+  padding: 7px 10px;
+  color: var(--ink);
+  background: var(--surface);
+  font: inherit;
+  font-weight: 550;
+}
+.sessionChoices { flex-wrap: wrap; gap: 5px 12px; min-width: 0; overflow-wrap: anywhere; }
+.sessionChoices > span b { color: var(--amber); }
+.sessionChoice { gap: 7px; padding: 4px 0; background: none; border: 0; text-align: left; }
+.sessionChoice:first-child, .sessionChoice:hover { color: var(--green); }
+.sessionChoice + .sessionChoice::before { content: "→"; color: #888e80; margin-right: 5px; }
+.sessionChoice small { color: var(--amber); background: #f2bc7112; border-radius: 4px; padding: 1px 5px; white-space: nowrap; font-size: 11px; }
+.sessionRank {
+  flex: none;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 22px;
+  width: 22px;
+  font-weight: 650;
+  text-align: center;
+  background: var(--line);
+  color: #c9cdbf;
+}
+.sessionRank.first { background: #294f42; color: #a7f1d5; }
+.timelineHead { justify-content: space-between; font-size: 12px; color: var(--muted); }
 .timelineRange { padding: 3px; border-radius: 9px; background: var(--bg); }
 .timelineRange button {
   padding: 6px 12px;
@@ -748,26 +792,32 @@ summary span {
 }
 .timelineRange button:hover { color: var(--ink); }
 .timelineRange [aria-pressed=true] { color: #a7f1d5; background: #30483d; }
-#quotaTimeline .coverageGroup { margin-top: 12px; }
-#quotaTimeline .coverageGroup + .coverageGroup { padding-top: 10px; }
-#quotaTimeline .coverageKey { margin-top: 14px; padding-top: 11px; border-top: 1px solid var(--line); }
-#quotaTimeline .timelineName { font-size: 12px; color: var(--ink); }
-#quotaTimeline .timelineName b { white-space: nowrap; font-weight: 550; }
-#quotaTimeline .timelineName b:not([class]) { color: var(--muted); }
-#quotaTimeline .timelineRow { margin-top: 7px; }
-#quotaTimeline .poolRow { margin-bottom: 10px; }
-#quotaTimeline .poolRow .lane { height: 19px; }
-#quotaTimeline .poolRow .poolGap { line-height: 19px; }
-@media (width > 740px) {
-  #quotaTimeline .timelineRow { grid-template-columns: minmax(270px, 30%) minmax(0, 1fr); }
+#quotaTimeline .coverageKey { padding: 11px 17px; border-top: 1px solid var(--line); }
+.connectionRow .lane { height: 14px; }
+.connectionRow .lane .dayTick { z-index: 1; }
+.connectionRow .lane .resetTick { z-index: 2; }
+.connectionRow .lane .activeTick {
+  position: absolute;
+  width: 5px;
+  height: 16px;
+  left: 0;
+  top: -1px;
+  background: var(--green);
+  border-radius: 2px;
+}
+.connectionRow .lane .blocked, #quotaTimeline .gapKey::before { background: #794845; }
+.connectionRow .lane .reserve, #quotaTimeline .reserveKey::before { background: #41453b; }
+.connectionRow .lane .expected, .coverageKey .returnKey::before {
+  background: repeating-linear-gradient(125deg, #588f79 0 3px, #324d41 3px 6px);
+}
+.connectionRow .lane .shortGap, #quotaTimeline .shortKey::before {
+  background: repeating-linear-gradient(125deg, var(--amber) 0 3px, #57402a 3px 6px);
 }
 @media (width <= 740px) {
-  #quotaTimeline { padding: 12px; }
-  #quotaTimeline .poolRow b { display: block; }
-  #quotaTimeline .timelineRow { row-gap: 3px; }
-  #quotaTimeline .coverageKey { font-size: 11px; gap: 4px 12px; }
+  .timelineHead, .sessionOrder { padding: 8px 10px; }
+  .sessionChoice { font-size: 12px; }
+  #quotaTimeline .coverageKey { font-size: 11px; gap: 4px 12px; padding: 10px; }
   .timelineRange button { padding: 5px 8px; font-size: 12px; }
-  .timelineHead h2 { font-size: 16px; }
 }
 .coverageHead, .coverageKey, .coverageKey span, .coverageScale h3, .gapList, .gapList li {
   display: flex;
@@ -1551,6 +1601,9 @@ label input {
 @media (max-width: 1030px) {
   .connectionRow { gap: 10px; padding-inline: 12px; font-size: 12px; }
   .connectionLabels { font-size: 10px; }
+  .connectionRow { grid-template-columns: minmax(0,2fr) 99px repeat(2, minmax(0,1fr)) 119px 8px; }
+  .connectionRow > :nth-child(6) { grid-column: 1 / -1; }
+  .connectionRow::after { grid-area: 1 / -2; }
   .forecastCard { padding: 13px 15px; }
   .forecastMetric strong { font-size: 23px; }
   .connectionName { gap: 6px; }
@@ -1561,7 +1614,6 @@ label input {
 @media (max-width: 900px) {
   #trafficButton { width: 100%; }
   #trafficButton .spark { margin-left: auto; }
-  .connectionRow { grid-template-columns: minmax(0,2fr) 99px repeat(2, minmax(0,1fr)) 119px 8px; }
   .compactBalance .meter + span { width: 43px; }
   #forecastCards { gap: 10px; }
 }
@@ -1569,7 +1621,7 @@ label input {
   #forecastCards { grid-template-columns: 1fr; }
   .connectionRow {
     grid-template-columns: minmax(0,1.35fr) repeat(2,minmax(0,1fr)) 8px;
-    grid-template-areas: "account state state arrow" "reset short week arrow";
+    grid-template-areas: "account state state arrow" "reset short week arrow" "timeline timeline timeline timeline";
     gap: 8px 12px;
   }
   .connectionRow::after { grid-area: arrow; }
@@ -1578,7 +1630,8 @@ label input {
   .connectionRow > :nth-child(3) { grid-area: short; }
   .connectionRow > :nth-child(4) { grid-area: week; }
   .connectionRow > :nth-child(5) { grid-area: reset; }
-  .connectionLabels { grid-template-areas: "reset short week arrow"; }
+  .connectionRow > :nth-child(6) { grid-area: timeline; }
+  .connectionLabels { grid-template-areas: "reset short week arrow" "timeline timeline timeline timeline"; }
   .connectionLabels > :nth-child(-n+2) { display: none; }
   button.connectionRow { padding-block: 10px; }
   .connectionRow > .connectionName { grid-column: 1 / 3; margin-right: 52px; }

@@ -985,6 +985,139 @@ function renderedText(node) {
   return [node.textContent, ...node.children.map(renderedText)].filter(Boolean).join(" ");
 }
 
+test("Projects stays out of the tab order until the plugin reports a configured source", () => {
+  const { ui, elements } = setup();
+  const tab = provider => {
+    const node = ui.document.getElementById("tab-" + provider);
+    node.dataset = { provider };
+    node.lastChild = {};
+    return node;
+  };
+  const all = tab("all"), stats = tab("statistics"), projects = tab("projects");
+  elements.providers.append(all, stats, projects);
+  ui.drawTabs();
+  assert.equal(projects.hidden, true);
+  let destination;
+  ui.chooseTab = tab => { destination = tab; };
+  const pressEnd = () => elements.providers.onkeydown({ target: all, key: "End", preventDefault() {} });
+  pressEnd();
+  assert.equal(destination, stats);
+  vm.runInContext("snapshot.projects_enabled = true", ui);
+  ui.drawTabs();
+  pressEnd();
+  assert.equal(destination, projects);
+  vm.runInContext('provider = "projects"', ui);
+  ui.drawTabs();
+  assert.equal(projects.hidden, false);
+  assert.equal(projects["aria-selected"], "true");
+  assert.equal(elements.statisticsPanel["aria-labelledby"], "tab-projects");
+  assert.equal(stats.tabIndex, -1);
+});
+
+test("Projects shares Claude filters, hides private dimensions per repository and keeps CSV clean", async () => {
+  const rows = [
+    { ...base, project_id: "one", project: "vendis", github_repo: "owner/example", group: "epic", issue: 1042, parent: 1000 },
+    { ...base, project_id: "one", project: "vendis", github_repo: "owner/example", group: "epic", issue: 1042, parent: 1000 },
+    { ...base, project_id: "one", project: "vendis", group: "epic", issue: 1051 },
+    { ...base, project_id: "one", project: "vendis" },
+    { ...base, project_id: "two", project: "airfield-directory" },
+    { ...base, project_id: "unassigned", project: "Unassigned" },
+    { ...base, project_id: "unmeasured", project: "Not measured" },
+  ];
+  const calls = [];
+  const { ui, elements } = setup(async (_, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    return { ok: true, json: () => ({
+      enabled: true, available: true, usage: rows, quota: [], timing: [],
+      accounts: { A: "claude", B: "codex" }, models: [base.model],
+      projects: body.projects && { available: true, first_bucket: body.edges[0] + 300, rows },
+    }) };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  const filter = async (id, value) => {
+    elements[id].onchange({ target: { value } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const dimensions = ["model", "group", "issue"].map(value => {
+    const button = ui.document.createElement("button");
+    button.value = value;
+    button.getAttribute = key => button[key];
+    elements.projectGroup.append(button);
+    return button;
+  });
+  await report.refresh();
+  await filter("statsAccount", "A");
+  await filter("statsModel", base.model);
+  const initial = calls.at(-1);
+  assert.equal(initial.projects, undefined);
+  report.close();
+  vm.runInContext('provider = "projects"', ui);
+  await report.refresh();
+  assert.deepEqual(calls.at(-1), { ...initial, provider: "claude", projects: true });
+  assert.equal(elements.statsExport.hidden, true);
+  assert.equal(elements.statsTabs.hidden, true);
+  assert.equal(elements.statsProvider.disabled, true);
+  assert.match(renderedText(elements.projectTotals), /Tokens 805 .*7 .*71.43%/);
+  assert.match(elements.statsNotice.textContent, /Project data starts around .*Not measured/);
+  assert.match(renderedText(elements.projectRows), /vendis .*airfield-directory .*Not measured .*Unassigned .*Total 7 805/);
+  assert.doesNotMatch(ui.statisticsCSV({ edges: initial.edges, usage: rows }), /vendis|airfield|1042/);
+  elements.projectsBack.focus = ui.document.getElementById("tab-projects").focus = () => {};
+  const open = i => elements.projectRows.children[0].children[1].children[i].children[0].children[0].onclick();
+  open(0);
+  assert.match(renderedText(elements.projectRows), /Epic tasks 3 345 .*No worker group 1 115/);
+  elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
+  assert.match(renderedText(elements.projectRows), /#1042 Epic task #1000 2 230 .*#1051 Epic task Unknown .*No issue linked .*Total — — 4 460/);
+  const [linked, plain] = elements.projectRows.children[0].children[1].children;
+  for (const [index, number] of [[0, 1042], [2, 1000]]) {
+    const link = linked.children[index].children[0];
+    assert.equal(link.href, "https://github.com/owner/example/issues/" + number);
+    assert.equal(link.target, "_blank");
+    assert.equal(link.rel, "noopener noreferrer");
+  }
+  assert.equal(plain.children[0].children.length, 0);
+  rows[0].parent = rows[1].parent = 0;
+  await report.refresh();
+  assert.doesNotMatch(renderedText(elements.projectRows), /Parent epic|Unknown/);
+  elements.projectsBack.onclick();
+  open(1);
+  assert.equal(elements.projectGroup.hidden, true);
+  assert.equal(elements.projectBreakdown.textContent, "By model");
+  assert.match(renderedText(elements.projectRows), /Opus 5.5 1 115/);
+  rows[4].issue = 451;
+  await report.refresh();
+  assert.equal(dimensions[1].hidden, true);
+  assert.equal(dimensions[2].hidden, false);
+  elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
+  assert.doesNotMatch(renderedText(elements.projectRows), /Worker group|Parent epic/);
+  assert.match(renderedText(elements.projectRows), /#451 1 115/);
+  report.close();
+  vm.runInContext('provider = "statistics"', ui);
+  await report.refresh();
+  assert.deepEqual(calls.at(-1), initial);
+  assert.equal(elements.projectRows.children.length, 0);
+  assert.equal(elements.statsExport.hidden, false);
+});
+
+test("Projects separates missing measurement from zero usage and exposes partial pricing", async () => {
+  const rows = [{ ...base, project_id: "unmeasured", project: "Not measured" }];
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => ({
+    enabled: true, available: true, usage: rows, projects: { available: false, rows },
+  }) }));
+  const report = vm.runInContext('key = "fixture"; provider = "projects"; usageReport', ui);
+  await report.refresh();
+  assert.match(elements.statsNotice.textContent, /source unavailable.*Only new Claude usage/);
+  assert.match(renderedText(elements.projectRows), /Not measured 1 115/);
+  rows.push({ ...base, project_id: "private", project: "<script>", model: "unpriced" });
+  await report.refresh();
+  assert.match(renderedText(elements.projectRows), /<script> 1 115 .*Not measured .*Total 2 230 .*\*/);
+  assert.match(elements.projectPricing.textContent, /1 of 2 attempts priced .*Partial/);
+  rows.length = 0;
+  await report.refresh();
+  assert.equal(elements.projectsContent.hidden, true);
+  assert.match(elements.statsNotice.textContent, /No recorded Claude usage/);
+});
+
 test("Statistics keeps one menu and date selection across all five views, with a direct pool entry", async () => {
   const calls = [];
   const { ui, elements } = setup(async (url, options) => {

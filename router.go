@@ -28,6 +28,8 @@ type rule struct {
 	Access *reserveAccess `json:"reserve_access,omitempty" yaml:"reserve_access"`
 }
 type settings struct {
+	ProjectRegistryDir       string            `yaml:"project_registry_dir"`
+	ProjectAliases           map[string]string `yaml:"project_aliases"`
 	Enabled                  bool              `yaml:"enabled"`
 	Accounts                 map[string]rule   `yaml:"accounts"`
 	ReserveClients           map[string]string `yaml:"reserve_clients"`
@@ -56,6 +58,16 @@ func parseSettings(raw []byte) (settings, error) {
 		return s, err
 	}
 	s.HistoryPath = path
+	if s.ProjectRegistryDir != "" {
+		if s.ProjectRegistryDir, err = historyPath(s.ProjectRegistryDir); err != nil {
+			return s, errors.New("project_registry_dir must be absolute or start with ~/")
+		}
+	}
+	for id, label := range s.ProjectAliases {
+		if !projectID.MatchString(id) || !projectLabelValid(label) {
+			return s, errors.New("Invalid project alias")
+		}
+	}
 	maps.DeleteFunc(s.ReserveClients, invalidReserveClient)
 	for id, r := range s.Accounts {
 		if strings.TrimSpace(id) == "" || (r.Limit != nil && (math.IsNaN(*r.Limit) || *r.Limit < 0 || *r.Limit > 100)) {
@@ -838,9 +850,10 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 	}
 	return map[string]any{
 		"accounts": rows, "history": history, "error": status, "at": now.UTC(),
-		"worker_pacing":   r.pacing.status(now),
-		"pacing_error":    r.pacing.failed,
-		"reserve_clients": r.reserveNames(),
+		"projects_enabled": r.config.projectsEnabled(),
+		"worker_pacing":    r.pacing.status(now),
+		"pacing_error":     r.pacing.failed,
+		"reserve_clients":  r.reserveNames(),
 		"settings": map[string]bool{
 			"history_enabled":            r.config.HistoryEnabled,
 			"auto_refresh":               r.config.AutoRefresh,

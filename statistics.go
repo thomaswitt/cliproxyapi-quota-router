@@ -19,6 +19,7 @@ import (
 var errStatisticsRange = errors.New("invalid statistics range")
 
 type statisticsQuery struct {
+	Projects bool    `json:"projects"`
 	Edges    []int64 `json:"edges"`
 	Provider string  `json:"provider"`
 	Account  string  `json:"account"`
@@ -116,7 +117,7 @@ func statisticsRows(ctx context.Context, tx *sql.Tx, labels map[string]string, q
 	return out, nil
 }
 
-func statisticsUsageSQL(legacy bool, filter string) string {
+func usageSums(legacy bool) string {
 	var sums []string
 	for _, column := range usageColumns {
 		expression := column
@@ -125,7 +126,11 @@ func statisticsUsageSQL(legacy bool, filter string) string {
 		}
 		sums = append(sums, "sum("+expression+") AS "+column)
 	}
-	return "SELECT provider, account, model, " + strings.Join(sums, ", ") +
+	return strings.Join(sums, ", ")
+}
+
+func statisticsUsageSQL(legacy bool, filter string) string {
+	return "SELECT provider, account, model, " + usageSums(legacy) +
 		" FROM usage_5m WHERE bucket >= ? AND bucket < ?" + filter + " GROUP BY provider, account, model ORDER BY provider, account, model"
 }
 
@@ -141,6 +146,7 @@ const statisticsTimingSQL = `
 	FROM usage_timing_5m WHERE bucket >= ? AND bucket < ?`
 
 type statisticsReport struct {
+	Projects         *projectReport    `json:"projects,omitempty"`
 	Pacing           pacingReport      `json:"pacing"`
 	CacheResumptions []cacheResumeRow  `json:"cache_resumptions"`
 	CacheHealth      []cacheHealthRow  `json:"cache_health"`
@@ -332,6 +338,9 @@ func (s *statisticsReport) choices(ctx context.Context, tx *sql.Tx, labels, prov
 		}
 		accountLabel(labels, account)
 		providers[account] = provider
+		if s.Projects != nil && provider != "claude" {
+			continue
+		}
 		if !models[model] {
 			s.Models = append(s.Models, model)
 			models[model] = true
@@ -340,6 +349,9 @@ func (s *statisticsReport) choices(ctx context.Context, tx *sql.Tx, labels, prov
 	// A terminal gate rejection can be the only trace of a requested
 	// model. Keep it selectable even when no provider attempt ran.
 	for _, row := range s.Routing {
+		if s.Projects != nil && row["provider"] != "claude" {
+			continue
+		}
 		if row["kind"] == "request_outcome" {
 			if account := row["account"].(string); account != "" {
 				s.Accounts[account] = row["provider"].(string)
@@ -468,6 +480,12 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		Accounts: map[string]string{}, Models: []string{}, FiveHour: []map[string]any{},
 		Bindings: []bindingSummary{}, Restores: []map[string]any{},
 		Usage: []map[string]any{}, Timing: []map[string]any{}, Quota: []map[string]any{}}
+	if q.Projects && cfg.projectsEnabled() {
+		if q.Provider == "" {
+			q.Provider = "claude"
+		}
+		report.Projects = newProjectReport(cfg)
+	}
 	db, err := historyDatabase(cfg.HistoryPath, true)
 	if err != nil || db == nil {
 		return report, err
@@ -481,38 +499,40 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	defer tx.Rollback()
-	report.Quota, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "weekly")
-	if err != nil {
-		return nil, err
-	}
-	report.FiveHour, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "five_hour")
-	if err != nil {
-		return nil, err
-	}
 	report.Available = true
-	if err := report.Pacing.readPacing(ctx, tx, q); err != nil {
-		return nil, err
-	}
-	if worker != nil && q.Account == "" && (q.Provider == "" || q.Provider == "claude") &&
-		(q.Model == "" || q.Model == worker.Model) && edges[0] <= now.Unix() && now.Unix() < edges[len(edges)-1] {
-		report.Pacing.Current = worker
-	}
-	report.QuotaSummary, err = readQuotaSummary(ctx, tx, labels, edges)
-	if err != nil {
-		return nil, err
-	}
-	report.PlanLifetimes, err = readPlanLifetimes(ctx, tx, labels, edges)
-	if err != nil {
-		return nil, err
-	}
-	if err := report.readForecasts(ctx, tx, edges, q.Provider); err != nil {
-		return nil, err
-	}
-	if err := report.readRouting(ctx, tx, labels, edges); err != nil {
-		return nil, err
-	}
-	if err := report.readBindings(ctx, tx, labels, edges, now, cfg); err != nil {
-		return nil, err
+	if report.Projects == nil {
+		report.Quota, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "weekly")
+		if err != nil {
+			return nil, err
+		}
+		report.FiveHour, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "five_hour")
+		if err != nil {
+			return nil, err
+		}
+		if err := report.Pacing.readPacing(ctx, tx, q); err != nil {
+			return nil, err
+		}
+		if worker != nil && q.Account == "" && (q.Provider == "" || q.Provider == "claude") &&
+			(q.Model == "" || q.Model == worker.Model) && edges[0] <= now.Unix() && now.Unix() < edges[len(edges)-1] {
+			report.Pacing.Current = worker
+		}
+		report.QuotaSummary, err = readQuotaSummary(ctx, tx, labels, edges)
+		if err != nil {
+			return nil, err
+		}
+		report.PlanLifetimes, err = readPlanLifetimes(ctx, tx, labels, edges)
+		if err != nil {
+			return nil, err
+		}
+		if err := report.readForecasts(ctx, tx, edges, q.Provider); err != nil {
+			return nil, err
+		}
+		if err := report.readRouting(ctx, tx, labels, edges); err != nil {
+			return nil, err
+		}
+		if err := report.readBindings(ctx, tx, labels, edges, now, cfg); err != nil {
+			return nil, err
+		}
 	}
 	var hasUsage bool
 	if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='usage_runs')").Scan(&hasUsage); err != nil {
@@ -527,7 +547,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		if err = tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('usage_5m') WHERE name='unitemized')").Scan(&legacy); err != nil {
 			return nil, err
 		}
-		if !legacy {
+		if !legacy && report.Projects == nil {
 			if err := report.readPlanEquivalents(ctx, tx, q, labels, now); err != nil {
 				return nil, err
 			}
@@ -544,6 +564,16 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	if err := report.readCoverage(ctx, tx, edges); err != nil {
 		return nil, err
 	}
+	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
+	if err != nil {
+		return nil, err
+	}
+	if report.Projects != nil {
+		if err := report.Projects.read(ctx, tx, report.Usage, edges, filter, args, cfg.ProjectAliases); err != nil {
+			return nil, err
+		}
+		return report, nil
+	}
 	if err := report.readRequestIntervals(ctx, tx, filter, args); err != nil {
 		return nil, err
 	}
@@ -551,10 +581,6 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 		return nil, err
 	}
 	if err := report.readCacheResumptions(ctx, tx, edges, filter, args); err != nil {
-		return nil, err
-	}
-	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
-	if err != nil {
 		return nil, err
 	}
 	if len(report.Usage) > 0 {

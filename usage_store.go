@@ -129,16 +129,31 @@ func migrateUsage(tx *sql.Tx) error {
 
 // Only fixed internal column names are interpolated. Saturate counters before
 // SQLite can promote a large integer to an imprecise floating point value.
-var addUsageSQL = func() string {
+var addUsageSQL = usageInsertSQL("usage_5m", "bucket,provider,account,model")
+
+func usageInsertSQL(table, keys string, labels ...string) string {
 	columns := usageColumns
 	var updates []string
 	for _, c := range columns {
 		updates = append(updates, c+"="+c+"+min(excluded."+c+",9223372036854775807-"+c+")")
 	}
-	return "INSERT INTO usage_5m(bucket,provider,account,model," + strings.Join(columns, ",") +
-		") VALUES (?,?,?,?" + strings.Repeat(",?", len(columns)) + ") ON CONFLICT(bucket,provider,account,model) DO UPDATE SET " +
+	fields := keys
+	if len(labels) > 0 {
+		fields += "," + strings.Join(labels, ",")
+	}
+	return "INSERT INTO " + table + "(" + fields + "," + strings.Join(columns, ",") +
+		") VALUES (?" + strings.Repeat(",?", strings.Count(fields, ",")+len(columns)) + ") ON CONFLICT(" + keys + ") DO UPDATE SET " +
 		strings.Join(updates, ",")
-}()
+}
+
+func (g usageTotals) save(stmt *sql.Stmt, keys ...any) error {
+	_, err := stmt.Exec(append(keys,
+		g.Success, g.Failed, g.Streams, g.MissingTokens, g.Input, g.Output, g.Reasoning, g.Cached, g.CacheRead,
+		g.CacheCreation, g.Total, g.CacheCreation5m, g.CacheCreation1h, g.Cache5mReported, g.Cache1hReported,
+		g.Tracked, g.Continuations, g.Switches, g.SwitchCacheCreation,
+		g.ExtraRead, g.ExtraWrite, g.Unitemized)...)
+	return err
+}
 
 type usageGroup struct {
 	usageTotals
@@ -223,6 +238,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		{"DELETE FROM usage_visits WHERE started_ns <= ?", expireVisits},
 		{"DELETE FROM usage_runs WHERE through_ns < ?", before.UnixNano()},
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM project_usage_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_health_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_context_5m WHERE bucket < ?", historyBucket(before)},
@@ -285,6 +301,7 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCac
 	defer seen.Close()
 	models := make(map[usageKey]map[string]bool)
 	groups := make(map[usageKey]*usageGroup)
+	projects := make(map[projectKey]usageTotals)
 	var duplicates, missing int64
 	expiry := now.Add(time.Hour).Unix()
 	for _, d := range batch.deltas {
@@ -336,6 +353,12 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCac
 			groups[k] = g
 		}
 		if k.provider == "claude" {
+			if p := batch.projects[d.event.projectRoot]; p.ID != "" && d.event.projectDir == batch.projectDir {
+				key := projectKey{k, p}
+				t := projects[key]
+				t.add(d.event.Totals)
+				projects[key] = t
+			}
 			g.recordCacheHealth(d.event)
 			g.recordResume(resumes, k, d.event, batch.resumedAt, now)
 		}
@@ -363,11 +386,7 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCac
 		if err := g.saveCacheHealth(tx, k); err != nil {
 			return err
 		}
-		if _, err := totals.Exec(k.bucket, k.provider, k.account, k.model,
-			g.Success, g.Failed, g.Streams, g.MissingTokens, g.Input, g.Output, g.Reasoning, g.Cached, g.CacheRead,
-			g.CacheCreation, g.Total, g.CacheCreation5m, g.CacheCreation1h, g.Cache5mReported, g.Cache1hReported,
-			g.Tracked, g.Continuations, g.Switches, g.SwitchCacheCreation,
-			g.ExtraRead, g.ExtraWrite, g.Unitemized); err != nil {
+		if err := g.save(totals, k.bucket, k.provider, k.account, k.model); err != nil {
 			return err
 		}
 		for bin, c := range g.bins {
@@ -376,5 +395,5 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCac
 			}
 		}
 	}
-	return nil
+	return saveProjectTotals(tx, projects)
 }

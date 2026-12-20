@@ -46,6 +46,12 @@
             </svg>
             Statistics
           </button>
+          <button type="button" id="tab-projects" role="tab" data-provider="projects" aria-controls="statisticsPanel" aria-selected="false" tabindex="-1" hidden>
+            <svg width="17" height="16" viewBox="0 0 18 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5">
+              <path d="M1 3Q1 2 2 2H7L9 4H16Q17 4 17 5V13Q17 14 16 14H2Q1 14 1 13Z" />
+            </svg>
+            Projects
+          </button>
         </div>
         <div id="providerPanel" role="tabpanel" tabindex="0">
           <section id="forecast" aria-label="Forecast" hidden>
@@ -62,25 +68,46 @@
               <span class="spark"><span id="sparkHistory"></span><span class="chartScale"><span>60s</span><span id="sparkPeak"></span></span></span>
             </button>
           </div>
-          <div id="accounts"></div>
-          <section id="quotaTimeline" aria-labelledby="timelineTitle" hidden>
+          <section id="quotaTimeline" aria-label="Connection availability" hidden>
+            <div class="sessionOrder" id="claudeOrder" hidden>
+              <label>New Claude sessions
+                <select id="claudeModel" aria-label="Claude model for new sessions"></select>
+              </label>
+              <div id="claudeChoices" class="sessionChoices"></div>
+            </div>
+            <div class="sessionOrder" id="codexOrder" hidden>
+              <label>New Codex sessions
+                <select id="codexModel" aria-label="Codex model for new sessions"></select>
+              </label>
+              <div id="codexChoices" class="sessionChoices"></div>
+            </div>
             <div class="timelineHead">
-              <h2 id="timelineTitle">Quota timeline</h2>
+              <label>Sort by
+                <select id="connectionOrder">
+                  <option value="route">New session order</option>
+                  <option value="active">Active first</option>
+                  <option value="reset">Next reset</option>
+                </select>
+              </label>
               <div class="timelineRange" role="group" aria-label="Timeline range">
-                <button type="button" id="timelineDay" aria-pressed="true">Next 24 hours</button>
-                <button type="button" id="timelineWeek" aria-pressed="false">Next 7 days</button>
+                <button type="button" id="timelineShort" aria-pressed="true">5 hours</button>
+                <button type="button" id="timelineDay" aria-pressed="false">24 hours</button>
+                <button type="button" id="timelineWeek" aria-pressed="false">7 days</button>
               </div>
             </div>
-            <div id="coveragePreview"></div>
+            <div id="accounts"></div>
             <div class="coverageKey">
               <span>Both limits covered</span>
-              <span class="weeklyKey">Weekly quota only</span>
-              <span class="shortKey">5h or model limit</span>
-              <span class="gapKey">Weekly limit</span>
-              <span class="unknownKey">Uncertain</span>
-              <span class="resetKey">Weekly reset</span>
+              <span class="unknownKey">Unknown</span>
+              <span class="shortKey">At risk</span>
+              <span class="gapKey">Limit reached</span>
+              <span class="reserveKey">Reserve held</span>
+              <span class="returnKey">After expected reset</span>
+              <span class="weeklyKey" id="weeklyKey" hidden>Weekly only</span>
+              <span class="resetKey">Reset</span>
             </div>
           </section>
+          <p id="noConnections" class="empty" hidden>No Claude or Codex accounts connected.</p>
           <div class="dashboardLinks">
             <button type="button" id="coverageButton" aria-haspopup="dialog">Forecast details</button>
             <button type="button" id="aboutButton" aria-haspopup="dialog">How we calculate quota</button>
@@ -188,7 +215,12 @@
         </div>
         <div id="statisticsPanel" role="tabpanel" aria-labelledby="tab-statistics" tabindex="0" hidden>
           <div class="statsHeading">
-            <h2>Statistics <span id="statsDates"></span></h2>
+            <h2>
+              <span id="statsTitle">Statistics</span>
+              <button id="projectsBack" hidden>Projects</button>
+              <span id="projectName" hidden></span>
+              <span id="statsDates"></span>
+            </h2>
             <div class="segments" role="group" aria-label="Statistics section" id="statsTabs">
               <button value="overview" aria-pressed="true" aria-controls="view-overview">Overview</button>
               <button value="usage" aria-pressed="false" aria-controls="view-usage">Usage &amp; API cost</button>
@@ -221,6 +253,21 @@
             <button type="button" id="statsExport" disabled>Export CSV</button>
           </div>
           <p id="statsNotice" role="status" hidden></p>
+          <div id="projectsContent" hidden>
+            <div class="statsChart statsKPI" id="projectTotals"></div>
+            <section class="statsChart">
+              <div class="statsHeading">
+                <h3 id="projectBreakdown">By project</h3>
+                <div class="segments" role="group" aria-label="Group project usage by" id="projectGroup" hidden>
+                  <button value="model" aria-pressed="true">Model</button>
+                  <button value="group" aria-pressed="false">Worker group</button>
+                  <button value="issue" aria-pressed="false">GitHub issue</button>
+                </div>
+              </div>
+              <div class="statsScroll" id="projectRows"></div>
+              <small id="projectPricing"></small>
+            </section>
+          </div>
           <div id="statsContent" hidden>
             <div id="view-overview">
               <section id="statsOverview" class="statsChart">

@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Local Claude Code SessionStart hook and optional Vendis worker import."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+import uuid
+
+REGISTRY = Path.home() / ".local/share/weekly-quota-router/projects"
+MAX_AGE = 90 * 86400
+COMPONENT = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}")
+QUEUES = {"epic": "epic", "bugs": "bug", "issues": "issue", "backlog": "backlog"}
+INVALID = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+
+
+def digest(prefix, value):
+    return hashlib.sha256((prefix + "\0" + value).encode()).hexdigest()
+
+
+def session_key(value):
+    if not isinstance(value, str):
+        raise ValueError("Invalid session ID")
+    parsed = uuid.UUID(value)
+    if str(parsed) != value.lower() or not parsed.int:
+        raise ValueError("Invalid session ID")
+    return digest("quota-project:v1", value.lower())
+
+
+def git(cwd, *args):
+    # Avoid inherited repository overrides and config includes when reading origin.
+    env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    return subprocess.check_output(
+        ["git", "-C", str(cwd), *args], env=env, stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, timeout=0.8, text=True,
+    ).rstrip("\n")
+
+
+def origin(url):
+    # Parse local config only. Never copy credentials, URL parameters or paths.
+    if "://" not in url:
+        match = re.fullmatch(r"(?:[^@/:]+@)?([\w.-]+):(.+)", url)
+        if not match:
+            return None
+        url = "ssh://" + match[1] + "/" + match[2]
+    remote = urlsplit(url)
+    if remote.scheme not in {"ssh", "http", "https", "git"} or not remote.hostname:
+        return None
+    parts = remote.path.strip("/").removesuffix(".git").split("/")
+    if len(parts) < 2 or not all(COMPONENT.fullmatch(part) for part in parts):
+        return None
+    host = remote.hostname
+    if remote.port:
+        host += ":" + str(remote.port)
+    if host == "github.com":
+        parts = [part.lower() for part in parts]
+    return "/".join([host] + parts), parts[-2], parts[-1]
+
+
+def repository(cwd):
+    top, common = git(cwd, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir").splitlines()
+    common = Path(common).resolve(strict=True)
+    try:
+        remote = origin(git(cwd, "config", "--local", "--no-includes", "--get", "remote.origin.url"))
+    except (ValueError, subprocess.CalledProcessError):
+        remote = None
+    if remote:
+        identity, owner, name = remote
+    else:
+        identity = "local:" + str(common)
+        owner = None
+        name = common.parent.name if common.name == ".git" else common.name
+        if not COMPONENT.fullmatch(name):
+            name = "local-" + digest("quota-repository:v1", identity)[:8]
+    record = {"version": 1, "project": digest("quota-repository:v1", identity), "name": name}
+    if owner:
+        record["owner"] = owner
+    return Path(top).resolve(strict=True), common, record
+
+
+def read_private(path):
+    if path.is_symlink() or path.resolve(strict=True) != path:
+        raise ValueError("Unexpected symlink")
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Expected private file")
+        data = src.read(16385)
+    if len(data) > 16384:
+        raise ValueError("Oversized metadata")
+    obj = json.loads(data)
+    if not isinstance(obj, dict):
+        raise ValueError("Invalid metadata")
+    return obj
+
+
+def reservation(root, reservation_id):
+    if not isinstance(reservation_id, str) or not re.fullmatch("[a-f0-9]{32}", reservation_id):
+        raise ValueError("Invalid reservation")
+    folder = root / ".claude/hook-state/v-loop/reservations" / reservation_id
+    row = read_private(folder / "reservation.json")
+    issue, queue = row.get("issue"), row.get("queue")
+    if (row.get("schema_version") != 2 or row.get("reservation_id") != reservation_id
+            or type(issue) is not int or not 1 <= issue <= 2147483647
+            or not isinstance(queue, str) or queue not in QUEUES):
+        raise ValueError("Invalid worker metadata")
+    return row
+
+
+def worker_for(root, checkout, key, *, seed=False):
+    """Only trust a worktree marker backed by its matching private reservation."""
+    marker = read_private(checkout / "tmp/claude/v-loop/worker.json")
+    row = reservation(root, marker.get("reservation_id"))
+    if (row.get("worktree_path") != str(checkout)
+            or not all(marker.get(k) == row.get(k) for k in ("branch", "issue", "queue"))
+            or not isinstance(row.get("branch"), str)
+            or row.get("launch_state") not in (("started",) if seed else ("started", "prepared", "reserved"))
+            or (seed and row.get("launch_exit_code") != 0)):
+        raise ValueError("Unconfirmed worker")
+    found = session_key(row.get("session_id"))
+    if key is not None and found != key:
+        raise ValueError("Different session")
+    return found, {"group": QUEUES[row["queue"]], "issue": row["issue"]}
+
+
+def pending_worker(root, key):
+    # A launch can supply a real session before the checkout marker appears.
+    # Never seed this case. It requires the exact ID from a live hook.
+    found = {}
+    deadline = time.monotonic() + 0.4
+    for path in (root / ".claude/hook-state/v-loop/reservations").iterdir():
+        if time.monotonic() > deadline:
+            return {}
+        try:
+            row = reservation(root, path.name)
+            if row.get("launch_state") != "reserved" or session_key(row.get("session_id")) != key:
+                continue
+        except INVALID:
+            continue
+        if found:
+            return {}
+        found = {"group": QUEUES[row["queue"]], "issue": row["issue"]}
+    return found
+
+
+def seed_workers(root):
+    # Only current, Git-registered worktrees can supply worker metadata.
+    workers = {}
+    for entry in git(root, "worktree", "list", "--porcelain", "-z").split("\0"):
+        if not entry.startswith("worktree "):
+            continue
+        path = Path(entry[9:])
+        if path == root:
+            continue
+        try:
+            key, worker = worker_for(root, path, None, seed=True)
+        except INVALID:
+            continue
+        workers[key] = worker if key not in workers else None
+    return {key: worker for key, worker in workers.items() if worker}
+
+
+def private_directory(path):
+    if not path.is_absolute():
+        raise ValueError("Expected an absolute directory")
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = path.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o700:
+        raise ValueError("Expected private directory")
+    return path.resolve(strict=True)
+
+
+def publish(directory, key, record):
+    path = directory / (key + ".json")
+    try:
+        old = read_private(path)
+    except FileNotFoundError:
+        old = None
+    except INVALID:
+        return False
+    if old is not None:
+        if old.get("project") != record["project"] or old.get("version") != 1:
+            return False
+        # SessionStart can repeat after resume, compact or a worker seed.
+        if any(k in old for k in ("group", "issue", "parent")) or "group" not in record:
+            os.utime(path, follow_symlinks=False)
+            return True
+    tmp = tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False)
+    try:
+        with tmp:
+            json.dump(record, tmp, separators=(",", ":"))
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+    return True
+
+
+def prune_registrations(directory, now):
+    for path in directory.glob("*.json"):
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            continue
+        try:
+            if now - path.lstat().st_mtime <= MAX_AGE:
+                continue
+            row = read_private(path)
+            if row.get("version") == 1 and re.fullmatch("[0-9a-f]{64}", str(row.get("project"))):
+                path.unlink()
+        except INVALID:
+            pass
+
+
+def register_all(directory, project, sessions):
+    directory = private_directory(directory)
+    with open(directory / ".lock", "a", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)) as lock:
+        st = os.fstat(lock.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Invalid registry lock")
+        for attempt in range(25):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if attempt == 24:
+                    raise
+                time.sleep(0.01)
+        count = sum(publish(directory, key, {**project, **details}) for key, details in sessions.items())
+        now = time.time()
+        # Limit housekeeping to once per day, independently of job idle time.
+        if os.fstat(lock.fileno()).st_size == 0 or now - os.fstat(lock.fileno()).st_mtime > 86400:
+            prune_registrations(directory, now)
+            lock.seek(0)
+            lock.truncate()
+            lock.write("1")
+        return count
+
+
+def register(args):
+    payload = sys.stdin.buffer.read(65537)
+    if len(payload) > 65536:
+        return
+    event = json.loads(payload)
+    if not isinstance(event, dict) or not isinstance(event.get("cwd"), str):
+        return
+    cwd = Path(event["cwd"])
+    if not cwd.is_absolute():
+        return
+    key = session_key(event.get("session_id"))
+    top, common, project = repository(cwd)
+    worker = {}
+    if args.vendis and args.vendis.is_absolute():
+        try:
+            root = args.vendis.resolve(strict=True)
+            if common == root / ".git":
+                try:
+                    _, worker = worker_for(root, top, key)
+                except FileNotFoundError:
+                    worker = pending_worker(root, key)
+        except INVALID:
+            pass
+    register_all(args.registry, project, {key: worker})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    identify = commands.add_parser("identify", help="print the project key and label")
+    identify.add_argument("directory", nargs="?", type=Path, default=Path("."))
+    for name in ("register", "seed"):
+        command = commands.add_parser(name)
+        command.add_argument("--registry", type=Path, default=REGISTRY)
+        command.add_argument("--vendis", type=Path, required=name == "seed", metavar="MAIN_CHECKOUT")
+        if name == "seed":
+            command.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    try:
+        if args.command == "register":
+            register(args)
+        elif args.command == "identify":
+            print(json.dumps(repository(args.directory)[2]))
+        else:
+            root = args.vendis.resolve(strict=True)
+            checkout, common, project = repository(root)
+            if checkout != root or common != root / ".git":
+                raise ValueError("Expected main checkout")
+            workers = seed_workers(root)
+            result = {"eligible": len(workers)}
+            if not args.dry_run:
+                result["registered"] = register_all(args.registry, project, workers)
+            print(json.dumps(result))
+    except INVALID:
+        if args.command != "register":
+            sys.exit("Unable to read project or private registry. Check paths, permissions and Git.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()
