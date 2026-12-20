@@ -23,6 +23,11 @@ func fiveHourReading(o observation, now time.Time) string {
 		check(h.At, "stale")
 	}
 	check(o.FiveHourAbsentAt, "stale")
+	if now.Before(o.FiveHourNullAt.Add(sampleTTL)) {
+		check(o.FiveHourNullAt, "absent")
+	} else {
+		check(o.FiveHourNullAt, "stale")
+	}
 	check(o.FiveHourInvalidAt, "invalid")
 	check(o.FiveHourMissingAt, "missing")
 	check(o.FiveHourStaleAt, "stale")

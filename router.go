@@ -106,6 +106,7 @@ type observation struct {
 	FiveHour            *sessionSample `json:"five_hour"`
 	FiveHourSource      string         `json:"five_hour_source,omitempty"`
 	FiveHourAbsentAt    time.Time      `json:"five_hour_absent_at,omitzero"`
+	FiveHourNullAt      time.Time      `json:"five_hour_null_at,omitzero"`
 	FiveHourInvalidAt   time.Time      `json:"five_hour_invalid_at,omitzero"`
 	FiveHourMissingAt   time.Time      `json:"five_hour_missing_at,omitzero"`
 	FiveHourStaleAt     time.Time      `json:"five_hour_stale_at,omitzero"`
@@ -521,6 +522,7 @@ func applyQuotaWindows(o *observation, windows quotaWindows, source string) {
 		}
 	}
 	merge(&o.FiveHourInvalidAt, windows.FiveHourInvalidAt)
+	merge(&o.FiveHourNullAt, windows.FiveHourAbsentAt)
 	merge(&o.FiveHourMissingAt, windows.FiveHourMissingAt)
 	merge(&o.FiveHourStaleAt, windows.FiveHourStaleAt)
 }

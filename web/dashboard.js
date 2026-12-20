@@ -604,6 +604,7 @@ function fiveHourCheck(a, now) {
   for (const [at, text, detail, stale] of [
     [Date.parse(w?.at), "Last reading", Date.parse(w?.reset) > now ? "Last 5h reading" : "No update since reset", true],
     [absent, "Last check", "No window reported", true],
+    [Date.parse(a.five_hour_null_at), "Not reported", "No window reported", true],
     [Date.parse(a.five_hour_invalid_at), "Invalid reading", "Invalid 5-hour reading"],
     [Date.parse(a.five_hour_missing_at), "No reading", "5-hour limit missing from quota check"],
     [Date.parse(a.five_hour_stale_at), "Stale at check", "Outdated 5-hour reading", true],

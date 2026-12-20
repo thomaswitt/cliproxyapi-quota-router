@@ -211,6 +211,9 @@ func TestFullQuotaFiveHourDiagnostics(t *testing.T) {
 				if !confirmedFiveHour(prior, now) && fiveHourReading(o, now) != "measured" {
 					t.Fatalf("diagnostic masked a fresh measurement: %+v", o)
 				}
+				if tc.detail == "absent" && confirmedFiveHour(prior, now) && fiveHourReading(o, now) != "absent" {
+					t.Fatal("an old hold hid the latest explicit null from the diagnostic counters")
+				}
 			}
 		})
 	}
