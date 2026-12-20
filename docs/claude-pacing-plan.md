@@ -1,6 +1,6 @@
 # Pacing Claude workers when quota runs low
 
-**December 20, 2026 · Observation by default.** This pilot requires a development build with worker pacing. The v0.7.0 release predates it. The router records recommendations by default. A coordinator reports outcomes only when configured to participate. Observation leaves worker starts, HTTP responses, reserve checks, session bindings and cache lifetimes unchanged.
+**December 20, 2026 · Available from v0.8.0.** The router records recommendations by default. A coordinator reports outcomes only when configured to participate. Observation leaves worker starts, HTTP responses, reserve checks, session bindings and cache lifetimes unchanged.
 
 When demand threatens to exhaust the pool, defer new workers first. This gives active sessions a chance to finish with their current context. If every eligible account is already blocked, the router can tell participating workers when to try again, before selecting an account. [Long waits](#long-waits-for-one-worker-group) require explicit opt-in on both sides.
 

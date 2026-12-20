@@ -21,7 +21,7 @@ The dashboard uses quota headers from ordinary Claude and Codex responses when a
 
 The **Connections** table shows each account’s status, remaining allowances and next reset. An amber clock marks an older positive reading. Select a row to inspect measurement times, refresh that account, edit its reserve or see recent activity. Hover over the refresh icon or focus it for the next automatic check.
 
-The dashboard keeps active accounts at the top. Each keeps its place for 60 seconds after its last request finishes unless it becomes blocked or disabled. New activity joins the group without moving existing members. Other available accounts follow by priority, then blocked accounts by their earliest retry after all applicable limits clear. Higher priority breaks ties. Connections without a known retry time appear last. The display order has no effect on routing.
+**New session order** groups accounts by provider and shows which accounts the router would try first for the selected model. Unranked accounts follow in order of expected availability. Choose **Active first** to sort by the number of requests in progress or **Next reset** to see which allowance renews soonest. Sorting changes only the display.
 
 The live traffic summary beside **Connections** opens the full model chart. Dates use YYYY-MM-DD in your local time zone.
 
@@ -139,7 +139,7 @@ At 6, 12 and 24 hours, both predictions use the same observed balance, pool mix 
 
 ## Claude worker pacing
 
-This section describes the development build with worker pacing. The v0.7.0 release predates this feature.
+Worker pacing is available from v0.8.0. By default, the router only records recommendations.
 
 With SQLite history enabled, `pacing_observe: true` (default) checks the Claude models in the host registry about every 30 seconds. **Statistics → Routing → Claude worker starts** separates the model checks from the coordinator's reports. A single check may cover many requests. The homepage only shows a worker wait when a coordinator reports an actual delay. A confirmed model limit can still appear when the five-hour and weekly balances are positive. **Earliest retry** combines overlapping limits for each account and takes the earliest remaining opportunity across accounts.
 
@@ -147,6 +147,7 @@ The local advisory is `pacing.json` beside `history.db`, or `<database>.pacing.j
 
 - A confirmed block can defer new starts immediately. A forecast needs two consecutive checks with a gap within 90 minutes and at least 10% less consumption required. A factor of 0.70 permits 70% of the reference consumption rate. Three clear checks start gradual recovery. The coordinator decides whether to apply the recommendation before reserving work.
 - HTTP hints are **off by default**. On CLIProxyAPI v8.1.31 enable `pacing_retry_after`, list the worker's caller scope in `pacing_clients` (same format as reserve clients) and mark only that process with `X-Quota-Pacing: worker` for waits up to 30 seconds. The plugin strips the marker before forwarding. A free alternative, reserve override, ambiguous routing, token count or stream already in progress excludes the hint.
+- Before sending a hint, the plugin checks the full account list against the proxy. A disabled account, a missing account index or a change in the list prevents a hint even if the affected account serves a different model. The proxy then handles the request normally.
 - For longer waits, also enable `pacing_long_retry_after` and use the worker environment below. The router advertises `max_retry_after_seconds` in `pacing.json` as 0, 30 or 18,060 (five hours plus up to a minute of host cooldown). The plugin sends one HTTP 429 per blocked request with the seconds until the first eligible account can return, rounded up. Every candidate needs a rejection for this exact model or an enforced weekly reserve. Saved balances alone cannot extend the delay. Outside the configured interval the host handles the request normally. Turning off `pacing_retry_after` stops new plugin hints on reload. It cannot wake a sleeping client.
 
 Choose one scope. The [private project settings](README.md#resume-work-automatically-after-a-quota-error) cover your own Claude Code sessions in that repository, including interactive chats and linked worktrees that load local settings. For selected workers only, supply the following values to those processes at launch. Append the marker on its own line if the process already uses custom headers. To limit hints to 30 seconds, use `X-Quota-Pacing: worker` and leave `pacing_long_retry_after` off.

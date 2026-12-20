@@ -6,7 +6,7 @@ Keep a weekly reserve on each Claude or Codex OAuth account. For example, keepin
 
 Use CLIProxyAPI v8.1.31 with at least one signed-in OAuth account. On upgrade, move older copies of the plugin outside the plugin directory before restarting. A restart ends active streams.
 
-**macOS 13 or later** · This downloads [v0.7.0](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.7.0) and verifies its checksum. Change `plugin_dir` if you already use a different directory.
+**macOS 13 or later** · This downloads [v0.8.0](https://github.com/thomaswitt/cliproxyapi-quota-router/releases/tag/v0.8.0) and verifies its checksum. Change `plugin_dir` if you already use a different directory.
 
 ```sh
 (
@@ -17,8 +17,8 @@ Use CLIProxyAPI v8.1.31 with at least one signed-in OAuth account. On upgrade, m
     x86_64) arch=amd64 ;;
     *) echo "Unsupported Mac architecture" >&2; exit 1 ;;
   esac
-  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.7.0"
-  archive="weekly-quota-router_0.7.0_darwin_${arch}.zip"
+  release="https://github.com/thomaswitt/cliproxyapi-quota-router/releases/download/v0.8.0"
+  archive="weekly-quota-router_0.8.0_darwin_${arch}.zip"
   workdir=$(mktemp -d)
   trap 'rm -rf "$workdir"' EXIT
   cd "$workdir"
@@ -60,7 +60,7 @@ If readings fail, check outbound HTTPS access to `api.anthropic.com` and `platfo
 
 ## Optional project statistics
 
-For a build with **Projects**, keep SQLite history enabled, [install the bundled SessionStart hook](docs/projects.md#enable-a-private-registry) in your personal Claude Code settings and set `project_registry_dir` to the same private directory. Start Claude Code inside a Git repository and send a request through this proxy. Open **Projects** next to **Statistics** to see usage by repository. Worktrees share a project.
+Keep SQLite history enabled, [install the bundled SessionStart hook](docs/projects.md#enable-a-private-registry) in your personal Claude Code settings and set `project_registry_dir` to the same private directory. Start Claude Code inside a Git repository and send a request through this proxy. Open **Projects** next to **Statistics** to see usage by repository. Worktrees share a project.
 
 [Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. They are optional. Leave the registry unset to keep the standard dashboard.
 
@@ -100,7 +100,7 @@ Any caller sharing the key can request the grant. Use separate keys for isolatio
 
 ### Resume work automatically after a quota error
 
-**Off by default. Requires a build with worker pacing.** The v0.7.0 release predates this feature. When all accounts for the requested model are blocked and the router can confirm the earliest retry time, it sends HTTP 429 with `Retry-After`. Claude Code waits and retries the same request. This works independently of limits on starting new workers.
+**Off by default in v0.8.0.** When all accounts for the requested model are blocked and the router can confirm the earliest retry time, it sends HTTP 429 with `Retry-After`. Claude Code waits and retries the same request. This works independently of limits on starting new workers.
 
 **1. Enable the proxy.** Under `plugins.configs.weekly-quota-router`, add the following settings using the [caller scope](#optional-claude-code-headers) above. Save the config and let CLIProxyAPI reload it.
 
