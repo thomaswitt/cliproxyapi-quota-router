@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Refresh issue titles and direct parents for explicitly selected GitHub projects."""
+
+import argparse
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import time
+import unicodedata
+
+DATABASE = Path.home() / ".local/share/cliproxyapi/weekly-quota-router/history.db"
+DAY = 86400
+BATCH = 20
+MAX_BATCHES = 3
+MAX_REPOS = 8
+PART = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}")
+
+# Recheck attribution after the network round trip in case history expired.
+ACTIVE = """
+    u.project_id=:project_id AND u.owner=:owner AND u.name=:name AND u.provider='claude'
+    AND u.issue>0 AND u.issue<=2147483647 AND typeof(u.issue)='integer'
+    AND u.bucket BETWEEN :oldest AND :latest
+"""
+DUE = f"""
+    SELECT u.issue FROM project_usage_5m u
+    LEFT JOIN project_issues i ON i.project_id=u.project_id AND i.issue=u.issue
+    WHERE {ACTIVE} AND (i.checked_at IS NULL OR i.checked_at<=:cutoff)
+    GROUP BY u.issue ORDER BY coalesce(i.checked_at,0), max(u.bucket) DESC, u.issue
+    LIMIT :limit
+"""
+UPSERT = f"""
+    INSERT INTO project_issues(project_id,issue,title,parent,parent_title,checked_at)
+    SELECT :project_id,:issue,:title,:parent,:parent_title,:checked_at
+    WHERE EXISTS (SELECT 1 FROM project_usage_5m u WHERE {ACTIVE} AND u.issue=:issue)
+    ON CONFLICT(project_id,issue) DO UPDATE SET
+        title=excluded.title, parent=excluded.parent, parent_title=excluded.parent_title,
+        checked_at=excluded.checked_at
+    WHERE project_issues.checked_at<excluded.checked_at
+"""
+
+
+def repository(value):
+    parts = value.split("/")
+    if len(parts) != 2 or not all(PART.fullmatch(part) for part in parts):
+        raise ValueError("Expected OWNER/REPO on github.com")
+    return value.lower()
+
+
+def open_history(path):
+    path = path.expanduser().absolute()
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Expected private history file")
+    return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1)
+
+
+def query(gh, repo, issues):
+    owner, name = repo.split("/")
+    fields = "number title repository { nameWithOwner }"
+    aliases = "\n".join(
+        f"i{n}: issue(number: {n}) {{ {fields} parent {{ {fields} }} }}" for n in issues
+    )
+    request = {
+        "query": "query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
+                 "{nameWithOwner\n" + aliases + "}}",
+        "variables": {"owner": owner, "name": name},
+    }
+    result = subprocess.run(
+        [gh, "api", "graphql", "--hostname", "github.com", "--input", "-"],
+        input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=10, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+    )
+    return parse_response(json.loads(result.stdout), result.returncode, repo, issues)
+
+
+def parse_response(payload, returncode, repo, issues):
+    errors = payload.get("errors", []) if isinstance(payload, dict) else None
+    if not isinstance(errors, list) or (returncode and not errors):
+        raise ValueError("No usable response")
+    # gh can exit nonzero for partial GraphQL results. Only accept failures
+    # attributable to a particular requested issue, never a global error.
+    failed = set()
+    missing = set()
+    requested = {f"i{n}": n for n in issues}
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        if not (isinstance(path, list) and len(path) >= 2 and path[0] == "repository"
+                and isinstance(path[1], str) and path[1] in requested):
+            raise ValueError("Unscoped GraphQL error")
+        if len(path) == 2 and error.get("type") in ("NOT_FOUND", "FORBIDDEN"):
+            missing.add(path[1])
+        else:
+            failed.add(path[1])
+    data = payload.get("data")
+    node = data.get("repository") if isinstance(data, dict) else None
+    if repo_name(node) != repo:
+        raise ValueError("Unexpected repository")
+    rows = []
+    for alias, number in requested.items():
+        if alias in failed or alias not in node:
+            continue
+        # A nullable issue field can also be null without a GraphQL error.
+        # Cache explicit misses for one day, too. Empty titles stay hidden.
+        if node[alias] is None:
+            rows.append(dict(issue=number, title="", parent=0, parent_title=""))
+            continue
+        if alias in missing:
+            continue
+        try:
+            rows.append(metadata(node[alias], repo, number))
+        except ValueError:
+            continue
+    return rows
+
+
+def repo_name(node):
+    name = node.get("nameWithOwner") if isinstance(node, dict) else None
+    if not isinstance(name, str):
+        raise ValueError("Missing repository")
+    return repository(name)
+
+
+def title(node):
+    value = node.get("title")
+    if (not isinstance(value, str) or not value.strip() or len(value) > 512
+            or any(unicodedata.category(c) in ("Cc", "Cs") for c in value)):
+        raise ValueError("Invalid title")
+    return value
+
+
+def metadata(node, repo, issue):
+    if (not isinstance(node, dict) or type(node.get("number")) is not int
+            or node["number"] != issue or repo_name(node.get("repository")) != repo
+            or "parent" not in node):
+        raise ValueError("Unexpected issue")
+    row = dict(issue=issue, title=title(node), parent=0, parent_title="")
+    parent = node["parent"]
+    if parent is not None:
+        if not isinstance(parent, dict):
+            raise ValueError("Invalid parent")
+        if repo_name(parent.get("repository")) == repo:
+            n = parent.get("number")
+            if type(n) is not int or not 0 < n <= 2147483647 or n == issue:
+                raise ValueError("Invalid parent number")
+            row.update(parent=n, parent_title=title(parent))
+    return row
+
+
+def sync(db, gh, repo):
+    now = int(time.time())
+    owner, name = repo.split("/")
+    # Match projectGitHubRepo, including the host. A local checkout or a
+    # different remote can have the same owner and repository name.
+    identity = hashlib.sha256(b"quota-repository:v1\0github.com/" + repo.encode()).hexdigest()
+    params = dict(project_id=identity, owner=owner, name=name, checked_at=now,
+                  oldest=(now - 90 * DAY) // 300, latest=now // 300,
+                  cutoff=now - DAY, limit=BATCH * MAX_BATCHES)
+    due = [row[0] for row in db.execute(DUE, params).fetchall()]
+    checked = 0
+    for start in range(0, len(due), BATCH):
+        try:
+            rows = query(gh, repo, due[start:start + BATCH])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+        with db:
+            db.executemany(UPSERT, [{**params, **row} for row in rows])
+        checked += len(rows)
+    return checked, len(due) - checked
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, action="append", type=repository, metavar="OWNER/REPO")
+    parser.add_argument("--db", type=Path, default=DATABASE)
+    parser.add_argument("--gh", default="gh", help="Path to GitHub CLI")
+    args = parser.parse_args()
+    repos = list(dict.fromkeys(args.repo))
+    if len(repos) > MAX_REPOS:
+        parser.error(f"at most {MAX_REPOS} repositories per run")
+    checked = failed = 0
+    try:
+        with closing(open_history(args.db)) as db:
+            for repo in repos:
+                ok, errors = sync(db, args.gh, repo)
+                checked += ok
+                failed += errors
+    except (OSError, sqlite3.Error, ValueError):
+        sys.exit("Cannot use private router history. Check permissions and plugin version.")
+    print(f"Checked {checked} issues. Failed or skipped {failed}.")
+    return int(failed > 0)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    sys.exit(main())

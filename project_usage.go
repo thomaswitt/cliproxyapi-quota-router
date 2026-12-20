@@ -6,6 +6,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const projectKeyColumns = "bucket,provider,account,model,project_id,worker,issue,parent"
@@ -24,7 +26,27 @@ CREATE TABLE IF NOT EXISTS project_usage_5m (
  owner TEXT NOT NULL,
  ` + strings.Join(usageColumns, " INTEGER NOT NULL,\n ") + ` INTEGER NOT NULL,
  PRIMARY KEY(` + projectKeyColumns + `)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS project_issue_usage ON project_usage_5m(project_id,issue) WHERE issue>0;
+CREATE TABLE IF NOT EXISTS project_issues (
+ project_id TEXT NOT NULL,
+ issue INTEGER NOT NULL,
+ title TEXT NOT NULL,
+ parent INTEGER NOT NULL,
+ parent_title TEXT NOT NULL,
+ checked_at INTEGER NOT NULL,
+ PRIMARY KEY(project_id,issue)
 ) WITHOUT ROWID;`
+
+// Before deleting expired buckets, check only the issues in those buckets.
+// The partial index also covers the bucket through the usage primary key.
+const expireProjectIssues = `DELETE FROM project_issues
+ WHERE (project_id,issue) IN (
+   SELECT project_id,issue FROM project_usage_5m WHERE bucket<?1 AND issue>0
+ ) AND NOT EXISTS (
+   SELECT 1 FROM project_usage_5m u WHERE u.project_id=project_issues.project_id
+   AND u.issue=project_issues.issue AND u.issue>0 AND u.bucket>=?1
+ )`
 
 type projectKey struct {
 	usageKey
@@ -69,17 +91,29 @@ func newProjectReport(cfg settings) *projectReport {
 // Earlier installations and periods without a registry have unknown attribution.
 // They are different from observed sessions with no matching registration.
 func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string]any, edges []int64, filter string, args []any, aliases map[string]string) error {
-	var exists bool
-	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='project_usage_5m')").Scan(&exists); err != nil {
+	var exists, issues bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_usage_5m'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_issues')`).Scan(&exists, &issues); err != nil {
 		return err
 	}
 	if exists {
 		if err := tx.QueryRowContext(ctx, "SELECT coalesce(min(bucket), 0) * 300 FROM project_usage_5m").Scan(&p.FirstBucket); err != nil {
 			return err
 		}
-		query := "SELECT project_id, max(name) AS name, max(owner) AS owner, worker, issue, parent, provider, model, " + usageSums(false) +
+		grouped := "SELECT project_id, max(name) AS name, max(owner) AS owner, worker, issue, parent, provider, model, " + usageSums(false) +
 			" FROM project_usage_5m WHERE bucket>=? AND bucket<? AND provider='claude'" + filter +
-			" GROUP BY project_id,worker,issue,parent,provider,model ORDER BY project_id,worker,issue,parent,model"
+			" GROUP BY project_id,worker,issue,parent,provider,model"
+		// Current GitHub metadata describes an issue across all its historical
+		// groups. Attach it only after filtering and summing the usage.
+		query := "SELECT u.* FROM (" + grouped + ") u"
+		if issues {
+			query = `SELECT u.*, i.title AS github_title, i.parent AS github_parent,
+				i.parent_title AS github_parent_title, i.checked_at AS github_checked_at
+				FROM (` + grouped + `) u LEFT JOIN project_issues i
+				ON i.project_id=u.project_id AND i.issue=u.issue AND i.checked_at BETWEEN 1 AND unixepoch()`
+		}
+		query += " ORDER BY u.project_id,u.worker,u.issue,u.parent,u.model"
 		rows, err := statisticsRows(ctx, tx, nil, query, edges, false, args...)
 		if err != nil {
 			return err
@@ -106,10 +140,17 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 	for _, r := range p.Rows {
 		id := r["project_id"].(string)
 		r["project"] = names[id]
-		if r["issue"].(int64) > 0 {
+		issue := r["issue"].(int64)
+		if issue > 0 && issue <= 1<<53-1 {
 			if repo := projectGitHubRepo(id, r["owner"].(string), r["name"].(string)); repo != "" {
 				r["github_repo"] = repo
 			}
+		}
+		if r["github_repo"] == nil || !validIssueMetadata(r, issue) {
+			delete(r, "github_title")
+			delete(r, "github_parent")
+			delete(r, "github_parent_title")
+			delete(r, "github_checked_at")
 		}
 		r["group"] = r["worker"]
 		delete(r, "name")
@@ -138,6 +179,19 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 		p.Rows = append(p.Rows, missing[model])
 	}
 	return nil
+}
+
+func validIssueMetadata(row map[string]any, issue int64) bool {
+	validTitle := func(s string) bool {
+		return strings.TrimSpace(s) != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 512 &&
+			strings.IndexFunc(s, unicode.IsControl) < 0
+	}
+	title, _ := row["github_title"].(string)
+	parent, hasParent := row["github_parent"].(int64)
+	parentTitle, hasTitle := row["github_parent_title"].(string)
+	_, checked := row["github_checked_at"].(int64)
+	return checked && validTitle(title) && hasParent && hasTitle &&
+		(parent == 0 && parentTitle == "" || parent > 0 && parent <= 1<<53-1 && parent != issue && validTitle(parentTitle))
 }
 
 func projectNames(rows []map[string]any, aliases map[string]string) map[string]string {

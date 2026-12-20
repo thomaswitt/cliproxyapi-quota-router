@@ -1067,18 +1067,35 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   open(0);
   assert.match(renderedText(elements.projectRows), /Epic tasks 3 345 .*No worker group 1 115/);
   elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
-  assert.match(renderedText(elements.projectRows), /#1042 Epic task #1000 2 230 .*#1051 Epic task Unknown .*No issue linked .*Total — — 4 460/);
+  assert.match(renderedText(elements.projectRows), /#1000 › #1042 Epic task 2 230 .*#1051 Epic task .*No issue linked .*Total — 4 460/);
   const [linked, plain] = elements.projectRows.children[0].children[1].children;
-  for (const [index, number] of [[0, 1042], [2, 1000]]) {
-    const link = linked.children[index].children[0];
+  for (const [index, number] of [[0, 1000], [2, 1042]]) {
+    const link = linked.children[0].children[0].children[index].children[0];
     assert.equal(link.href, "https://github.com/owner/example/issues/" + number);
     assert.equal(link.target, "_blank");
     assert.equal(link.rel, "noopener noreferrer");
   }
   assert.equal(plain.children[0].children.length, 0);
+  rows[1].parent = 1001;
+  await report.refresh();
+  assert.match(renderedText(elements.projectRows), /Multiple parents › #1042/);
+  const cached = { github_parent: 1002, github_parent_title: "New epic", github_title: "Task <b>title</b>" };
+  for (const row of rows.slice(0, 2)) Object.assign(row, cached);
+  await report.refresh();
+  assert.match(renderedText(elements.projectRows), /#1002 New epic › #1042 Task <b>title<\/b> Epic task 2 230/);
+  const path = elements.projectRows.children[0].children[1].children[0].children[0].children[0];
+  assert.equal(path.children[0].children[0].href, "https://github.com/owner/example/issues/1002");
+  assert.equal(path.children[2].children[1].textContent, cached.github_title);
+  assert.equal(path.children[2].children[1].title, cached.github_title);
+  for (const row of rows.slice(0, 2)) Object.assign(row, { github_parent: 0, github_parent_title: "", github_title: "Renamed" });
+  await report.refresh();
+  assert.match(renderedText(elements.projectRows), /#1042 Renamed Epic task 2 230/);
+  assert.doesNotMatch(renderedText(elements.projectRows), /#100[012]|Multiple parents/);
+  rows[1].github_repo = "other/project";
   rows[0].parent = rows[1].parent = 0;
   await report.refresh();
-  assert.doesNotMatch(renderedText(elements.projectRows), /Parent epic|Unknown/);
+  assert.doesNotMatch(renderedText(elements.projectRows), /Parent epic|Unknown|Renamed/);
+  assert.equal(elements.projectRows.children[0].children[1].children[0].children[0].children.length, 0);
   elements.projectsBack.onclick();
   open(1);
   assert.equal(elements.projectGroup.hidden, true);

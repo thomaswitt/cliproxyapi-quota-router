@@ -238,6 +238,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 		{"DELETE FROM usage_visits WHERE started_ns <= ?", expireVisits},
 		{"DELETE FROM usage_runs WHERE through_ns < ?", before.UnixNano()},
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
+		{expireProjectIssues, historyBucket(before)},
 		{"DELETE FROM project_usage_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM usage_timing_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM cache_health_5m WHERE bucket < ?", historyBucket(before)},

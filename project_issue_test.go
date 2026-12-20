@@ -1,0 +1,178 @@
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func seedIssueUsage(t *testing.T, s *historyStore, totals map[projectKey]usageTotals) {
+	t.Helper()
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := saveProjectTotals(tx, totals); err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(addUsageSQL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	for k, v := range totals {
+		if err := v.save(stmt, k.bucket, k.provider, k.account, k.model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProjectIssueMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	at := now.Unix()
+	bucket := historyBucket(now)
+	project := func(origin, owner string) projectRegistration {
+		id := fmt.Sprintf("%x", sha256.Sum256([]byte("quota-repository:v1\x00"+origin+"/"+owner+"/example")))
+		return projectRegistration{ID: id, Name: "example", Owner: owner, Issue: 42, Group: "epic", Parent: 1}
+	}
+	a, b := project("github.com", "first"), project("github.com", "second")
+	other := project("gitlab.com", "first")
+	historical := a
+	historical.Parent = 2
+	key := usageKey{bucket, "claude", "account", "opus"}
+	earlier := usageKey{bucket - 1, "claude", "account", "opus"}
+	seedIssueUsage(t, s, map[projectKey]usageTotals{
+		{key, a}:              {Success: 1, Total: 10},
+		{earlier, a}:          {Success: 2, Total: 20},
+		{earlier, historical}: {Success: 4, Total: 40},
+		{key, b}:              {Success: 8, Total: 80},
+		{key, other}:          {Success: 16, Total: 160},
+	})
+	if _, err := s.db.Exec(`INSERT INTO project_issues VALUES
+		(?1,42,'First',3,'Current epic',?4),
+		(?2,42,'Second',0,'',?4),
+		(?3,42,'Invalid origin',0,'',?4),
+		(?1,43,'Different issue',0,'',?4)`, a.ID, b.ID, other.ID, at); err != nil {
+		t.Fatal(err)
+	}
+	r := testUsageRouter(path, now)
+	r.config.ProjectRegistryDir = t.TempDir()
+	r.config.ProjectAliases = map[string]string{a.ID: "Alias"}
+	read := func() []map[string]any {
+		body := fmt.Appendf(nil, `{"edges":[%d,%d],"projects":true,"model":"opus"}`, at-300, at+300)
+		result, err := r.statistics(body, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report := result.(statisticsReport)
+		if len(report.Projects.Rows) != 4 {
+			t.Fatal("lost or duplicated usage", report.Projects.Rows)
+		}
+		var successes, tokens int64
+		for _, row := range report.Projects.Rows {
+			successes += row["success"].(int64)
+			tokens += row["total_tokens"].(int64)
+		}
+		if successes != 31 || tokens != 310 {
+			t.Fatalf("issue metadata changed counts: %d / %d", successes, tokens)
+		}
+		return report.Projects.Rows
+	}
+	noMetadata := func(row map[string]any) {
+		for _, name := range []string{"github_title", "github_parent", "github_parent_title", "github_checked_at"} {
+			if _, ok := row[name]; ok {
+				t.Fatalf("unexpected %s in %v", name, row)
+			}
+		}
+	}
+	for _, row := range read() {
+		switch row["project_id"] {
+		case a.ID:
+			if row["project"] != "Alias" || row["github_title"] != "First" || row["github_parent"] != int64(3) ||
+				row["github_parent_title"] != "Current epic" || row["github_checked_at"] != at ||
+				map[int64]int64{1: 3, 2: 4}[row["parent"].(int64)] != row["success"] {
+				t.Fatal(row)
+			}
+		case b.ID:
+			if row["github_title"] != "Second" || row["github_parent"] != int64(0) ||
+				row["github_parent_title"] != "" || row["parent"] != int64(1) {
+				t.Fatal(row)
+			}
+		default:
+			noMetadata(row)
+		}
+	}
+	// A negative result and malformed data both leave ordinary issue links intact.
+	for _, change := range []string{"UPDATE project_issues SET title=''", "UPDATE project_issues SET title='Valid', parent=42", "DROP TABLE project_issues"} {
+		if _, err := s.db.Exec(change); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range read() {
+			noMetadata(row)
+			if row["project_id"] == a.ID && row["github_repo"] != "first/example" {
+				t.Fatal("lost verified origin", row)
+			}
+		}
+	}
+	if usageValue(t, s, "SELECT count(*) FROM sqlite_schema WHERE name='project_issues'") != 0 {
+		t.Fatal("statistics migrated the legacy database")
+	}
+}
+
+func TestProjectIssueTitles(t *testing.T) {
+	row := map[string]any{"github_parent": int64(1), "github_parent_title": "Epic", "github_checked_at": int64(123)}
+	for _, title := range []string{"", " ", "line\nbreak", string([]byte{0xff}), strings.Repeat("ø", 513)} {
+		row["github_title"] = title
+		if validIssueMetadata(row, 2) {
+			t.Fatalf("accepted invalid title: %q", title)
+		}
+	}
+	row["github_title"] = strings.Repeat("ø", 512)
+	if !validIssueMetadata(row, 2) {
+		t.Fatal("rejected 512-character title")
+	}
+	row["github_parent_title"] = ""
+	if validIssueMetadata(row, 2) {
+		t.Fatal("accepted parent without a title")
+	}
+}
+
+func TestProjectIssueRetention(t *testing.T) {
+	s := testHistoryStore(t, filepath.Join(t.TempDir(), "history.db"))
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	first := historyBucket(now.Add(-storeRetention))
+	a := projectRegistration{ID: "a", Issue: 42}
+	b := projectRegistration{ID: "b", Issue: 42}
+	old := usageKey{first - 1, "claude", "example", "opus"}
+	keep := usageKey{first, "claude", "another", "sonnet"}
+	seedIssueUsage(t, s, map[projectKey]usageTotals{
+		{old, a}: {Success: 1}, {old, b}: {Success: 1}, {keep, a}: {Success: 1},
+	})
+	if _, err := s.db.Exec(`INSERT INTO project_issues VALUES ('a',42,'First',0,'',?1), ('b',42,'Second',0,'',?1)`, now.Unix()); err != nil {
+		t.Fatal(err)
+	}
+	flush := func(at time.Time) {
+		var h usageHistory
+		if err := s.saveUsage(h.nextBatch(at, true), at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	flush(now)
+	if usageValue(t, s, "SELECT count(*) FROM project_issues") != 1 ||
+		usageValue(t, s, "SELECT count(*) FROM project_issues WHERE project_id='a'") != 1 {
+		t.Fatal("expiry ignored remaining usage or project identity")
+	}
+	flush(now.Add(5 * time.Minute))
+	if usageValue(t, s, "SELECT count(*) FROM project_issues") != 0 {
+		t.Fatal("metadata survived the last usage bucket")
+	}
+}

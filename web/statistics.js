@@ -258,17 +258,43 @@ const usageReport = (() => {
     return modelLabel(key);
   }
 
-  function issueCell(tag, label, rows) {
-    const repo = rows?.[0]?.github_repo;
-    if (!/^#[1-9]\d*$/.test(label) || !repo || !rows.every(row => row.github_repo === repo))
-      return el(tag, label);
-    const cell = el(tag);
-    const link = el("a", label, "issueLink");
-    link.href = "https://github.com/" + repo + "/issues/" + label.slice(1);
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.title = "Open " + repo + label + " on GitHub in a new tab";
-    cell.append(link);
+  function issueCell(label, rows) {
+    if (!rows?.length || !/^#[1-9]\d*$/.test(label)) return el("th", label);
+    const first = rows[0];
+    const repo = rows.every(r => r.github_repo === first.github_repo) && first.github_repo;
+    // The current GitHub relationship supersedes historical launcher hints, even after removal.
+    const current = repo && first.github_title && rows.every(r => r.github_title === first.github_title &&
+      r.github_parent === first.github_parent && r.github_parent_title === first.github_parent_title);
+    const parents = new Set(rows.map(r => r.parent || 0));
+    const parent = current ? first.github_parent : first.parent;
+    if (!repo && !parent && parents.size === 1) return el("th", label);
+
+    function part(number, title) {
+      const item = el("span", undefined, "issuePart");
+      const link = el(repo ? "a" : "span", "#" + number, repo ? "issueLink" : "");
+      if (repo) {
+        link.href = "https://github.com/" + repo + "/issues/" + number;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.title = title || "Open " + repo + "#" + number + " on GitHub in a new tab";
+        if (title) link.setAttribute("aria-label", "#" + number + " " + title);
+      }
+      item.append(link);
+      if (title) {
+        const caption = el("small", title);
+        caption.title = title;
+        item.append(caption);
+      }
+      return item;
+    }
+
+    const cell = el("th");
+    const path = el("div", undefined, "issuePath");
+    if (!current && parents.size > 1) path.append(el("span", "Multiple parents", "issuePart"));
+    else if (parent) path.append(part(parent, current && first.github_parent_title));
+    if (path.children.length) path.append(el("span", "›", "issueNext"));
+    path.append(part(first.issue, current && first.github_title));
+    cell.append(path);
     return cell;
   }
 
@@ -277,10 +303,9 @@ const usageReport = (() => {
     const header = table.createTHead().insertRow();
     const issue = projectBy === "issue";
     const showGroup = issue && rows.some(r => r.group);
-    const showParent = issue && rows.some(r => r.parent);
+    if (issue) table.classList.add("issueTable");
     const labels = [projectLabels[projectBy]];
     if (showGroup) labels.push("Worker group");
-    if (showParent) labels.push("Parent epic");
     labels.push("Attempts", "Tokens", "Token share", "Est. API cost");
     header.append(...labels.map(name => el("th", name)));
     const groups = groupRows(rows, r => r[projectBy] || "");
@@ -292,7 +317,7 @@ const usageReport = (() => {
     function line(parent, entry, index) {
       const { id, name, totals, values, unknown } = entry;
       const tr = parent.insertRow();
-      const first = issue ? issueCell("th", name, values) : el("th");
+      const first = issue ? issueCell(name, values) : el("th");
       first.scope = "row";
       if (unknown) tr.className = "projectUnknown";
       if (values && !project && !unknown) {
@@ -306,15 +331,10 @@ const usageReport = (() => {
         first.append(button);
       } else if (!issue) first.textContent = name;
       tr.append(first);
-      if (issue) {
-        // A ticket can move between groups or epics during the selected period.
-        const attribute = (key, format) => {
-          if (!values || !id) return "—";
-          const set = new Set(values.map(r => r[key] || ""));
-          return set.size > 1 ? "Multiple" : format(values[0][key]);
-        };
-        if (showGroup) tr.append(el("td", attribute("group", group => projectGroups.get(group)?.label || group || "—")));
-        if (showParent) tr.append(issueCell("td", attribute("parent", n => n ? "#" + n : values[0].group === "epic" ? "Unknown" : "—"), values));
+      if (showGroup) {
+        const group = values?.[0].group;
+        const multiple = values?.some(r => r.group !== group);
+        tr.append(el("td", !id ? "—" : multiple ? "Multiple" : projectGroups.get(group)?.label || group || "—"));
       }
       const tokens = el("td", compact.format(totals.total));
       tokens.title = fmt(totals.total);

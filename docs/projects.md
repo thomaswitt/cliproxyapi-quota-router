@@ -42,7 +42,7 @@ Append a [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)
 
 Start or resume Claude Code inside a Git repository and send a request through CLIProxyAPI. Once usage has been written, open **Projects** next to **Statistics** and choose the repository. Existing sessions without a registration need a new hook invocation. Earlier usage cannot be assigned retroactively.
 
-To disable collection, remove the registry setting, reload the plugin and remove only this hook. Previously recorded aggregates remain subject to normal SQLite retention.
+To disable collection, remove the registry setting, reload the plugin and remove only this hook. If you also scheduled `quota-issues`, stop that job to end GitHub checks for previously recorded issues. Previously recorded aggregates remain subject to normal SQLite retention.
 
 ## Names and worktrees
 
@@ -96,10 +96,27 @@ A compatible local launcher can write a private registration before the first re
 
 The owner, group, issue and parent are optional. Valid groups are `epic`, `bug`, `issue`, `backlog` and `micro`. Supply a parent only alongside its verified child. Keep each registration within 2 KiB.
 
+## GitHub titles and parent issues
+
+This step is optional. In **Projects**, choose a repository and then **GitHub issue**. With the helper enabled, a task appears as **#1000 › #1042** with each title below its link. An issue without a parent appears on its own. The latest GitHub relationship applies to every date range, including after a task moves or leaves an epic.
+
+Run the plugin once to initialize SQLite. Install the [GitHub CLI](https://cli.github.com/) and sign in to GitHub.com with read access to the selected repositories. Run the following as the owner of the private history database, replacing `owner/repo` with the actual repository.
+
+```sh
+install -m 755 scripts/quota-issues "$HOME/.local/bin/quota-issues"
+"$HOME/.local/bin/quota-issues" --repo owner/repo --gh "$(command -v gh)"
+```
+
+Schedule the second command with launchd or cron every ten minutes. Use absolute paths to the helper and `gh`, and make sure the scheduled user can run `gh` without a prompt. Repeat `--repo` for additional repositories (up to eight per invocation). For a custom history path, add `--db /absolute/path/to/history.db`.
+
+The helper uses `gh api graphql` only for known issues in the selected repositories. It fetches up to 60 issues per repository per run, in batches of 20. New issues are eligible immediately. Each result is checked again after 24 hours, including issues GitHub explicitly reports as missing or inaccessible. Temporary failures leave earlier titles in place for the next run. A run with no due issues makes no GitHub requests.
+
+The local `project_issues` table holds the issue number, title, direct parent number and title within the same repository, and last check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Stored titles expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
+
 ## Coverage and privacy
 
 - **Unassigned** means the registry was readable and the recorded session had no matching project. Short-lived or unsupported session formats can appear here.
 - **Not measured** includes usage before activation, missing registration data during a registry outage and periods with collection disabled. Start with the directory owner and permissions if coverage unexpectedly drops.
 - Sessions with a known project and no worker information still contribute to the project's usage. Filters and pricing coverage affect comparisons with Claude totals in **Statistics**. Token share and API price estimates do not measure subscription quota directly.
 
-The helper uses only the hook's `cwd` and `session_id` for identification. It reads no transcripts and makes no network requests. Registry entries contain local labels, digests and optional worker metadata. The helper refreshes a matching registration on repeat events and prunes entries older than 90 days during periodic housekeeping. Losing the registry requires new registrations for future requests. Losing SQLite history loses the aggregates.
+`quota-project` uses only the hook's `cwd` and `session_id` for identification. It reads no transcripts and makes no network requests. Registry entries contain local labels, digests and optional worker metadata. The helper refreshes a matching registration on repeat events and prunes entries older than 90 days during periodic housekeeping. Losing the registry requires new registrations for future requests. Losing SQLite history loses the aggregates.
