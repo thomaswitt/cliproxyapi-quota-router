@@ -70,7 +70,8 @@ type workerFeedback struct {
 	digest  [32]byte
 	Version int `json:"version"`
 	workerStatus
-	Buckets []workerBucket `json:"buckets"`
+	Buckets  []workerBucket `json:"buckets"`
+	Finished []workerEnding `json:"finished"`
 }
 
 const maxFeedbackBytes = 512 << 10
@@ -107,6 +108,14 @@ func readWorkerFeedback(path string, now int64) (*workerFeedback, error) {
 	}
 	if f.Observed < now-86400 {
 		return nil, nil
+	}
+	if len(f.Finished) > 512 {
+		return nil, errPacingFile
+	}
+	for _, end := range f.Finished {
+		if !end.valid(f.Observed) {
+			return nil, errPacingFile
+		}
 	}
 	for _, b := range f.Buckets {
 		if !b.valid() || b.At%300 != 0 || b.At < f.Observed-86400-300 || b.At > f.Observed ||
@@ -266,6 +275,9 @@ func (s *historyStore) savePacing(snapshot pacingSnapshot, f *workerFeedback, re
 		}
 	}
 	if f != nil {
+		if err := writeWorkerEndings(tx, f.Finished); err != nil {
+			return err
+		}
 		for _, b := range f.Buckets {
 			if time.Unix(b.At, 0).Before(resumed) {
 				continue
@@ -302,6 +314,8 @@ type workerSummary struct {
 }
 
 type pacingReport struct {
+	Retries []retrySummary  `json:"retries,omitempty"`
+	Endings []endingSummary `json:"endings,omitempty"`
 	Current *workerStatus   `json:"current,omitempty"`
 	Checks  []pacingChecks  `json:"checks,omitempty"`
 	Workers []workerSummary `json:"workers,omitempty"`
@@ -316,6 +330,9 @@ func (p *pacingReport) readPacing(ctx context.Context, tx *sql.Tx, q statisticsQ
 		return err
 	}
 	args := []any{q.Edges[0] / 300, q.Edges[len(q.Edges)-1] / 300, q.Model}
+	if err := p.readRetries(ctx, tx, args); err != nil {
+		return err
+	}
 	const where = " WHERE bucket>=?1 AND bucket<?2 AND (?3='' OR model=?3)"
 	rows, err := tx.QueryContext(ctx, `SELECT model,sum(checks),sum(checks*(quality='unknown')),
 		sum(checks*(action='reduce')),sum(checks*(action='hold')) FROM pacing_5m`+where+" GROUP BY model ORDER BY model", args...)

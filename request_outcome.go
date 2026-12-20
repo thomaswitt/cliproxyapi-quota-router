@@ -83,14 +83,24 @@ func (r *router) recordRequestOutcome(requestID, outcome string, code int, now t
 	if hint, ok := h.hints[key]; ok {
 		delete(h.hints, key)
 		r.finishPacingHintLocked(hint, outcome, code, now)
+		if outcome == "rejected" && code == http.StatusTooManyRequests {
+			r.finishRetryLocked(key, hint.model, "pacing_429", now)
+		} else {
+			delete(h.retryPending, key)
+		}
 		return
 	}
 	o := h.requests[key]
-	if o == nil || o.final != "" {
+	if o == nil {
+		delete(h.retryPending, key)
+		return
+	}
+	if o.final != "" {
 		return
 	}
 	if !r.config.saveBindings() || o.at.Before(r.trends.resumedAt) {
 		delete(h.requests, key)
+		delete(h.retryPending, key)
 		return
 	}
 	o.at, o.final = now, o.detail(outcome, code)
@@ -101,12 +111,22 @@ func (r *router) recordRequestOutcome(requestID, outcome string, code int, now t
 
 func (r *router) finishRequest(key [32]byte, o *requestObservation) {
 	delete(r.trends.usage.requests, key)
+	if o.provider == "claude" {
+		r.finishRetryLocked(key, o.model, o.final, o.at)
+	} else {
+		delete(r.trends.usage.retryPending, key)
+	}
 	r.routeEvent(o.at, o.provider, o.account, o.model, "", "request_outcome", o.final)
 }
 
 // The first inventory can arrive during a wait or after a terminal 503.
 // Resolve only confirmed accounts, preserving the original completion bucket.
 func (r *router) resolveRequests(inventory map[string]account, now time.Time) {
+	for key, o := range r.trends.usage.retryPending {
+		if now.Sub(o.started) >= time.Hour || o.started.Before(r.trends.resumedAt) {
+			delete(r.trends.usage.retryPending, key)
+		}
+	}
 	for key, hint := range r.trends.usage.hints {
 		if now.Sub(hint.at) >= time.Hour {
 			delete(r.trends.usage.hints, key)
@@ -127,6 +147,7 @@ func (r *router) resolveRequests(inventory map[string]account, now time.Time) {
 		a, ok := byKey[o.account]
 		if !ok || (a.Provider != "claude" && a.Provider != "codex") {
 			delete(r.trends.usage.requests, key)
+			delete(r.trends.usage.retryPending, key)
 			continue
 		}
 		o.provider, o.account = a.Provider, accountKey(a)

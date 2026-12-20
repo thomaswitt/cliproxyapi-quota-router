@@ -108,6 +108,7 @@ func (r *router) pacingIntercept(raw []byte, now time.Time) (any, error) {
 		// remove the marker and leave the decision to the host.
 		return map[string]any{"ClearHeaders": []string{pacingHeader}}, nil
 	}
+	r.observeRetry(q, now)
 	var present bool
 	for k := range q.Headers {
 		if strings.EqualFold(k, pacingHeader) {
@@ -146,6 +147,7 @@ func (r *router) pacingIntercept(raw []byte, now time.Time) (any, error) {
 		return reply, nil
 	}
 	r.notePacingHintLocked(q.RequestID, q.Model, now)
+	r.noteRetryWaitLocked(q.RequestID, wait)
 	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{
 		"type": "rate_limit_error", "message": fmt.Sprintf("No account can serve this model yet. Retry in %d seconds.", wait),
 	}})

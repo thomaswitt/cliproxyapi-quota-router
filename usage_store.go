@@ -235,6 +235,8 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 	}{
 		{"DELETE FROM usage_seen WHERE expires <= ?", now.Unix()},
 		{"DELETE FROM routing_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM retry_blocks WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM retry_workers WHERE ended < ?", before.Unix()},
 		{"DELETE FROM usage_visits WHERE started_ns <= ?", expireVisits},
 		{"DELETE FROM usage_runs WHERE through_ns < ?", before.UnixNano()},
 		{"DELETE FROM usage_5m WHERE bucket < ?", historyBucket(before)},
@@ -275,6 +277,9 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 				return err
 			}
 		}
+	}
+	if err := batch.writeRetries(tx, before); err != nil {
+		return err
 	}
 	if s.resumes.run != batch.run {
 		s.resumes = resumeCache{run: batch.run}

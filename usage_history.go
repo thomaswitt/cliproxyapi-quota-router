@@ -29,6 +29,7 @@ type restoreKey struct {
 }
 
 type usageBatch struct {
+	retries          []retryEvent
 	projects         map[[32]byte]projectRegistration
 	projectsResolved bool
 	projectDir       string
@@ -44,6 +45,8 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	retryPending    map[[32]byte]retryObservation
+	retries         []retryEvent
 	hints           map[[32]byte]pendingHint
 	requests        map[[32]byte]*requestObservation
 	failures        map[[32]byte]retryFailure
@@ -139,7 +142,7 @@ func (h *usageHistory) nextBatch(now time.Time, stopping bool) *usageBatch {
 	if h.writing != nil {
 		return h.writing
 	}
-	if !stopping && len(h.pending) == 0 && len(h.restores) == 0 && len(h.routing) == 0 && !h.through.IsZero() && now.Sub(h.through) < time.Minute {
+	if !stopping && len(h.pending) == 0 && len(h.retries) == 0 && len(h.restores) == 0 && len(h.routing) == 0 && !h.through.IsZero() && now.Sub(h.through) < time.Minute {
 		return nil
 	}
 	if h.start.IsZero() {
@@ -148,9 +151,10 @@ func (h *usageHistory) nextBatch(now time.Time, stopping bool) *usageBatch {
 	}
 	h.seq++
 	h.writing = &usageBatch{run: h.run, seq: h.seq, start: h.start, through: now, dropped: h.dropped,
-		routing: h.routing, resumedAt: h.resumedAt, outcomes: h.outcomes,
+		routing: h.routing, retries: h.retries, resumedAt: h.resumedAt, outcomes: h.outcomes,
 		deltas: h.pending, restores: h.restores, restoreTracking: h.restoreTracking}
 	h.routing = nil
+	h.retries = nil
 	h.pending = nil
 	h.restores = nil
 	return h.writing

@@ -134,4 +134,6 @@ jq -e '.expires_at > now and .hints_enabled and .max_retry_after_seconds == 1806
 
 `true` confirms the proxy setting. **Statistics → Routing → Claude worker starts** shows actual retry responses. To stop new hints, set `pacing_retry_after: false`. Restore your previous Claude settings to stop extended retries.
 
+To see whether the same prompt succeeded after a 429, add `"CLAUDE_CODE_GATEWAY_HINT_HEADERS": "1"` to the same private `env` block and start a new Claude Code session. [Gateway hints](https://code.claude.com/docs/en/llm-gateway-protocol#gateway-hint-headers) are optional. **Statistics → Routing → After a Claude 429** separates prompt recovery from worker completion. The latter requires a coordinator that [reports worker outcomes](TECHNICAL-BACKGROUND.md#tracking-recovery-after-a-429).
+
 [Worker setup and rollout](docs/claude-pacing-plan.md#long-waits-for-one-worker-group) · [Technical background](TECHNICAL-BACKGROUND.md) · [License](LICENSE)

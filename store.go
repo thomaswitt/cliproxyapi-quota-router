@@ -110,7 +110,7 @@ func initHistorySchema(db *sql.DB) error {
 	if err := migrateUsage(tx); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(pacingSchema); err != nil {
+	if _, err := tx.Exec(pacingSchema + retrySchema); err != nil {
 		return err
 	}
 	var hasGapEnd bool

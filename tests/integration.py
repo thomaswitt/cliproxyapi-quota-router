@@ -32,6 +32,7 @@ from socket import socket
 from typing import ClassVar
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = "weekly-quota-router"
@@ -500,13 +501,17 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
         return {r["id"]: r for r in overview()["accounts"]}
 
     def message(
-        stream=False, model=MODEL, session=None, *, claude_session=None, token=client, opt_in=None, marker=None
+        stream=False, model=MODEL, session=None, *, claude_session=None, claude_prompt=None,
+        token=client, opt_in=None, marker=None,
     ):
         headers = (
             {"X-Claude-Code-Session-Id": claude_session}
             if claude_session
             else {"X-Session-ID": session or secrets.token_hex(16)}
         )
+        if claude_prompt:
+            headers["X-Claude-Code-Prompt-Id"] = claude_prompt
+            headers["X-Claude-Code-Request-Class"] = "main"
         if opt_in:
             headers["X-Override-Reserve"] = opt_in
         if marker:
@@ -674,16 +679,22 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
             time.sleep(max(0, retry - time.time() - 15))
             hits = Provider.hits.copy()
 
-            def blocked_client(index):
-                body, delay = refusal(marker="worker", stream=bool(index % 2))
+            def blocked_client(index, **options):
+                body, delay = refusal(marker="worker", stream=bool(index % 2), **options)
                 assert body["error"]["type"] == "rate_limit_error"
                 assert body["error"]["message"].startswith("No account can serve"), body
                 assert 1 <= int(delay) <= 15
                 assert time.time() + int(delay) >= retry
-                return time.time() + int(delay)
+                return time.time() + int(delay), int(delay)
 
+            # CPA assigns a new HTTP request ID on every POST. Only the
+            # Claude session and prompt IDs stay the same between retries.
+            session_id, prompt_id = str(uuid4()), str(uuid4())
+            prompt = {"claude_session": session_id, "claude_prompt": prompt_id}
+            first_due, first_hint = blocked_client(0, **prompt)
+            second_due, _ = blocked_client(0, **prompt)
             with concurrent.futures.ThreadPoolExecutor(15) as pool:
-                again = max(pool.map(blocked_client, range(15)))
+                again, _ = max(pool.map(blocked_client, range(15)))
             assert Provider.hits == hits
 
             def hint_outcomes():
@@ -705,7 +716,36 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                     with error:
                         assert error.code == 429
                         assert b"No account can serve" not in error.read()
-            time.sleep(max(0, again - time.time()))
+            time.sleep(max(0, max(again, first_due, second_due) - time.time()))
+            hits = Provider.hits.copy()
+            hour = int(time.time()) // 3600 * 3600
+            query = {"edges": [hour - 3600, hour, hour + 3600], "provider": "claude", "model": MODEL}
+
+            def prompt_report(successes):
+                raw, _ = api(MANAGEMENT + "/statistics", "POST", query)
+                assert session_id.encode() not in raw and prompt_id.encode() not in raw
+                stats = json.loads(raw)
+                # Wait for the terminal callback of each successful POST,
+                # including the two warm-up requests, before checking the job.
+                if sum(row["events"] for row in stats["routing"]
+                       if row["kind"] == "request_outcome" and row["detail"] == "succeeded") < successes:
+                    return None
+                rows = [r for r in stats["pacing"].get("retries", []) if r["kind"] == "prompt"]
+                assert len(rows) == 1, rows
+                return rows[0]
+
+            # A different prompt in this same session must not close the wait.
+            assert b"team" in message(marker="worker", claude_session=session_id, claude_prompt=str(uuid4()))
+            pending = eventually(lambda: prompt_report(3))
+            assert pending["resumed"] == 0, pending
+            assert b"team" in message(marker="worker", **prompt)
+            resumed = eventually(lambda: prompt_report(4))
+            assert {
+                "model": MODEL, "responses": 2, "jobs": 1, "resumed": 1, "with_hint": 1,
+            }.items() <= resumed.items(), resumed
+            assert resumed["median_hint_seconds"] == first_hint, resumed
+            assert resumed["median_wait_seconds"] >= first_hint - 1, resumed
+            assert Provider.hits == hits + ["team", "team"]
             hits = Provider.hits.copy()
             with concurrent.futures.ThreadPoolExecutor(15) as pool:
                 replies = list(pool.map(lambda i: message(marker="worker", stream=bool(i % 2)), range(15)))
@@ -728,7 +768,7 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                 with tempfile.TemporaryDirectory() as home:
                     assert mcp_run(Path(home), url, 21_600_000, 10, 160, worker_key=client)
                 assert time.time() >= retry and Provider.hits == hits + ["team"]
-                eventually(lambda: hint_outcomes().get("confirmed") == 16)
+                eventually(lambda: hint_outcomes().get("confirmed") == 18)
                 print(f"PASS: Claude Code resumed through the plugin after {time.time() - started:.1f}s, "
                       f"host deadline +{retry - started:.1f}s.", flush=True)
 
@@ -775,7 +815,7 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                 assert b"reasoning_extraction" in response
                 assert len(Provider.hits) == attempts + 1
                 assert not status()[Provider.hits[-1] + ".json"].get("model_holds")
-            count = 17 if claude else 16
+            count = 19 if claude else 18
             eventually(lambda: hint_outcomes() == {"generated": count, "confirmed": count, "pacing_429": count})
 
             def policy_refusals():
@@ -788,9 +828,10 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
             with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
                 assert db.execute(
                     "SELECT sum(requests) FROM cache_resumptions_5m WHERE gap='under_5m'"
-                ).fetchone()[0] == 1
+                ).fetchone()[0] == 2  # Warm-up pair and the two successful prompts in one session.
             assert not Provider.leaked_pacing_header.is_set()
-            print("PASS: 15/15 worker retries, long deadline, free alternative, no replay or switch on either policy refusal.")
+            print("PASS: 15/15 worker retries, two 429s and one resumed prompt, long deadline, "
+                  "free alternative, no replay or switch on either policy refusal.")
             return
         if outcomes and not migrate_from:
             # One reserved account, no fallback. Test the final HTTP response,

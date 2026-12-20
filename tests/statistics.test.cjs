@@ -1308,6 +1308,10 @@ test("worker queues, proxy 429s and cache returns keep separate counts and clear
       ["pacing_hint", "canceled", 1], ["request_outcome", "pacing_429", 3]]
       .map(([kind, detail, events]) => ({ model, kind, detail, provider: "claude", events })),
     pacing: { checks: [{ model, total: 10, reduce: 3, hold: 1, uncertain: 4 }],
+      retries: [{ model, kind: "prompt", responses: 8, jobs: 4, resumed: 2, failed: 0, canceled: 1,
+        median_hint_seconds: 300, median_wait_seconds: 315 },
+        { model, kind: "unknown", responses: 3, jobs: 0 }],
+      endings: [{ model, completed: 1, quota_aborted: 1, other_aborted: 0 }],
       workers: [{ model, mode: "observe", queue: "issues", started: 8, would_defer: 3, deferred: 0,
         completed: 6, quota_aborted: 1, other_aborted: 0, delayed: 0, wait_seconds: 0 },
       { model, mode: "active", queue: "issues", started: 3, would_defer: 0, deferred: 2,
@@ -1324,6 +1328,9 @@ test("worker queues, proxy 429s and cache returns keep separate counts and clear
   await report.refresh();
   assert.match(renderedText(elements.statsPacingNote), /6 of 10 model checks conclusive.*3 recommended fewer starts.*1 found no available account/);
   assert.match(renderedText(elements.statsHintNote), /3 confirmed · 1 canceled · 1 unknown/);
+  assert.match(renderedText(elements.statsRetryRows), /Prompts 8 4 2 5m 6m 0 1 1/);
+  assert.match(renderedText(elements.statsRetryNote), /3 responses without a matching ID/);
+  assert.match(renderedText(elements.statsFinishedWorkers), /1 completed · 1 stopped by quota/);
   assert.match(renderedText(elements.statsWorkerRows), /Simulation 3 predicted — 8 6 1 0.*Active 2 1m 5s 3 1 0 1/);
   assert.match(renderedText(elements.statsPacingWaits), /Active 2 2m 10s 1m 5s —/);
   assert.match(renderedText(elements.statsResumeRows), /2h 30m to <3h 2 2 50% 40 20.*No comparison 3 —/);
@@ -1339,4 +1346,5 @@ test("worker queues, proxy 429s and cache returns keep separate counts and clear
   data.routing = [];
   await report.refresh();
   assert.equal(elements.statsPacing.hidden, true);
+  assert.equal(elements.statsRetries.hidden, true);
 });

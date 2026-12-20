@@ -135,7 +135,7 @@ func (b *usageBatch) resolveProjects(path string, now time.Time) {
 	}
 	b.projectsResolved = true
 	b.projectDir = path
-	if path == "" || len(b.deltas) == 0 {
+	if path == "" || len(b.deltas) == 0 && len(b.retries) == 0 {
 		return
 	}
 	root := openRegistry(path)
@@ -144,18 +144,24 @@ func (b *usageBatch) resolveProjects(path string, now time.Time) {
 	}
 	defer root.Close()
 	b.projects = make(map[[32]byte]projectRegistration)
-	for _, d := range b.deltas {
-		if d.key.provider != "claude" || d.event.projectDir != path {
-			continue
-		}
-		hash := d.event.projectRoot
+	resolve := func(hash [32]byte) {
 		if _, ok := b.projects[hash]; ok {
-			continue
+			return
 		}
 		p, valid := readRegistration(root, hash, now)
 		if valid && p.ID == "" {
 			p.ID = "unassigned"
 		}
 		b.projects[hash] = p
+	}
+	for _, d := range b.deltas {
+		if d.key.provider == "claude" && d.event.projectDir == path {
+			resolve(d.event.projectRoot)
+		}
+	}
+	for _, event := range b.retries {
+		if event.kind == "worker" {
+			resolve(event.root)
+		}
 	}
 }

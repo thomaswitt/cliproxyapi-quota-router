@@ -1121,7 +1121,29 @@ const usageReport = (() => {
     return [label || kind.replaceAll("_", " "), observations?.[detail] || detail.replaceAll("_", " ")];
   }
 
+  function retrySummary({ retries = [], endings = [] } = {}) {
+    byId("statsRetries").hidden = !retries.length;
+    if (!retries.length) return;
+    const time = s => s == null ? "—" : s < 1 ? "<1s" :
+      s < 60 ? fmt(Math.round(s)) + "s" : timeUntil(Math.round(s) * 1000, 0);
+    const names = {prompt: "Prompts", request: "Requests", worker: "Worker sessions"};
+    const rows = retries.filter(r => r.jobs);
+    byId("statsRetryRows").hidden = !rows.length;
+    if (rows.length) summaryTable("statsRetryRows",
+      ["Model", "Matched by", "429s", "Affected", "Resumed", "Retry-After", "To success", "Failed", "Canceled", "Unresolved"],
+      rows.map(r => [modelLabel(r.model), names[r.kind], fmt(r.responses), fmt(r.jobs), fmt(r.resumed),
+        time(r.median_hint_seconds), time(r.median_wait_seconds), fmt(r.failed), fmt(r.canceled),
+        fmt(r.jobs - r.resumed - r.failed - r.canceled)]));
+    const missing = retries.filter(r => !r.jobs).reduce((sum, r) => sum + r.responses, 0);
+    byId("statsRetryNote").textContent = [missing ? fmt(missing) + " responses without a matching ID" : "",
+      rows.some(r => r.kind === "worker") ? "Worker activity alone cannot confirm a prompt retry" : ""].filter(Boolean).join(" · ");
+    byId("statsFinishedWorkers").textContent = endings.map(e => modelLabel(e.model) + " workers after a 429 · " +
+      fmt(e.completed) + " completed · " + fmt(e.quota_aborted) + " stopped by quota · " +
+      fmt(e.other_aborted) + " stopped for other reasons").join(" / ");
+  }
+
   function pacingSummary({ pacing, routing }, live) {
+    retrySummary(pacing);
     const checks = pacing?.checks || [], workers = pacing?.workers || [];
     const hints = (routing || []).filter(r => r.kind === "pacing_hint");
     const count = key => hints.reduce((n, r) => n + (r.detail === key ? r.events : 0), 0);
@@ -1865,7 +1887,7 @@ const usageReport = (() => {
     planLifetime(report, live);
     planValue(report, live);
     byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden ||
-      !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden;
+      !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden || !byId("statsRetries").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
     updateDetailsButton();
     availability(report);
