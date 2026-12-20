@@ -91,10 +91,11 @@ func newProjectReport(cfg settings) *projectReport {
 // Earlier installations and periods without a registry have unknown attribution.
 // They are different from observed sessions with no matching registration.
 func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string]any, edges []int64, filter string, args []any, aliases map[string]string) error {
-	var exists, issues bool
+	var exists, issues, states bool
 	if err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_usage_5m'),
-		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_issues')`).Scan(&exists, &issues); err != nil {
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='project_issues'),
+		(SELECT count(*)=3 FROM pragma_table_info('project_issues') WHERE name IN ('state','parent_state','state_checked_at'))`).Scan(&exists, &issues, &states); err != nil {
 		return err
 	}
 	if exists {
@@ -109,8 +110,13 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 		query := "SELECT u.* FROM (" + grouped + ") u"
 		if issues {
 			query = `SELECT u.*, i.title AS github_title, i.parent AS github_parent,
-				i.parent_title AS github_parent_title, i.checked_at AS github_checked_at
-				FROM (` + grouped + `) u LEFT JOIN project_issues i
+				i.parent_title AS github_parent_title, i.checked_at AS github_checked_at`
+			if states {
+				// An older helper can change the parent without refreshing its status.
+				query += `, CASE WHEN i.state_checked_at=i.checked_at THEN i.state END AS github_state,
+					CASE WHEN i.state_checked_at=i.checked_at THEN i.parent_state END AS github_parent_state`
+			}
+			query += ` FROM (` + grouped + `) u LEFT JOIN project_issues i
 				ON i.project_id=u.project_id AND i.issue=u.issue AND i.checked_at BETWEEN 1 AND unixepoch()`
 		}
 		query += " ORDER BY u.project_id,u.worker,u.issue,u.parent,u.model"
@@ -146,11 +152,18 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 				r["github_repo"] = repo
 			}
 		}
-		if r["github_repo"] == nil || !validIssueMetadata(r, issue) {
+		valid := r["github_repo"] != nil && validIssueMetadata(r, issue)
+		if !valid {
 			delete(r, "github_title")
 			delete(r, "github_parent")
 			delete(r, "github_parent_title")
 			delete(r, "github_checked_at")
+		}
+		if !valid || !validIssueState(r["github_state"]) {
+			delete(r, "github_state")
+		}
+		if !valid || r["github_parent"] == int64(0) || !validIssueState(r["github_parent_state"]) {
+			delete(r, "github_parent_state")
 		}
 		r["group"] = r["worker"]
 		delete(r, "name")
@@ -179,6 +192,10 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 		p.Rows = append(p.Rows, missing[model])
 	}
 	return nil
+}
+
+func validIssueState(value any) bool {
+	return value == "OPEN" || value == "CLOSED"
 }
 
 func validIssueMetadata(row map[string]any, issue int64) bool {

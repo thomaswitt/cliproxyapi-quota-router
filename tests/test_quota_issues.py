@@ -30,6 +30,7 @@ assert "body" not in query and "parent {" in query
 repo = "{owner}/{name}".format(**request["variables"])
 issues = [int(n) for n in re.findall(r"i(\d+): issue\(number: \1\)", query)]
 assert 1 <= len(issues) <= 20
+assert query.count(" state ") == 2 * len(issues)
 with open("calls", "a") as out:
     print(json.dumps([repo, issues]), file=out)
 options = json.loads(Path("options").read_text())
@@ -53,7 +54,7 @@ for number in issues:
         errors.append({"type": item["error"], "path": ["repository", alias]})
     else:
         node[alias] = {"number": number, "repository": {"nameWithOwner": repo},
-                       "title": f"Title {number}", "parent": None, **item}
+                       "title": f"Title {number}", "state": "OPEN", "parent": None, **item}
 print(json.dumps({"data": {"repository": node}, "errors": errors}))
 sys.exit(int(bool(errors) or options.get("nonzero", False)))
 '''
@@ -63,8 +64,8 @@ def project_id(origin):
     return hashlib.sha256(b"quota-repository:v1\0" + origin.encode()).hexdigest()
 
 
-def parent(number, title="Parent title", repo=REPO):
-    return {"number": number, "title": title, "repository": {"nameWithOwner": repo}}
+def parent(number, title="Parent title", repo=REPO, state="OPEN"):
+    return {"number": number, "title": title, "state": state, "repository": {"nameWithOwner": repo}}
 
 
 @unittest.skipUnless(os.name == "posix", "Requires private POSIX files")
@@ -87,6 +88,8 @@ class IssueSyncTest(unittest.TestCase):
             CREATE TABLE project_issues (
                 project_id TEXT NOT NULL, issue INTEGER NOT NULL, title TEXT NOT NULL,
                 parent INTEGER NOT NULL, parent_title TEXT NOT NULL, checked_at INTEGER NOT NULL,
+                state TEXT NOT NULL DEFAULT '', parent_state TEXT NOT NULL DEFAULT '',
+                state_checked_at INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(project_id,issue)
             ) WITHOUT ROWID;
         """)
@@ -116,6 +119,9 @@ class IssueSyncTest(unittest.TestCase):
     def issues(self):
         return self.db.execute("SELECT issue,title,parent,parent_title FROM project_issues ORDER BY issue").fetchall()
 
+    def states(self):
+        return self.db.execute("SELECT issue,state,parent_state FROM project_issues ORDER BY issue").fetchall()
+
     def expire(self):
         self.db.execute("UPDATE project_issues SET checked_at=checked_at-?", (DAY,))
 
@@ -141,20 +147,44 @@ class IssueSyncTest(unittest.TestCase):
 
     def test_refresh_new_issue_immediately_and_parent_changes_daily(self):
         self.usage(10)
-        self.sync({10: {"parent": parent(5)}})
+        self.sync({10: {"state": "CLOSED", "parent": parent(5)}})
         self.assertEqual(self.issues(), [(10, "Title 10", 5, "Parent title")])
+        self.assertEqual(self.states(), [(10, "CLOSED", "OPEN")])
         self.sync()
         self.assertEqual(len(self.calls()), 1)
         self.usage(11)
         self.sync({11: {"parent": parent(6, repo="other/repo")}})
         self.assertEqual(self.calls()[-1], [REPO, [11]])
         self.assertEqual(self.issues()[-1], (11, "Title 11", 0, ""))
+        self.assertEqual(self.states()[-1], (11, "OPEN", ""))
         self.expire()
-        self.sync({10: {"title": "Changed 🎯", "parent": parent(3, "Changed parent")}})
+        self.sync({10: {"title": "Changed 🎯", "parent": parent(3, "Changed parent", state="CLOSED")}})
         self.assertEqual(self.issues()[0], (10, "Changed 🎯", 3, "Changed parent"))
+        self.assertEqual(self.states()[0], (10, "OPEN", "CLOSED"))
         self.expire()
         self.sync()
         self.assertEqual(self.issues()[0], (10, "Title 10", 0, ""))
+        self.assertEqual(self.states()[0], (10, "OPEN", ""))
+
+    def test_backfills_recent_titles_without_rechecking_complete_issues_or_misses(self):
+        for issue in range(1, 5):
+            self.usage(issue)
+        self.sync({2: {"parent": parent(5)}, 4: None})
+        self.db.execute("UPDATE project_issues SET state='' WHERE issue=1")
+        self.db.execute("UPDATE project_issues SET parent_state='' WHERE issue=2")
+        self.sync({1: {"state": "CLOSED"}, 2: {"parent": parent(5, state="CLOSED")}})
+        self.assertEqual(self.calls()[-1], [REPO, [1, 2]])
+        self.assertEqual(self.states(), [(1, "CLOSED", ""), (2, "OPEN", "CLOSED"), (3, "OPEN", ""), (4, "", "")])
+        self.sync()
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_title_only_refresh_invalidates_previous_parent_state(self):
+        self.usage(1)
+        self.sync({1: {"parent": parent(5, state="CLOSED")}})
+        self.db.execute("UPDATE project_issues SET state_checked_at=checked_at-1, parent=6")
+        self.sync({1: {"parent": parent(6)}})
+        self.assertEqual(self.states(), [(1, "OPEN", "OPEN")])
+        self.assertEqual(len(self.calls()), 2)
 
     def test_partial_response_caches_misses_and_retains_transient_failure(self):
         self.usage(1)
@@ -166,6 +196,7 @@ class IssueSyncTest(unittest.TestCase):
                    3: {"error": "FORBIDDEN"}, 5: None}, code=1)
         self.assertEqual(self.issues(), [(1, "Title 1", 5, "Parent title"), (2, "", 0, ""),
                                          (3, "", 0, ""), (4, "Title 4", 0, ""), (5, "", 0, "")])
+        self.assertEqual(self.states(), [(1, "OPEN", "OPEN"), (2, "", ""), (3, "", ""), (4, "OPEN", ""), (5, "", "")])
         self.sync()
         self.assertEqual(self.calls()[-1], [REPO, [1]])
         self.expire()
@@ -186,6 +217,7 @@ class IssueSyncTest(unittest.TestCase):
             4: {"title": "x\n"}, 5: {"title": " "}, 6: {"title": "x" * 513},
             7: {"parent": parent(7)}, 8: {"parent": parent(9, "")}, 9: {"parent": parent(0)},
             10: {"parent": parent(True)}, 11: {"parent": {}},
+            13: {"state": "closed"}, 14: {"parent": parent(5, state=None)}, 15: {"state": []},
         }
         for issue in invalid:
             self.usage(issue)

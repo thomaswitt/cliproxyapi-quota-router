@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refresh issue titles and direct parents for explicitly selected GitHub projects."""
+"""Refresh issue titles, states and direct parents for explicitly selected GitHub projects."""
 
 import argparse
 from contextlib import closing
@@ -28,21 +28,25 @@ ACTIVE = """
     AND u.issue>0 AND u.issue<=2147483647 AND typeof(u.issue)='integer'
     AND u.bucket BETWEEN :oldest AND :latest
 """
+# Backfill pre-upgrade titles immediately. Empty titles are cached misses.
+NEEDS_STATE = """(i.title<>'' AND (i.state_checked_at<>i.checked_at
+    OR i.state='' OR (i.parent>0 AND i.parent_state='')))"""
 DUE = f"""
     SELECT u.issue FROM project_usage_5m u
     LEFT JOIN project_issues i ON i.project_id=u.project_id AND i.issue=u.issue
-    WHERE {ACTIVE} AND (i.checked_at IS NULL OR i.checked_at<=:cutoff)
+    WHERE {ACTIVE} AND (i.checked_at IS NULL OR i.checked_at<=:cutoff OR {NEEDS_STATE})
     GROUP BY u.issue ORDER BY coalesce(i.checked_at,0), max(u.bucket) DESC, u.issue
     LIMIT :limit
 """
 UPSERT = f"""
-    INSERT INTO project_issues(project_id,issue,title,parent,parent_title,checked_at)
-    SELECT :project_id,:issue,:title,:parent,:parent_title,:checked_at
+    INSERT INTO project_issues AS i(project_id,issue,title,parent,parent_title,checked_at,state,parent_state,state_checked_at)
+    SELECT :project_id,:issue,:title,:parent,:parent_title,:checked_at,:state,:parent_state,:checked_at
     WHERE EXISTS (SELECT 1 FROM project_usage_5m u WHERE {ACTIVE} AND u.issue=:issue)
     ON CONFLICT(project_id,issue) DO UPDATE SET
         title=excluded.title, parent=excluded.parent, parent_title=excluded.parent_title,
-        checked_at=excluded.checked_at
-    WHERE project_issues.checked_at<excluded.checked_at
+        checked_at=excluded.checked_at, state=excluded.state, parent_state=excluded.parent_state,
+        state_checked_at=excluded.state_checked_at
+    WHERE i.checked_at<excluded.checked_at OR (i.checked_at=excluded.checked_at AND {NEEDS_STATE})
 """
 
 
@@ -63,7 +67,7 @@ def open_history(path):
 
 def query(gh, repo, issues):
     owner, name = repo.split("/")
-    fields = "number title repository { nameWithOwner }"
+    fields = "number title state repository { nameWithOwner }"
     aliases = "\n".join(
         f"i{n}: issue(number: {n}) {{ {fields} parent {{ {fields} }} }}" for n in issues
     )
@@ -109,7 +113,7 @@ def parse_response(payload, returncode, repo, issues):
         # A nullable issue field can also be null without a GraphQL error.
         # Cache explicit misses for one day, too. Empty titles stay hidden.
         if node[alias] is None:
-            rows.append(dict(issue=number, title="", parent=0, parent_title=""))
+            rows.append(dict(issue=number, title="", state="", parent=0, parent_title="", parent_state=""))
             continue
         if alias in missing:
             continue
@@ -135,12 +139,19 @@ def title(node):
     return value
 
 
+def state(node):
+    value = node.get("state")
+    if value not in ("OPEN", "CLOSED"):
+        raise ValueError("Invalid issue state")
+    return value
+
+
 def metadata(node, repo, issue):
     if (not isinstance(node, dict) or type(node.get("number")) is not int
             or node["number"] != issue or repo_name(node.get("repository")) != repo
             or "parent" not in node):
         raise ValueError("Unexpected issue")
-    row = dict(issue=issue, title=title(node), parent=0, parent_title="")
+    row = dict(issue=issue, title=title(node), state=state(node), parent=0, parent_title="", parent_state="")
     parent = node["parent"]
     if parent is not None:
         if not isinstance(parent, dict):
@@ -149,7 +160,7 @@ def metadata(node, repo, issue):
             n = parent.get("number")
             if type(n) is not int or not 0 < n <= 2147483647 or n == issue:
                 raise ValueError("Invalid parent number")
-            row.update(parent=n, parent_title=title(parent))
+            row.update(parent=n, parent_title=title(parent), parent_state=state(parent))
     return row
 
 

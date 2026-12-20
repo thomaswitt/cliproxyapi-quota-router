@@ -57,7 +57,10 @@ func TestProjectIssueMetadata(t *testing.T) {
 		{key, b}:              {Success: 8, Total: 80},
 		{key, other}:          {Success: 16, Total: 160},
 	})
-	if _, err := s.db.Exec(`INSERT INTO project_issues VALUES
+	if _, err := s.db.Exec(`ALTER TABLE project_issues DROP COLUMN state;
+		ALTER TABLE project_issues DROP COLUMN parent_state;
+		ALTER TABLE project_issues DROP COLUMN state_checked_at;
+		INSERT INTO project_issues VALUES
 		(?1,42,'First',3,'Current epic',?4),
 		(?2,42,'Second',0,'',?4),
 		(?3,42,'Invalid origin',0,'',?4),
@@ -88,22 +91,52 @@ func TestProjectIssueMetadata(t *testing.T) {
 		return report.Projects.Rows
 	}
 	noMetadata := func(row map[string]any) {
-		for _, name := range []string{"github_title", "github_parent", "github_parent_title", "github_checked_at"} {
+		for _, name := range []string{"github_title", "github_parent", "github_parent_title", "github_checked_at", "github_state", "github_parent_state"} {
 			if _, ok := row[name]; ok {
 				t.Fatalf("unexpected %s in %v", name, row)
 			}
 		}
 	}
+	// A paused database retains its titles. Only the writer upgrades it, and
+	// existing titles have no known state until the helper refreshes them.
+	checkTitles := func() {
+		t.Helper()
+		for _, row := range read() {
+			_, issueState := row["github_state"]
+			_, parentState := row["github_parent_state"]
+			if issueState || parentState {
+				t.Fatal("returned an unmeasured state", row)
+			}
+			if row["project_id"] == a.ID && (row["github_title"] != "First" ||
+				row["github_parent_title"] != "Current epic" || row["github_checked_at"] != at) {
+				t.Fatal(row)
+			}
+		}
+	}
+	checkTitles()
+	if usageValue(t, s, "SELECT count(*) FROM pragma_table_info('project_issues') WHERE name IN ('state','parent_state')") != 0 {
+		t.Fatal("reading added state columns to the legacy cache")
+	}
+	if err := initHistorySchema(s.db); err != nil {
+		t.Fatal(err)
+	}
+	checkTitles()
+	if _, err := s.db.Exec(`UPDATE project_issues SET state=CASE WHEN project_id=? THEN 'UNKNOWN' ELSE 'CLOSED' END,
+		parent_state='OPEN', state_checked_at=checked_at`, b.ID); err != nil {
+		t.Fatal(err)
+	}
 	for _, row := range read() {
 		switch row["project_id"] {
 		case a.ID:
 			if row["project"] != "Alias" || row["github_title"] != "First" || row["github_parent"] != int64(3) ||
+				row["github_state"] != "CLOSED" || row["github_parent_state"] != "OPEN" ||
 				row["github_parent_title"] != "Current epic" || row["github_checked_at"] != at ||
 				map[int64]int64{1: 3, 2: 4}[row["parent"].(int64)] != row["success"] {
 				t.Fatal(row)
 			}
 		case b.ID:
 			if row["github_title"] != "Second" || row["github_parent"] != int64(0) ||
+				row["github_state"] != nil || row["github_parent_state"] != nil ||
 				row["github_parent_title"] != "" || row["parent"] != int64(1) {
 				t.Fatal(row)
 			}
@@ -111,6 +144,10 @@ func TestProjectIssueMetadata(t *testing.T) {
 			noMetadata(row)
 		}
 	}
+	if _, err := s.db.Exec("UPDATE project_issues SET state_checked_at=checked_at-1"); err != nil {
+		t.Fatal(err)
+	}
+	checkTitles()
 	// A negative result and malformed data both leave ordinary issue links intact.
 	for _, change := range []string{"UPDATE project_issues SET title=''", "UPDATE project_issues SET title='Valid', parent=42", "DROP TABLE project_issues"} {
 		if _, err := s.db.Exec(change); err != nil {
@@ -157,7 +194,8 @@ func TestProjectIssueRetention(t *testing.T) {
 	seedIssueUsage(t, s, map[projectKey]usageTotals{
 		{old, a}: {Success: 1}, {old, b}: {Success: 1}, {keep, a}: {Success: 1},
 	})
-	if _, err := s.db.Exec(`INSERT INTO project_issues VALUES ('a',42,'First',0,'',?1), ('b',42,'Second',0,'',?1)`, now.Unix()); err != nil {
+	if _, err := s.db.Exec(`INSERT INTO project_issues(project_id,issue,title,parent,parent_title,checked_at)
+		VALUES ('a',42,'First',0,'',?1), ('b',42,'Second',0,'',?1)`, now.Unix()); err != nil {
 		t.Fatal(err)
 	}
 	flush := func(at time.Time) {

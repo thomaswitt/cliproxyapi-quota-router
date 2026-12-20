@@ -100,9 +100,11 @@ The owner, group, issue and parent are optional. Valid groups are `epic`, `bug`,
 
 ## GitHub titles and parent issues
 
-This step is optional. In **Projects**, choose a repository and then **GitHub issue**. With the helper enabled, a task appears as **#1000 › #1042** with each title below its link. An issue without a parent appears on its own. The latest GitHub relationship applies to every date range, including after a task moves or leaves an epic.
+In **Projects**, choose a repository and then **GitHub issue**. Select a date range to see **Est. API cost** for each issue, including closed tasks. The figures estimate the API value of recorded Claude usage at list prices. They exclude subscription fees. Only requests linked to issues when recorded can be attributed to them, for up to 90 days.
 
-Run the plugin once to initialize SQLite. Install the [GitHub CLI](https://cli.github.com/) and sign in to GitHub.com with read access to the selected repositories. Run the following as the owner of the private history database, replacing `owner/repo` with the actual repository.
+The optional helper shows a task as **#1000 › #1042** with a title below each link. A green circle with a dot marks an open issue and a purple check marks a closed one. Hover over the number for the last check time. Without a verified status the link has no icon. Each date range shows the latest known GitHub status and parent, even if an issue has since reopened or moved. A worker finishing does not by itself close the issue.
+
+Run the updated plugin once to initialize or upgrade SQLite before installing or replacing the helper. Install the [GitHub CLI](https://cli.github.com/) and sign in to GitHub.com with read access to the selected repositories. Run the following as the owner of the private history database, replacing `owner/repo` with the actual repository.
 
 ```sh
 install -m 755 scripts/quota-issues "$HOME/.local/bin/quota-issues"
@@ -111,9 +113,9 @@ install -m 755 scripts/quota-issues "$HOME/.local/bin/quota-issues"
 
 Schedule the second command with launchd or cron every ten minutes. Use absolute paths to the helper and `gh`, and make sure the scheduled user can run `gh` without a prompt. Repeat `--repo` for additional repositories (up to eight per invocation). For a custom history path, add `--db /absolute/path/to/history.db`.
 
-The helper uses `gh api graphql` only for known issues in the selected repositories. It fetches up to 60 issues per repository per run, in batches of 20. New issues are eligible immediately. Each result is checked again after 24 hours, including issues GitHub explicitly reports as missing or inaccessible. Temporary failures leave earlier titles in place for the next run. A run with no due issues makes no GitHub requests.
+The helper uses `gh api graphql` only for known issues in the selected repositories. It fetches up to 60 issues per repository per run, in batches of 20. New issues and previously cached titles without a status are eligible immediately. Each result is checked again after 24 hours, including issues GitHub explicitly reports as missing or inaccessible. Temporary failures leave earlier results in place for the next run. A run with no due issues makes no GitHub requests.
 
-The local `project_issues` table holds the issue number, title, direct parent number and title within the same repository, and last check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Stored titles expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
+The local `project_issues` table holds the number, title and status of each issue and its direct parent in the same repository, plus the last check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Cached records expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
 
 ## Coverage and privacy
 

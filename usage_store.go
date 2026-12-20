@@ -90,6 +90,9 @@ func migrateUsage(tx *sql.Tx) error {
 		{"usage_runs", "request_tracking", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_visits", "completed_ns", "INTEGER NOT NULL DEFAULT 0"},
 		{"usage_visits", "cache_ttl", "TEXT NOT NULL DEFAULT 'unknown'"},
+		{"project_issues", "state", "TEXT NOT NULL DEFAULT ''"},
+		{"project_issues", "parent_state", "TEXT NOT NULL DEFAULT ''"},
+		{"project_issues", "state_checked_at", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var exists bool
 		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)", field.table, field.name).Scan(&exists); err != nil {

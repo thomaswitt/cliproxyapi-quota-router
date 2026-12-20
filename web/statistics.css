@@ -101,8 +101,39 @@
 #projectName, .projectLink { overflow-wrap: anywhere; }
 .projectLink { color: var(--ink); text-align: left; }
 .projectLink:hover { color: var(--green); }
-.issueLink { color: var(--green); text-decoration: underline; text-underline-offset: 3px; }
-.issueLink:hover { color: var(--ink); }
+.issueLink { color: var(--ink); text-underline-offset: 3px; }
+.issueLink[data-state] {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  position: relative;
+  vertical-align: top;
+  text-decoration: none;
+}
+.issueLink[data-state="OPEN"] { color: var(--green); }
+.issueLink[data-state="CLOSED"] { color: #c4a4ff; }
+.issueLink[data-state]::before {
+  content: "";
+  flex: none;
+  box-sizing: border-box;
+  width: 15px;
+  height: 15px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.issueLink[data-state="OPEN"]::before { background: radial-gradient(circle, currentColor 2px, transparent 2.5px); }
+.issueLink[data-state="CLOSED"]::after {
+  content: "";
+  position: absolute;
+  left: 4px;
+  top: 50%;
+  width: 6px;
+  height: 3px;
+  border-left: 2px solid;
+  border-bottom: 2px solid;
+  transform: translateY(-70%) rotate(-45deg);
+}
+.issueLink:hover, .issueLink:focus-visible { text-decoration: underline; }
 .issuePath { display: grid; grid-template-columns: minmax(0, 0.9fr) auto minmax(0, 1.1fr); align-items: start; gap: 10px; }
 .issuePath > :only-child { grid-column: 1 / -1; }
 .issuePart { min-width: 0; display: block; }

@@ -62,7 +62,7 @@ If readings fail, check outbound HTTPS access to `api.anthropic.com` and `platfo
 
 Keep SQLite history enabled, [install the bundled SessionStart hook](docs/projects.md#enable-a-private-registry) in your personal Claude Code settings and set `project_registry_dir` to the same private directory. Start Claude Code inside a Git repository and send a request through this proxy. Open **Projects** next to **Statistics** to see usage by repository. Worktrees share a project.
 
-[Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. To show [GitHub titles and parent issues](docs/projects.md#github-titles-and-parent-issues), schedule the optional `quota-issues` helper for selected repositories. Leave the registry unset to keep the standard dashboard.
+[Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. To show [GitHub titles, open or closed status and parent issues](docs/projects.md#github-titles-and-parent-issues), schedule the optional `quota-issues` helper for selected repositories. When upgrading, start the updated plugin once before replacing the helper. Leave the registry unset to keep the standard dashboard.
 
 ## Optional Claude Code headers
 

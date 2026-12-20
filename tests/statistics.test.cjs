@@ -1165,6 +1165,7 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   const open = i => elements.projectRows.children[0].children[1].children[i].children[0].children[0].onclick();
   open(0);
   assert.equal(elements.projectBreakdown.textContent, "By GitHub issue");
+  assert.ok(elements.projectPricing.textContent.endsWith("Project data since " + ui.date((initial.edges[0] + 300) * 1000)));
   elements.projectGroup.onclick({ target: { closest: () => dimensions[1] } });
   assert.match(renderedText(elements.projectRows), /Epic tasks 3 345 .*No worker group 1 115/);
   elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
@@ -1188,8 +1189,26 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   assert.equal(path.children[0].children[0].href, "https://github.com/owner/example/issues/1002");
   assert.equal(path.children[2].children[1].textContent, cached.github_title);
   assert.equal(path.children[2].children[1].title, cached.github_title);
-  for (const row of rows.slice(0, 2)) Object.assign(row, { github_parent: 0, github_parent_title: "", github_title: "Renamed" });
+  const checkedAt = Math.floor(Date.now() / 1000);
+  for (const row of rows.slice(0, 2)) Object.assign(row, {
+    github_state: "CLOSED", github_parent_state: "OPEN", github_checked_at: checkedAt,
+  });
   await report.refresh();
+  assert.match(renderedText(elements.projectRows), /#1002 New epic › #1042 Task <b>title<\/b> Epic task 2 230/);
+  const issueLink = index => elements.projectRows.children[0].children[1].children[0].children[0].children[0].children[index].children[0];
+  assert.equal(issueLink(0)["data-state"], "OPEN");
+  assert.equal(issueLink(2)["data-state"], "CLOSED");
+  assert.equal(issueLink(2).title, "Closed · GitHub checked " + ui.date(checkedAt * 1000) + "\n" + cached.github_title);
+  assert.match(issueLink(2)["aria-label"], /#1042 Closed/);
+  rows[0].github_state = "OPEN";
+  await report.refresh();
+  assert.equal(issueLink(0)["data-state"], "OPEN");
+  assert.equal(issueLink(2)["data-state"], undefined);
+  for (const row of rows.slice(0, 2)) Object.assign(row, {
+    github_parent: 0, github_parent_title: "", github_title: "Renamed", github_state: "INVALID",
+  });
+  await report.refresh();
+  assert.equal(issueLink(0)["data-state"], undefined);
   assert.match(renderedText(elements.projectRows), /#1042 Renamed Epic task 2 230/);
   assert.doesNotMatch(renderedText(elements.projectRows), /#100[012]|Multiple parents/);
   rows[1].github_repo = "other/project";

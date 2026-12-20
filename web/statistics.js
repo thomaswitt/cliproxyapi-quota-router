@@ -269,7 +269,7 @@ const usageReport = (() => {
     const parent = current ? first.github_parent : first.parent;
     if (!repo && !parent && parents.size === 1) return el("th", label);
 
-    function part(number, title) {
+    function part(number, title, stateField) {
       const item = el("span", undefined, "issuePart");
       const link = el(repo ? "a" : "span", "#" + number, repo ? "issueLink" : "");
       if (repo) {
@@ -277,7 +277,13 @@ const usageReport = (() => {
         link.target = "_blank";
         link.rel = "noopener noreferrer";
         link.title = title || "Open " + repo + "#" + number + " on GitHub in a new tab";
-        if (title) link.setAttribute("aria-label", "#" + number + " " + title);
+        const state = title && first.github_checked_at && first[stateField];
+        if ((state === "OPEN" || state === "CLOSED") && rows.every(r => r[stateField] === state)) {
+          link.setAttribute("data-state", state);
+          const status = state === "CLOSED" ? "Closed" : "Open";
+          link.title = status + " · GitHub checked " + stamp(first.github_checked_at) + "\n" + title;
+          link.setAttribute("aria-label", "#" + number + " " + status + " · " + title);
+        } else if (title) link.setAttribute("aria-label", "#" + number + " " + title);
       }
       item.append(link);
       if (title) {
@@ -291,9 +297,9 @@ const usageReport = (() => {
     const cell = el("th");
     const path = el("div", undefined, "issuePath");
     if (!current && parents.size > 1) path.append(el("span", "Multiple parents", "issuePart"));
-    else if (parent) path.append(part(parent, current && first.github_parent_title));
+    else if (parent) path.append(part(parent, current && first.github_parent_title, "github_parent_state"));
     if (path.children.length) path.append(el("span", "›", "issueNext"));
-    path.append(part(first.issue, current && first.github_title));
+    path.append(part(first.issue, current && first.github_title, "github_state"));
     cell.append(path);
     return cell;
   }
@@ -414,8 +420,9 @@ const usageReport = (() => {
         ["Tokens linked to projects", observedShare(attributed, sum.total), "", attributed ? "metric-good" : ""],
     ]);
     projectTable(rows, sum, projectBy);
+    const since = project && projects.first_bucket > report.edges[0] ? " · Project data since " + stamp(projects.first_bucket) : "";
     byId("projectPricing").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) +
-      " attempts priced at API rates" + (sum.priced < sum.attempts ? " · * Partial estimates" : "");
+      " attempts priced at API rates" + (sum.priced < sum.attempts ? " · * Partial estimates" : "") + since;
   }
 
   function metrics(id, entries) {
