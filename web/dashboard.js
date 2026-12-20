@@ -34,6 +34,7 @@ function failureTone(failed, attempts) {
 let key = "",
   rows = [],
   provider = "all",
+  selectedProject,
   snapshot = {},
   nextRoutingRead = 0,
   loading = null,
@@ -79,6 +80,7 @@ async function request(path, options) {
   if (!res.ok) {
     if (res.status === 401 || res.status === 403) {
       key = "";
+      selectedProject = undefined;
       rows = [];
       document.querySelectorAll("dialog[open]").forEach(dialog => dialog.close());
       byId("settingsButton").hidden = true;
@@ -508,6 +510,7 @@ function drawTabs() {
     counts.set(a.provider, (counts.get(a.provider) || 0) + 1);
   const projectTab = byId("tab-projects");
   projectTab.hidden = !snapshot.projects_enabled;
+  if (projectTab.hidden) selectedProject = undefined;
   if (provider === "projects" && projectTab.hidden) {
     usageReport.close();
     provider = "all";

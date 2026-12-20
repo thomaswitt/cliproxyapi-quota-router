@@ -227,7 +227,7 @@ const usageReport = (() => {
   const filters = { provider: "", account: "", model: "" };
   let range = "today", metric = "total", group = "model";
   let report, pending;
-  let project, projectBy, savedFilters;
+  let savedFilters;
   let choices = { accounts: {}, models: [] };
 
   function groupRows(rows, key) {
@@ -298,7 +298,7 @@ const usageReport = (() => {
     return cell;
   }
 
-  function projectTable(rows, sum) {
+  function projectTable(rows, sum, projectBy) {
     const table = el("table");
     const header = table.createTHead().insertRow();
     const issue = projectBy === "issue";
@@ -320,11 +320,10 @@ const usageReport = (() => {
       const first = issue ? issueCell(name, values) : el("th");
       first.scope = "row";
       if (unknown) tr.className = "projectUnknown";
-      if (values && !project && !unknown) {
+      if (values && projectBy === "project_id" && !unknown) {
         const button = el("button", name, "projectLink");
         button.onclick = () => {
-          project = { id, name };
-          projectBy = values.some(r => r.group) ? "group" : "model";
+          selectedProject = { id, name };
           renderProjects();
           byId("projectsBack").focus();
         };
@@ -360,9 +359,17 @@ const usageReport = (() => {
     byId("projectRows").replaceChildren(table);
   }
 
+  function projectHeading() {
+    const project = provider === "projects" && selectedProject;
+    byId("statsTitle").hidden = !!project;
+    byId("projectsBack").hidden = byId("projectName").hidden = !project;
+    byId("projectName").textContent = project ? project.name : "";
+  }
+
   function renderProjects() {
     const { projects, available, enabled, run_dropped } = report;
     const all = projects?.rows || [];
+    const project = selectedProject;
     const rows = project ? all.filter(row => row.project_id === project.id) : all;
     const sum = project ? usageTotals(rows) : report.sum;
     const info = [];
@@ -384,14 +391,15 @@ const usageReport = (() => {
       }
     }
     notice(info.join(" "));
-    byId("statsTitle").hidden = !!project;
-    byId("projectsBack").hidden = byId("projectName").hidden = !project;
-    byId("projectName").textContent = project ? rows[0]?.project || project.name : "";
+    if (project && rows[0]?.project) project.name = rows[0].project;
+    projectHeading();
     byId("projectsContent").hidden = !available || !rows.length;
     if (!rows.length || !available) return;
     const groups = byId("projectGroup");
-    const dimensions = project ? ["model", ...["group", "issue"].filter(field => rows.some(r => r[field]))] : ["project_id"];
-    if (!dimensions.includes(projectBy)) projectBy = dimensions[0];
+    const dimensions = project
+      ? ["issue", "group", "model"].filter(field => field === "model" || rows.some(r => r[field]))
+      : ["project_id"];
+    const projectBy = dimensions.includes(project?.by) ? project.by : dimensions[0];
     groups.hidden = dimensions.length < 2;
     for (const button of groups.children) {
       button.hidden = !dimensions.includes(button.value);
@@ -405,7 +413,7 @@ const usageReport = (() => {
       project ? ["Input from cache", share(sum)] :
         ["Tokens linked to projects", observedShare(attributed, sum.total), "", attributed ? "metric-good" : ""],
     ]);
-    projectTable(rows, sum);
+    projectTable(rows, sum, projectBy);
     byId("projectPricing").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) +
       " attempts priced at API rates" + (sum.priced < sum.attempts ? " · * Partial estimates" : "");
   }
@@ -1943,7 +1951,7 @@ const usageReport = (() => {
     byId("projectsContent").hidden = true;
     if (leaving && savedFilters) {
       Object.assign(filters, savedFilters);
-      project = savedFilters = undefined;
+      savedFilters = undefined;
       byId("projectRows").replaceChildren();
       byId("projectName").textContent = "";
     }
@@ -1960,8 +1968,7 @@ const usageReport = (() => {
       filters.provider = "claude";
     }
     byId("statsTitle").textContent = projects ? "Projects" : "Statistics";
-    byId("statsTitle").hidden = !!project;
-    byId("projectsBack").hidden = byId("projectName").hidden = !project;
+    projectHeading();
     byId("statsProvider").disabled = byId("statsExport").hidden = byId("statsTabs").hidden = projects;
     if (!report) options(choices);
     pending?.abort();
@@ -2120,13 +2127,17 @@ const usageReport = (() => {
     group = value;
     if (report) breakdown();
   });
-  select("projectGroup", value => {
-    projectBy = value;
+  byId("projectGroup").onclick = event => {
+    const button = event.target.closest("button");
+    if (!selectedProject || !button) return;
+    // Clicking the current fallback also makes it the preferred grouping.
+    selectedProject.by = button.value;
     if (report) renderProjects();
-  });
+  };
   byId("projectsBack").onclick = () => {
-    project = undefined;
+    selectedProject = undefined;
     if (report) renderProjects();
+    else projectHeading();
     byId("tab-projects").focus();
   };
   setInterval(() => {

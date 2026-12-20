@@ -993,16 +993,33 @@ function renderedText(node) {
   return [node.textContent, ...node.children.map(renderedText)].filter(Boolean).join(" ");
 }
 
-test("Projects stays out of the tab order until the plugin reports a configured source", () => {
-  const { ui, elements } = setup();
+function reportTabs(ui, elements) {
   const tab = provider => {
     const node = ui.document.getElementById("tab-" + provider);
     node.dataset = { provider };
     node.lastChild = {};
+    node.focus = () => {};
     return node;
   };
   const all = tab("all"), stats = tab("statistics"), projects = tab("projects");
   elements.providers.append(all, stats, projects);
+  return { all, stats, projects };
+}
+
+function projectDimensions(ui, elements) {
+  elements.projectsBack.focus = ui.document.getElementById("tab-projects").focus = () => {};
+  return ["model", "group", "issue"].map(value => {
+    const button = ui.document.createElement("button");
+    button.value = value;
+    button.getAttribute = key => button[key];
+    elements.projectGroup.append(button);
+    return button;
+  });
+}
+
+test("Projects stays out of the tab order until the plugin reports a configured source", () => {
+  const { ui, elements } = setup();
+  const { all, stats, projects } = reportTabs(ui, elements);
   ui.drawTabs();
   assert.equal(projects.hidden, true);
   let destination;
@@ -1020,6 +1037,87 @@ test("Projects stays out of the tab order until the plugin reports a configured 
   assert.equal(projects["aria-selected"], "true");
   assert.equal(elements.statisticsPanel["aria-labelledby"], "tab-projects");
   assert.equal(stats.tabIndex, -1);
+});
+
+test("Projects remembers the selected project and grouping across tabs until the breadcrumb returns to the list", async () => {
+  const rows = [
+    { ...base, project_id: "one", project: "vendis", group: "bug", issue: 3555 },
+    { ...base, project_id: "two", project: "workers", group: "epic" },
+    { ...base, project_id: "three", project: "airfield-directory" },
+  ];
+  const { ui, elements } = setup(async (_, options) => ({ ok: true, json: () => ({
+    enabled: true, available: true, usage: rows, timing: [], quota: [],
+    projects: JSON.parse(options.body).projects && { available: true, rows },
+  }) }));
+  const { all, stats, projects } = reportTabs(ui, elements);
+  const [model, group, issue] = projectDimensions(ui, elements);
+  const report = vm.runInContext('key = "fixture"; provider = "all"; snapshot.projects_enabled = true; usageReport', ui);
+  ui.draw = ui.drawTabs;
+  ui.load = () => {};
+  const visit = async tab => {
+    ui.chooseTab(tab);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(tab["aria-selected"], "true");
+  };
+  const open = name => elements.projectRows.children[0].children[1].children
+    .map(row => row.children[0].children[0]).find(button => button.textContent === name).onclick();
+  const check = (name, dimension, title, content) => {
+    assert.equal(elements.projectName.textContent, name);
+    assert.equal(elements.projectsBack.hidden, false);
+    assert.equal(elements.projectBreakdown.textContent, title);
+    assert.equal(dimension["aria-pressed"], "true");
+    assert.match(renderedText(elements.projectRows), content);
+  };
+
+  await visit(projects);
+  open("vendis");
+  elements.projectGroup.onclick({ target: { closest: () => group } });
+  await visit(all);
+  await visit(projects);
+  check("vendis", group, "By worker group", /Bugs 1 115/);
+  elements.projectGroup.onclick({ target: { closest: () => model } });
+  await visit(stats);
+  assert.equal(elements.projectsBack.hidden, true);
+  assert.equal(elements.statsTitle.hidden, false);
+  assert.equal(elements.projectRows.children.length, 0);
+  await visit(projects);
+  check("vendis", model, "By model", /Opus 5\.5 1 115/);
+  await visit(all);
+  await visit(stats);
+  await visit(projects);
+  check("vendis", model, "By model", /Opus 5\.5 1 115/);
+
+  elements.projectsBack.onclick();
+  await visit(stats);
+  await visit(projects);
+  assert.equal(elements.projectsBack.hidden, true);
+  assert.equal(elements.projectBreakdown.textContent, "By project");
+  open("vendis");
+  check("vendis", issue, "By GitHub issue", /#3555/);
+  delete rows[0].issue;
+  await report.refresh();
+  check("vendis", group, "By worker group", /Bugs 1 115/);
+  rows[0].issue = 3555;
+  await report.refresh();
+  check("vendis", issue, "By GitHub issue", /#3555/);
+  elements.projectsBack.onclick();
+  open("workers");
+  check("workers", group, "By worker group", /Epic tasks 1 115/);
+  elements.projectGroup.onclick({ target: { closest: () => group } });
+  rows[1].issue = 455;
+  await report.refresh();
+  check("workers", group, "By worker group", /Epic tasks 1 115/);
+  elements.projectsBack.onclick();
+  open("airfield-directory");
+  check("airfield-directory", model, "By model", /Opus 5\.5 1 115/);
+
+  vm.runInContext("snapshot.projects_enabled = false; drawTabs()", ui);
+  assert.equal(projects.hidden, true);
+  assert.equal(all["aria-selected"], "true");
+  vm.runInContext("snapshot.projects_enabled = true; drawTabs()", ui);
+  await visit(projects);
+  assert.equal(elements.projectsBack.hidden, true);
+  assert.equal(elements.projectBreakdown.textContent, "By project");
 });
 
 test("Projects shares Claude filters, hides private dimensions per repository and keeps CSV clean", async () => {
@@ -1047,13 +1145,7 @@ test("Projects shares Claude filters, hides private dimensions per repository an
     elements[id].onchange({ target: { value } });
     await new Promise(resolve => setImmediate(resolve));
   };
-  const dimensions = ["model", "group", "issue"].map(value => {
-    const button = ui.document.createElement("button");
-    button.value = value;
-    button.getAttribute = key => button[key];
-    elements.projectGroup.append(button);
-    return button;
-  });
+  const dimensions = projectDimensions(ui, elements);
   await report.refresh();
   await filter("statsAccount", "A");
   await filter("statsModel", base.model);
@@ -1070,9 +1162,10 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   assert.match(elements.statsNotice.textContent, /Project data starts around .*Not measured/);
   assert.match(renderedText(elements.projectRows), /vendis .*airfield-directory .*Not measured .*Unassigned .*Total 7 805/);
   assert.doesNotMatch(ui.statisticsCSV({ edges: initial.edges, usage: rows }), /vendis|airfield|1042/);
-  elements.projectsBack.focus = ui.document.getElementById("tab-projects").focus = () => {};
   const open = i => elements.projectRows.children[0].children[1].children[i].children[0].children[0].onclick();
   open(0);
+  assert.equal(elements.projectBreakdown.textContent, "By GitHub issue");
+  elements.projectGroup.onclick({ target: { closest: () => dimensions[1] } });
   assert.match(renderedText(elements.projectRows), /Epic tasks 3 345 .*No worker group 1 115/);
   elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
   assert.match(renderedText(elements.projectRows), /#1000 › #1042 Epic task 2 230 .*#1051 Epic task .*No issue linked .*Total — 4 460/);
@@ -1113,7 +1206,7 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   await report.refresh();
   assert.equal(dimensions[1].hidden, true);
   assert.equal(dimensions[2].hidden, false);
-  elements.projectGroup.onclick({ target: { closest: () => dimensions[2] } });
+  assert.equal(elements.projectBreakdown.textContent, "By GitHub issue");
   assert.doesNotMatch(renderedText(elements.projectRows), /Worker group|Parent epic/);
   assert.match(renderedText(elements.projectRows), /#451 1 115/);
   report.close();
