@@ -91,7 +91,7 @@ Enable native session affinity, SQLite history and routing for the provider. On 
 
 The first card shows when requests can resume and how long the wait may last. A later interruption can follow the first reset. The weekly card shows how much of the full weekly allowance remains after reserves and whether the next seven days of demand fit after resets. **Breakdown** shows how each account contributes.
 
-**Quota timeline** below **Connections** opens on **Next 24 hours**. Choose **Next 7 days** to see resets by weekday. The top bar summarizes the provider. The rows below show when each account could serve requests, including idle backups.
+**Connections** opens on **7 days** so you can see resets by weekday. Choose **5 hours** or **24 hours** for a closer look. Each row shows when that account could serve requests, including idle backups.
 
 - Green means both the five-hour and weekly forecasts show available quota. Amber stripes mark five-hour limits. A short gap can occur even when the weekly balance is positive.
 - The dashed line marks the end of the five-hour forecast. Blue-gray shows weekly quota alone. Red stripes signal a weekly shortage across all accounts. White marks show weekly resets.
@@ -114,6 +114,8 @@ The simulation applies reserve changes from their recorded times. It starts with
 The simulation draws from the highest-priority account first, breaking ties by earliest reset. When a reserve or limit is reached, the next account takes over immediately. Each allowance returns at its reported reset. The weekly projection and its accuracy scores assume uninterrupted demand. A temporary stop can delay weekly depletion.
 
 ### Five-hour coverage
+
+When some accounts lack a current reading, the dashboard shows how far the known balances alone could carry recent demand. The end of that estimate marks where the data runs out. Other accounts may still serve requests. Without a recent five-hour usage trend the card shows current activity and the next confirmed five-hour reset when available. A weekly percentage cannot supply a missing five-hour reading.
 
 The short-term forecast tracks both allowances for the next five hours. Its pace uses the last 60 minutes of observed consumption across the whole provider pool with a 30-minute half-life. Handoffs retain the outgoing account’s usage. Concurrent accounts add their consumption but share the same elapsed time. At least ten minutes of observations are required and the most recent interval must end within ten minutes. Measurements more than 15 minutes apart, resets and large downward corrections break an interval.
 

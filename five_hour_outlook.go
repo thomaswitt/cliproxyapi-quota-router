@@ -15,6 +15,7 @@ type fiveHourOutlook struct {
 	Mixed        bool                      `json:"mixed,omitempty"`
 	Rate         float64                   `json:"rate,omitempty"`
 	MissingKeys  []string                  `json:"missing_keys,omitempty"`
+	CoveredUntil time.Time                 `json:"covered_until,omitzero"`
 	PossibleGaps []interruption            `json:"possible_gaps,omitempty"`
 	Options      *fiveHourOptions          `json:"options,omitempty"`
 }
@@ -181,7 +182,14 @@ func shortTermOutlook(rows []row, now time.Time, plan *capacityPlan) *fiveHourOu
 	} else if o.Unknown != 0 {
 		o.withoutPlan(rows)
 		worst := &fiveHourOutlook{At: now, Rate: o.Rate, Blocks: make(map[string]fiveHourBlock)}
-		worst.simulate(plan, members, 1, time.Time{})
+		deficits := worst.simulate(plan, members, 1, time.Time{})
+		// Show how far known balances stretch. Weekly limits can stop
+		// coverage before the first possible five-hour gap.
+		if len(deficits) == 0 {
+			o.CoveredUntil = end
+		} else if deficits[0].start.After(now) {
+			o.CoveredUntil = deficits[0].start
+		}
 		o.PossibleGaps = worst.Gaps
 		return o
 	} else {

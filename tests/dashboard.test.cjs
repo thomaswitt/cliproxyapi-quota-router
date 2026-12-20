@@ -493,9 +493,9 @@ test("warnings name the active account while missing backup readings keep the po
   assert.equal(card.children[1].children[0].textContent, "alerts@shared.test");
   assert.equal(card.children[1].children[1].textContent, "5h limit ~" + ui.timeOfDay(crossing));
   assert.match(card.children[2].textContent, /7 of 9 active requests · 19% left/);
-  assert.match(card.children[3].textContent, /Pool forecast uncertain · 1 account/);
+  assert.match(card.children[3].textContent, /1 other account needs a 5h update/);
   accounts[0].five_hour.at = new Date(now - 5 * 60_000).toISOString();
-  assert.equal(render().children[1].children[0].textContent, "Forecast uncertain");
+  assert.equal(render().children[1].children[0].textContent, "Serving now");
 });
 
 test("new sessions follow the selected model's eligible forecast ranks independently of active requests", () => {
@@ -577,13 +577,60 @@ test("5h forecast marks uncertainty, identifies stale accounts and distinguishes
   const gap = { start: new Date(now + 12 * 60_000).toISOString(), end: reset };
   const render = outlook => ui.shortForecastCard("claude", { outlook: { at, ...outlook } }, [team], now);
   const possible = render({ unknown: 1, missing_keys: ["member"], possible_gaps: [gap], rate: 42 });
-  assert.match(possible.children[1].children[0].textContent, /Forecast uncertain/);
-  assert.match(possible.children[3].className, /unmeasured/);
-  assert.ok(possible.children[3].children.every(c => c.className !== "shortGap possible"));
-  assert.match(possible.children.at(-1).textContent, /team · last checked 8m ago/);
+  assert.equal(possible.children[1].children[0].textContent, "No 5h estimate");
+  assert.ok(!possible.children.some(c => c.className?.includes("lane")));
+  assert.match(possible.children.at(-1).textContent, /team · 5h check 8m ago/);
   const known = render({ rate: 42, options: { gaps: [gap], gap_free_factor: .85, reduce_until: reset } });
   assert.match(known.children.at(-1).textContent, /Reduce usage by 15% until/);
-  assert.match(render({ rate: 0 }).children[1].children[0].textContent, /Too little recent usage/);
+  assert.match(render({ rate: 0 }).children[2].textContent, /No recent 5h usage trend/);
+});
+
+test("active accounts with weekly percentages but no 5h trend show service and a confirmed reset", () => {
+  const old = new Date(now - 66 * 60_000).toISOString();
+  const accounts = ui.connectionLabels([
+    connection("a", 5, { email: "worker@same.test", active: { opus: 2 }, sample: { at, reset, used: 3 },
+      five_hour_absent_at: at, forecast: { pool_key: "a" } }),
+    connection("b", 6, { email: "backup@second.test", active: { opus: 11 }, sample: { at, reset, used: 13 },
+      five_hour_absent_at: old, forecast: { pool_key: "b" } }),
+    connection("c", 0, { email: "other@third.test", sample: { at, reset, used: 89 }, forecast: { pool_key: "c" } }),
+    connection("d", 10, { email: "team@same.test", active: { opus: 1 }, sample: { at, reset, used: 71 },
+      five_hour: { at, reset, used: 100 }, forecast: { pool_key: "d" } }),
+  ]);
+  const outlook = { at, unknown: 3, missing_keys: ["b", "c"], blocks: { d: { start: at, end: reset, confirmed: true } } };
+  const render = () => ui.shortForecastCard("claude", { outlook }, accounts, now);
+  const card = render();
+  assert.equal(card.children[1].children[0].textContent, "Serving now");
+  assert.equal(card.children[1].children[1].textContent, "worker@same.test, second.test");
+  assert.match(card.children[2].textContent, /No current 5h usage readings/);
+  assert.equal(card.children[3].textContent, "team@same.test · 5h limit until " + ui.timeOfDay(reset));
+  assert.doesNotMatch(card.className, /atRisk|interrupted/);
+  assert.equal(ui.connectionCells(ui.routeOrder([accounts[0]], now)[0], now)[2].textContent, "Not reported");
+  assert.equal(ui.connectionCells(ui.routeOrder([accounts[1]], now)[0], now)[2].textContent, "Last check 1h 6m ago");
+  outlook.blocks = {};
+  assert.match(render().children[3].textContent, /second.test · 5h check 1h 6m ago .*third.test · no 5h reading/);
+});
+
+test("a missing spare only shades the unproven part of the five-hour forecast", () => {
+  const after = minutes => new Date(now + minutes * 60_000).toISOString();
+  const spare = connection("spare", 1, { forecast: { pool_key: "spare" } });
+  const outlook = { at, unknown: 1, rate: 10, missing_keys: ["spare"], covered_until: after(120),
+    possible_gaps: [{ start: after(120), end: after(300) }] };
+  const render = () => ui.shortForecastCard("claude", { outlook }, [spare], now);
+  const card = render();
+  assert.equal(card.children[1].children[0].textContent, "Covered until ~" + ui.timeOfDay(after(120)));
+  assert.equal(card.children[1].children[1].textContent, "Later availability unknown");
+  assert.equal(card.children[3].children.find(c => c.className === "jointCoverage").style.width, "40%");
+  assert.ok(!card.children[3].children.some(c => c.className.includes("Gap")));
+  const summary = element();
+  ui.coverageGaps(summary, { windows: {}, gaps: [], short_term: outlook }, ui.coverageScale(now, now + 300 * 60_000, outlook));
+  const parts = summary.children[0].children[1].children;
+  assert.equal(parts.find(c => c.className === "jointCoverage").style.width, "40%");
+  assert.equal(parts.find(c => c.className === "unestimated").style.left, "40%");
+  outlook.covered_until = after(300);
+  outlook.possible_gaps = [];
+  assert.equal(render().children[1].children[0].textContent, "Should last 5 hours");
+  outlook.rate = 0;
+  assert.equal(render().children[1].children[0].textContent, "No 5h estimate");
 });
 
 test("the joint 5h simulation takes precedence over overlapping weekly estimates at full demand", () => {
@@ -733,7 +780,7 @@ test("an older in-week reading stays routable and is presented as historical unt
   assert.match(details.children[1].textContent, /^Measured .* · automatic$/);
   const session = ui.quotaWindow(row, "five_hour", later, 60);
   assert.equal(session.className, "quotaWindow five_hour");
-  assert.equal(session.children[0].children[1].textContent, "Provider reported no limit");
+  assert.equal(session.children[0].children[1].textContent, "No window reported");
   assert.match(session.children[1].textContent, /^Last checked \d{4}-\d{2}-\d{2} \d\d:\d\d$/);
   row.gate = "unknown";
   assert.equal(ui.quotaWindow(row, "weekly", Date.parse(reset), 60).children[0].children[1].textContent, "No update since reset");
@@ -1296,7 +1343,7 @@ test("pool coverage separates providers and lists both a resolved and open-ended
   assert.equal(green(elements.timeline.children[0].children[1]).style.width, "100%");
 });
 
-test("inline coverage sorts next returns, respects the five-hour horizon and keeps the selected range", () => {
+test("inline coverage opens on 7 days, respects the five-hour horizon and keeps the selected range", () => {
   const { ui, elements } = createDashboard();
   const begin = +new Date(2026, 11, 19, 20, 12);
   const after = minutes => new Date(begin + minutes * 60_000).toISOString();
@@ -1328,6 +1375,11 @@ test("inline coverage sorts next returns, respects the five-hour horizon and kee
   };
   ui.document.getElementById("connectionOrder").value = "reset";
   ui.draw = () => render(accounts);
+  const [defaultHeader] = render(accounts);
+  assert.equal(elements.timelineWeek["aria-pressed"], "true");
+  assert.equal(elements.timelineShort["aria-pressed"], "false");
+  assert.ok(defaultHeader.children[5].children.some(tick => tick.textContent === "Mon 21"));
+  elements.timelineShort.onclick();
   const initial = render([...accounts, extra]);
   assert.equal(elements.timelineShort["aria-pressed"], "true");
   assert.deepEqual(initial.slice(1).map(row => row.dataset.id), ["team", "max", "weekly", "idle"]);
@@ -1869,7 +1921,7 @@ test("incomplete or expired five-hour coverage never promises uninterrupted serv
   const a = connection("backup", 1, { sample: { used: 80, at, reset }, forecast: { pool_key: "member" } });
   const display = {};
   ui.poolForecast(pool, [a], now, display, plan);
-  assert.match(display.warning, /Missing 5-hour data for 1 account/);
+  assert.match(display.warning, /No recent 5h usage trend/);
   assert.equal(display.tone, "metric-warn");
   const older = new Date(now - 4 * 60_000).toISOString();
   a.five_hour = { at: older, reset, used: 65 };
@@ -1915,4 +1967,16 @@ test("passive model holds fill missing native timers but preserve the exact host
   assert.equal(limits(native)[0].retry, Date.parse(reset) + 5000);
   assert.ok(limits(native)[0].daily);
   assert.equal(native[0].daily, undefined);
+});
+
+test("weekly reserve labels match the effective limit, including a null limit from /status", () => {
+  for (const [limit, override, label] of [
+    [null, false], [undefined, false], [100, false], [80, true],
+    [80, false, "Reserve 20%"], [0, false, "Reserve 100%"],
+  ]) {
+    const row = connection("max", 1, { policy: { limit }, override, sample: { used: 13, reset, at } });
+    const week = ui.connectionCells(ui.routeOrder([row], now)[0], now)[3];
+    assert.equal(week.children[2]?.textContent, label);
+    assert.equal(week.children[0].children.length, label ? 2 : 1);
+  }
 });

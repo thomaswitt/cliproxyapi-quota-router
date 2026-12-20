@@ -810,9 +810,11 @@ function poolForecast(pool, accounts, now, display = {}, plan) {
       display.warning = connectionLabel(a) + (b.confirmed ? " · 5-hour limit until " + date(b.end)
         : " · may hit the 5-hour limit at " + date(b.start));
     }
-    if (outlook.unknown)
-      display.warning += (display.warning ? " · " : "") + "Missing 5-hour data for " +
-        outlook.unknown + (outlook.unknown === 1 ? " account" : " accounts");
+    const missing = accounts.filter(a => outlook.missing_keys?.includes(a.forecast?.pool_key));
+    if (missing.length)
+      display.warning += (display.warning ? " · " : "") + missingReadingText(missing, now);
+    if (outlook.unknown && !outlook.rate)
+      display.warning += (display.warning ? " · " : "") + "No recent 5h usage trend";
     if (outlook.mixed && blocks.some(({ b }) => !b.confirmed)) display.warning += " · estimate across different plan sizes";
     if (outlook.unknown && display.tone !== "metric-bad") display.tone = "metric-warn";
   } else if (pool.short_term && display.capacity) {
@@ -1069,12 +1071,48 @@ function accountRiskCard(card, risk, accounts, missing, now) {
   const active = accounts.reduce((n, a) => n + load(a), 0);
   const details = [load(account) + " of " + active + " active requests",
     pct(complement(account.five_hour.used)) + " left", "Reset " + shortTime(reset, now)];
-  const hint = missing ? "Pool forecast uncertain · " + missing +
-    (missing === 1 ? " account" : " accounts") + " without fresh 5h readings" : missing == null ?
-    "Pool forecast uncertain · only this account is shown" :
+  const hint = missing ? "Estimate for this account only · " + missing +
+    (missing === 1 ? " other account needs" : " other accounts need") + " a 5h update" : missing == null ?
+    "This estimate covers one account only" :
     "At current usage · " + timeUntil(crossing, now) + " left on this account";
   card.append(main, el("small", details.join(" · ")), el("small", hint, "riskNote"));
   return card;
+}
+
+function missingReadingText(accounts, now) {
+  return accounts.map(a => {
+    const checked = Date.parse(a.five_hour?.at || a.five_hour_absent_at);
+    const label = connectionLabel(a);
+    if (a.gate === "unknown") return label + " · weekly quota needs checking";
+    return label + (now - checked >= 5 * minute
+      ? " · 5h check " + timeUntil(now, checked) + " ago" : " · no 5h reading");
+  }).join(" / ");
+}
+
+// A 5h usage rate cannot be derived from weekly percentages or request counts.
+// Keep live activity and confirmed reset times visible without a fictitious ETA.
+function currentServiceCard(card, active, missing, holds, now, outlook) {
+  const main = el("div", undefined, "forecastMetric");
+  const names = active.map(connectionLabel).join(", ");
+  main.append(el("strong", active.length ? "Serving now" : "No 5h estimate"), el("span", names));
+  const noReadings = active.length && active.every(a => !freshReading(a.five_hour, now));
+  const reason = !outlook ? "Waiting for updated quota readings" :
+    noReadings ? "No current 5h usage readings for active accounts" :
+    !outlook.rate ? "No recent 5h usage trend" : "More 5h readings needed";
+  card.append(main, el("small", reason));
+  if (holds.length) {
+    const { account, block } = holds[0];
+    card.append(el("small", connectionLabel(account) + " · 5h limit until " + shortTime(block.end, now), "riskNote"));
+  } else if (missing.length) {
+    card.append(el("small", missingReadingText(missing, now), "riskNote"));
+  }
+  return card;
+}
+
+function partialCoverage(outlook, now, end) {
+  if (!outlook?.unknown || !(outlook.rate > 0) || outlook.restricted || outlook.modelNames) return;
+  const until = Date.parse(outlook.covered_until);
+  if (until > now && until <= end) return until;
 }
 
 function shortForecastCard(name, display, accounts, now) {
@@ -1092,6 +1130,7 @@ function shortForecastCard(name, display, accounts, now) {
     outlook?.missing_keys?.includes(a.forecast.pool_key));
   const uncertain = !outlook || outlook.unknown > 0;
   const measured = outlook?.rate > 0;
+  const covered = partialCoverage(outlook, now, end);
   const holds = accounts.map(account => ({ account, block: outlook?.blocks?.[account.forecast?.pool_key] }))
     .filter(({ block }) => block?.confirmed && Date.parse(block.start) <= now && Date.parse(block.end) > now)
     .sort((a, b) => Date.parse(a.block.end) - Date.parse(b.block.end));
@@ -1109,10 +1148,12 @@ function shortForecastCard(name, display, accounts, now) {
     chooseTab(byId("tab-statistics"));
   });
   if (!first && !outlook?.restricted) {
-    const risk = accounts.filter(a => Object.values(a.active || {}).some(n => n > 0))
-      .map(a => accountRisk(a, outlook, now)).filter(r => r?.crossing <= now + 60 * minute)
+    const active = accounts.filter(a => Object.values(a.active || {}).some(n => n > 0) && !availability(a, now).blocked);
+    const risk = active.map(a => accountRisk(a, outlook, now)).filter(r => r?.crossing <= now + 60 * minute)
       .sort((a, b) => a.crossing - b.crossing)[0];
-    if (risk) return accountRiskCard(card, risk, accounts, outlook ? missing.length || outlook.unknown || 0 : null, now);
+    if (risk) return accountRiskCard(card, risk, accounts, missing.length || (measured && !uncertain ? 0 : null), now);
+    if (!covered && (uncertain || !measured))
+      return currentServiceCard(card, active, missing, holds, now, outlook);
   }
   let headline, aside = "", hint = "";
   if (first) {
@@ -1154,27 +1195,21 @@ function shortForecastCard(name, display, accounts, now) {
   } else if (outlook?.restricted) {
     headline = "Limited availability";
     hint = display.warning;
-  } else if (outlook && !measured && !missing.length) {
-    headline = "Too little recent usage";
-    hint = "The forecast needs more activity";
-  } else if (uncertain) {
-    headline = "Forecast uncertain";
-    hint = display.warning || "Waiting for a 5-hour quota check";
+  } else if (covered) {
+    headline = covered === end ? "Should last 5 hours" : "Covered until ~" + shortTime(covered, now);
+    aside = covered === end ? "Known quota alone" : "Later availability unknown";
+    hint = missing.length ? missingReadingText(missing, now) : "Based on known quota only";
   } else {
     headline = "Should last 5 hours";
     hint = display.warning || "At current usage across accounts";
-  }
-  if (missing.length && !first) {
-    const a = missing[0];
-    const age = now - Date.parse(a.five_hour?.at);
-    hint = connectionLabel(a) + (missing.length > 1 ? " +" + (missing.length - 1) : "") +
-      (age >= 5 * minute ? " · last checked " + timeUntil(now, now - age) + " ago" : " · 5-hour quota unknown");
   }
   const main = el("div", undefined, "forecastMetric");
   main.append(el("strong", headline), el("span", aside));
   const axis = coverageScale(now, end);
   const bar = axis.lane();
   bar.className += uncertain || !measured ? " unmeasured" : " covered";
+  if (covered && !first)
+    axis.segment(bar, now, covered, "jointCoverage", "Known quota covers demand through " + date(covered));
   const ticks = el("div", undefined, "shortTicks");
   if (first) {
     const start = axis.x(Date.parse(first.start)), stop = axis.x(Date.parse(first.end));
@@ -1359,7 +1394,7 @@ function quotaWindow(account, kind, now, horizon, projection) {
   head.append(el("span", weekly ? "Weekly quota" : "5-hour limit", "cellTitle"));
   cell.append(head);
   if (!sample) {
-    head.append(el("small", checked > 0 ? "Provider reported no limit" : "No quota data yet"));
+    head.append(el("small", checked > 0 ? "No window reported" : "No quota data yet"));
     if (checked > 0) cell.append(el("small", "Last checked " + date(checked)));
     return cell;
   }
@@ -1703,7 +1738,7 @@ function compactBalance(a, kind, now) {
   const left = !valid ? NaN : sample.rejected ? 0 : Number.isFinite(sample.used) ? complement(sample.used) : NaN;
   if (!Number.isFinite(left)) {
     const absent = a[kind + "_absent_at"];
-    cell.title = period + (absent ? " · provider reported no limit" : " · current quota unknown");
+    cell.title = period + (absent ? " · no window reported at " + date(absent) : " · current quota unknown");
     cell.append(el("span", absent ? "—" : "?"));
   } else {
     const reserve = weekly ? complement(weeklyLimit(a)) : 0;
@@ -1766,11 +1801,15 @@ function connectionCells(route, now) {
     status.title = status.textContent;
   }
   const short = compactBalance(a, "five_hour", now);
-  if (!a.five_hour_absent_at && !(Date.parse(a.five_hour?.reset) > now))
-    short.textContent = blocked ? "—" : "No reading";
+  if (!(Date.parse(a.five_hour?.reset) > now)) {
+    const checked = Date.parse(a.five_hour_absent_at);
+    short.textContent = blocked ? "—" : !(checked <= now) ? "No reading" :
+      now - checked < 5 * minute ? "Not reported" : "Last check " + timeUntil(now, checked) + " ago";
+  }
   if (risk) short.append(el("small", "~" + timeUntil(risk.crossing, now) + " at this rate", "warn"));
   const week = compactBalance(a, "weekly", now);
-  if (a.policy?.limit < 100 && !a.override) week.append(el("small", "Reserve " + pct(complement(a.policy.limit))));
+  const reserve = complement(weeklyLimit(a));
+  if (reserve > 0) week.append(el("small", "Reserve " + pct(reserve)));
   const retry = limits.length ? Math.max(route.availableAt || 0, limits[0].retry) : route.retry;
   const reset = route.reset?.at;
   const showsRetry = retry > now && Number.isFinite(retry) && (limits.length || retry !== reset);
@@ -1871,8 +1910,9 @@ function drawSessionOrder(routes, name, now) {
     choice.append(el("span", i + 1, i === 0 ? "sessionRank first" : "sessionRank"), connectionLabel(a));
     const absence = Date.parse(a.five_hour_absent_at);
     if (!freshReading(a.five_hour, now) && !(absence <= now && now - absence < 5 * minute)) {
-      const marker = el("small", "5h ?");
-      marker.title = "No current 5-hour reading";
+      const last = Date.parse(a.five_hour?.at ?? a.five_hour_absent_at);
+      const marker = el("small", last <= now ? "5h stale" : "5h ?");
+      marker.title = last <= now ? "Last 5h check " + date(last) : "No current 5-hour reading";
       choice.append(marker);
     }
     choices.append(choice);
@@ -1888,7 +1928,7 @@ function orderedConnections(routes, sort) {
     (a.retry ?? a.availableAt) - (b.retry ?? b.availableAt));
 }
 
-let timelineHours = 5;
+let timelineHours = 168;
 function drawConnections(routes, badges, plans, now) {
   byId("noConnections").hidden = !!routes.length;
   byId("quotaTimeline").hidden = !routes.length;
@@ -2145,7 +2185,12 @@ function coverageGaps(group, plan, axis) {
   group.append(line);
   const list = el("ol", undefined, "gapList");
   const weeklyFrom = measured ? horizon : now;
+  const covered = partialCoverage(outlook, now, horizon);
   function weeklyCoverage(start, stop, description) {
+    if (covered > start) {
+      segment(bar, start, Math.min(covered, stop), "jointCoverage", "Known quota covers demand through " + date(covered));
+      start = Math.min(covered, stop);
+    }
     if (outlook && !measured)
       segment(bar, start, Math.min(horizon, stop), "unestimated", outlook.modelNames || outlook.restricted
         ? "Availability depends on the model" : outlook.unknown ? "Incomplete 5h data" : "No recent pace");

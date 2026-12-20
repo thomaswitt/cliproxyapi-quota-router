@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -129,6 +130,60 @@ func TestFiveHourReadingCoverage(t *testing.T) {
 	if shortForecast(t, now, a).ShortTerm.Unknown != 1 {
 		t.Fatal("no trend should not imply coverage")
 	}
+}
+
+func TestPartialFiveHourCoverage(t *testing.T) {
+	now := time.Date(2026, 12, 20, 11, 46, 0, 0, time.UTC)
+	active := shortAccount(now, "active", 20, 0, fiveHours)
+	backup := shortAccount(now, "backup", 0, 0, fiveHours)
+	backup.FiveHour = nil
+	active.Forecast.FiveHourPoolRate = 5
+	o := shortForecast(t, now, active, backup).ShortTerm
+	if !o.CoveredUntil.Equal(now.Add(fiveHours)) || o.Unknown != 1 || o.Options != nil ||
+		o.Available != nil || len(o.Gaps) != 0 || len(o.PossibleGaps) != 0 {
+		t.Fatalf("known balance alone covers the horizon: %+v", o)
+	}
+
+	// The active account has 20 weighted points and needs a backup in two hours.
+	active.FiveHour.Used, active.Forecast.FiveHourPoolRate = ptr(60), 10
+	o = shortForecast(t, now, active, backup).ShortTerm
+	if !o.CoveredUntil.Equal(now.Add(2*time.Hour)) || len(o.PossibleGaps) != 1 ||
+		!o.PossibleGaps[0].Start.Equal(o.CoveredUntil) || len(o.Gaps) != 0 {
+		t.Fatalf("only the first two hours are covered: %+v", o)
+	}
+
+	// With the backup on a weekly hold, the active account's last half
+	// point runs out before the backup's weekly reset.
+	active.Current.Used, backup.Current.Used = 99, 100
+	active.Forecast.PoolRate, backup.Forecast.PoolRate = 1, 1
+	backup.Current.Reset = now.Add(2 * time.Hour)
+	o = shortForecast(t, now, active, backup).ShortTerm
+	if !o.CoveredUntil.Equal(now.Add(30*time.Minute)) || len(o.PossibleGaps) != 1 ||
+		!o.PossibleGaps[0].Start.Equal(backup.Current.Reset) {
+		t.Fatalf("the earlier weekly deficit must cap coverage: %+v", o)
+	}
+}
+
+func TestPartialCoverageHintOmitted(t *testing.T) {
+	now := time.Date(2026, 12, 20, 11, 46, 0, 0, time.UTC)
+	active := shortAccount(now, "active", 20, 0, fiveHours)
+	backup := shortAccount(now, "backup", 0, 0, fiveHours)
+	check := func(reason string) {
+		t.Helper()
+		o := shortForecast(t, now, active, backup).ShortTerm
+		data, err := json.Marshal(o)
+		if err != nil || !o.CoveredUntil.IsZero() || strings.Contains(string(data), "covered_until") {
+			t.Fatalf("%s: unexpected coverage hint: %s (%v)", reason, data, err)
+		}
+	}
+	active.Forecast.FiveHourPoolRate = 5
+	check("complete forecast")
+	backup.FiveHour = nil
+	active.Forecast.FiveHourPoolRate = 0
+	check("no pace")
+	active.Forecast.FiveHourPoolRate = 5
+	active.FiveHour.Used = ptr(100)
+	check("deficit now")
 }
 
 func TestFiveHourHoldsAcrossWeeklyResets(t *testing.T) {
