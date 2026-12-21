@@ -189,6 +189,7 @@ function modelInterruption(accounts, now) {
 
 function availability(a, now) {
   const indefinite = (blocked) => ({ blocked, availableAt: Infinity });
+  if (a.accountRestricted) return indefinite("Account restricted");
   if (a.disabled) return indefinite("Disabled");
   if (a.requiresSignIn) return indefinite("Sign-in required");
   if (a.gate === "limit" && a.policy.limit === 0 && !a.override)
@@ -685,6 +686,57 @@ function quotaWarning(a, now) {
     return "Sign-in expired · HTTP 401" + (retry > now ? " · retry " + date(retry) : "");
   }
   return a.error;
+}
+
+// Only the host's confirmed hold warrants an appeal link. A failed quota
+// check can also mean expired credentials, and a refusal is request-specific.
+function claudeNotice(a, now) {
+  if (a.provider !== "claude") return;
+  const refusal = Date.parse(a.last_refusal_at);
+  const flagged = refusal <= now && now - refusal < 1440 * minute;
+  const previous = flagged ? " · Last flagged request " + shortTime(refusal, now) : "";
+  if (a.accountRestricted) return {
+    title: "Claude account restricted",
+    detail: "Sign in with this account to request a review" + previous,
+    action: "Review on Claude.ai", href: "https://claude.ai/restricted",
+  };
+  const failed = Date.parse(a.last_check_error);
+  if (!a.disabled && a.last_check_error_class === "authentication" && failed <= now &&
+      (!a.last_check_success || failed > Date.parse(a.last_check_success))) return {
+    title: "Check Claude access",
+    detail: "Quota check denied at " + shortTime(failed, now) + previous + ". Check your email and sign in.",
+    action: "Open Claude", href: "https://claude.ai/",
+  };
+  if (flagged) return {
+    title: "Claude declined a request",
+    detail: shortTime(refusal, now) + " · Flagged as a request for private reasoning. Review the conversation before resuming.",
+    action: "Feedback options", href: "https://support.claude.com/en/articles/8241253-safeguards-warnings-and-appeals",
+  };
+}
+
+function drawClaudeNotices(accounts, now) {
+  const container = byId("claudeNotices");
+  const notices = [];
+  for (const account of accounts) {
+    const notice = claudeNotice(account, now);
+    if (notice) notices.push({ ...notice, account: connectionLabel(account), restricted: account.accountRestricted });
+  }
+  // Keep the focused link and avoid announcing the same warning on every poll.
+  const signature = JSON.stringify(notices);
+  if (container.dataset.signature === signature) return;
+  container.dataset.signature = signature;
+  container.replaceChildren(...notices.map(notice => {
+    const row = el("div", undefined, notice.restricted ? "reviewNotice restricted" : "reviewNotice");
+    const message = el("p");
+    message.append(el("strong", notice.title), el("b", notice.account), el("small", notice.detail));
+    const link = el("a", notice.action + " ↗");
+    link.href = notice.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.setAttribute("aria-label", notice.action + " for " + notice.account);
+    row.append(message, link);
+    return row;
+  }));
 }
 
 function poolMember(a) {
@@ -1824,6 +1876,7 @@ function modelLimitText(limits) {
 
 function statusLabel(route, now) {
   const { count, blocked, light, upNext, account: a } = route;
+  if (a.accountRestricted) return "Restricted";
   if (count && !blocked) return count + " active";
   if (a.disabled) return "Disabled";
   if (a.requiresSignIn) return "Sign in";
@@ -1898,6 +1951,7 @@ function connectionCells(route, now) {
   const activity = count ? count + " active · " : "";
   const status = el("span", (blocked ? activity : "") + statusLabel(route, now),
     "connectionState " + (count && blocked ? route.quotaClass || "blocked" : light));
+  if (a.accountRestricted) status.className = "connectionState restricted";
   if (blocked?.startsWith("Weekly reserve")) status.className += " reserveHeld";
   status.title = state + (count && blocked ? " · " + blocked + " for new requests" : "");
   const limits = modelLimits(a, now).filter(l => !model || l.model === model);
@@ -1922,6 +1976,7 @@ function connectionCells(route, now) {
   const week = compactBalance(a, "weekly", now);
   const reserve = complement(weeklyLimit(a));
   if (reserve > 0) week.append(el("small", "Reserve " + pct(reserve)));
+  if (a.accountRestricted) return [identity, status, short, week, el("span", "—", "nextReset")];
   const retry = limits.length ? Math.max(route.availableAt || 0, limits[0].retry) : route.retry;
   const reset = route.reset?.at;
   const showsRetry = retry > now && Number.isFinite(retry) && (limits.length || retry !== reset);
@@ -2177,6 +2232,7 @@ function draw() {
   const now = Date.now();
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
+  drawClaudeNotices(visible, now);
   refresh.title = provider === "all"
     ? "Refresh all quotas"
     : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
@@ -2728,6 +2784,8 @@ async function readDashboard(signal, workweekZone) {
   const now = Date.now();
   const accounts = data.accounts.map((a) => {
     const f = byAuth.get(a.id);
+    const accountRestricted = a.provider === "claude" && (f?.disabled === true || f?.status === "disabled") &&
+      (f.refresh_error?.code === "account_on_hold" || f.status_message === "account_on_hold");
     const poolSnapshot = data.capacity?.[a.provider] ? a : undefined;
     const tier = !poolSnapshot?.plan?.weight && (f?.organization_type || f?.rate_limit_tier) ? claudePlan(f) : a.plan;
     return {
@@ -2742,7 +2800,8 @@ async function readDashboard(signal, workweekZone) {
       access_token_expires_at: f?.access_token_expires_at,
       next_refresh_after: f?.next_refresh_after,
       unavailable: f?.unavailable ?? a.unavailable,
-      disabled: f?.disabled ?? a.disabled,
+      accountRestricted,
+      disabled: accountRestricted || (f?.disabled ?? a.disabled),
       next_retry_after: f?.next_retry_after ?? a.next_retry_after,
     };
   });

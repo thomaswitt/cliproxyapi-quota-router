@@ -29,6 +29,32 @@ The 60-second chart colors concurrent requests by model. Each column shows the m
 
 Weekly balances turn amber at 25 percentage points and red at 10. Account details subtract any active reserve when choosing a color. Low five-hour balances stay amber. For failures and account switches, green means zero, amber means below 5% and red means at least 5% of attempts or comparable requests. The colors only affect the display.
 
+### Claude access and request warnings
+
+The **All providers** and **Claude** tabs show the first applicable notice
+for each affected account above the forecast.
+
+- **Claude account restricted** appears when the proxy disables a Claude
+  connection with the explicit `account_on_hold` code. [Sign in][review] with
+  the affected account to request a review. The proxy may learn of a restriction
+  only when it renews the login.
+- **Check Claude access** means the latest quota check returned HTTP 401 or 403.
+  Check your email and sign in to confirm the account status. Expired credentials
+  can cause the same error.
+- **Claude declined a request** shows the last [reasoning refusal][reasoning]
+  for 24 hours. Review the conversation and scheduled follow-ups. See
+  **Statistics → Routing** for recorded attempts and [Anthropic's guidance][help]
+  for reporting a possible mistake.
+
+The dashboard never submits feedback or appeals. With history enabled, the
+plugin restores the most recent refusal time from SQLite after a restart.
+The [optional worker pause][pause] works independently of the notice.
+
+[review]: https://claude.ai/restricted
+[reasoning]: https://code.claude.com/docs/en/errors#safeguards-flagged-a-request-for-claudes-reasoning
+[help]: https://support.claude.com/en/articles/8241253-safeguards-warnings-and-appeals
+[pause]: docs/projects.md#pause-a-worker-after-a-claude-refusal
+
 ### Refresh schedule and network access
 
 **Claude OAuth renewal.** CLIProxyAPI needs HTTPS access to both `api.anthropic.com` for traffic and quota checks and `platform.claude.com` for OAuth renewal. Check both destinations after replacing the executable. If a quota check fails with HTTP 401 or 403, automatic checks retry once CLIProxyAPI reports a newer login, subject to the existing cooldown. The host handles renewal. The dashboard shows an expired login and the next retry when the host reports them.

@@ -45,6 +45,7 @@ type usageBatch struct {
 }
 
 type usageHistory struct {
+	refusals        map[string]int64
 	retryPending    map[[32]byte]retryObservation
 	retries         []retryEvent
 	hints           map[[32]byte]pendingHint
@@ -131,6 +132,9 @@ func (h *usageHistory) resolve(inventory map[string]account) {
 	for _, d := range h.waiting {
 		if a, ok := byKey[d.key.account]; ok {
 			d.key.provider, d.key.account = a.Provider, accountKey(a)
+			if a.Provider == "claude" && d.event.ErrorClass == "policy_refusal" {
+				h.noteRefusal(d.key.account, d.event.completedAt)
+			}
 			h.pending = append(h.pending, d)
 		}
 	}

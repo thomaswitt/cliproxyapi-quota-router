@@ -234,7 +234,11 @@ func (r *router) writeHistory(ctx context.Context, path string) error {
 			restored.add(p)
 		}
 	}
+	refusals := store.recentRefusals(now)
 	r.mu.Lock()
+	for key, at := range refusals {
+		r.trends.usage.noteRefusal(key, at)
+	}
 	for _, series := range r.trends.series {
 		for _, p := range series {
 			restored.add(p)

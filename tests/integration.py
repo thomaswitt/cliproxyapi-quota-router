@@ -822,7 +822,10 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                         response = error.read()
                 assert b"reasoning_extraction" in response
                 assert len(Provider.hits) == attempts + 1
-                assert not status()[Provider.hits[-1] + ".json"].get("model_holds")
+                affected = Provider.hits[-1] + ".json"
+                eventually(lambda: status()[affected].get("last_refusal_at"))
+                assert not status()[affected].get("model_holds")
+                assert not status()["team.json"].get("last_refusal_at")
             count = 19 if claude else 18
             eventually(lambda: hint_outcomes() == {"generated": count, "confirmed": count, "pacing_429": count})
 

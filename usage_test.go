@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -39,6 +42,89 @@ func TestClaudePolicyRefusalIsNotRetryEvidence(t *testing.T) {
 				t.Fatal("recorded a refusal as retry evidence")
 			}
 		}
+	}
+}
+
+func TestDashboardRefusalWithoutHistory(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	r := testUsageRouter("", now)
+	r.config.HistoryEnabled = false
+	r.inventory["codex"] = account{ID: "codex", Provider: "codex"}
+	u := usageRecord{AuthID: "example.json", RequestedAt: now, Failed: true, Model: "opus", RequestID: "private-id"}
+	u.Failure.StatusCode, u.Failure.Body = 400, true
+	r.recordUsage(u, now) // Non-generation.
+	u.Generate, u.AuthID = true, "codex"
+	r.recordUsage(u, now)
+	u.AuthID, u.Failure.StatusCode = "example.json", 429
+	r.recordUsage(u, now)
+	status := func(at time.Time) string {
+		t.Helper()
+		wire, err := json.Marshal(r.overview(at))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(wire)
+	}
+	if strings.Contains(status(now), "last_refusal_at") {
+		t.Fatal("unrelated failure reported as a refusal")
+	}
+	u.Failure.StatusCode, u.RequestID = 400, "private-refusal"
+	r.recordUsage(u, now)
+	u.RequestedAt = now.Add(-time.Minute)
+	r.recordUsage(u, now)
+	wire := status(now.Add(23 * time.Hour))
+	if strings.Count(wire, "last_refusal_at") != 1 || !strings.Contains(wire, `"last_refusal_at":"`+now.Format(time.RFC3339)+`"`) ||
+		strings.Contains(wire, "private-refusal") || len(r.trends.usage.pending) != 0 {
+		t.Fatal("expected only the latest timestamp on the affected account")
+	}
+	if strings.Contains(status(now.Add(24*time.Hour)), "last_refusal_at") {
+		t.Fatal("refusal notice never expired")
+	}
+}
+
+func TestDashboardRefusalHistoryRestore(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	path := filepath.Join(t.TempDir(), "history.db")
+	r := testUsageRouter(path, now)
+	inventory := r.inventory
+	r.inventory = nil
+	u := usageRecord{AuthID: "example.json", Generate: true, Failed: true, Model: "opus", RequestedAt: now}
+	u.Failure.StatusCode, u.Failure.Body = 400, true
+	r.recordUsage(u, now)
+	r.replaceInventory(inventory, now)
+	last := func(r *router) time.Time {
+		return r.overview(now).(map[string]any)["accounts"].([]row)[0].LastRefusalAt
+	}
+	if !last(r).Equal(now) {
+		t.Fatal("missed a refusal before inventory was ready")
+	}
+	store := testHistoryStore(t, path)
+	if err := store.saveUsage(r.trends.usage.nextBatch(now, false), now); err != nil {
+		t.Fatal(err)
+	}
+	next := testUsageRouter(path, now)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := next.writeHistory(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if !last(next).Equal(now) {
+		t.Fatal("lost recent refusal after restart")
+	}
+	cfg := next.config
+	cfg.HistoryEnabled = false
+	next.applySettings(cfg)
+	if !last(next).IsZero() {
+		t.Fatal("restored refusal visible with history disabled")
+	}
+	next.recordUsage(u, now)
+	cfg.HistoryEnabled = true
+	cfg.HistoryPath = filepath.Join(t.TempDir(), "other.db")
+	next.applySettings(cfg)
+	defer next.stop()
+	next.recordUsage(u, now) // Delayed callback from the previous history path.
+	if !last(next).IsZero() {
+		t.Fatal("old notice leaked across history paths")
 	}
 }
 

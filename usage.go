@@ -220,7 +220,8 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if u.RequestedAt.IsZero() || u.Latency < 0 || at.After(now) {
 		at = now
 	}
-	if u.Generate && u.policyRefusal() {
+	refused := u.Generate && u.policyRefusal()
+	if refused {
 		r.holdRefusedWorker(u, at, now)
 	}
 	r.mu.Lock()
@@ -269,6 +270,9 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	}
 	if !u.Failed && at.After(r.last[u.AuthID].At) {
 		r.last[u.AuthID] = hit{u.Model, at}
+	}
+	if refused && a.Provider == "claude" && !at.Before(r.trends.resumedAt) {
+		r.trends.usage.noteRefusal(accountKey(a), at.Unix())
 	}
 	oldest := now.Unix() - usageWindowSeconds + 1
 	if at.Unix() < oldest || at.Before(r.startedAt) {

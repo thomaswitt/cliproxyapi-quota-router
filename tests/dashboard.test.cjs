@@ -171,6 +171,58 @@ function connection(id, priority, fields = {}) {
   return { ...account, id, priority, active: {}, policy: {}, ...fields };
 }
 
+test("only disabled Claude credentials with an explicit host hold show the review link", async () => {
+  const accounts = ["hold", "restart", "manual", "active", "unknown", "codex"].map(id =>
+    connection(id, 1, { provider: id === "codex" ? "codex" : "claude", sample: { used: 100, reset, at } }));
+  const files = [
+    { id: "hold", disabled: true, refresh_error: { code: "account_on_hold", message: "private details" } },
+    { id: "restart", status: "disabled", status_message: "account_on_hold" },
+    { id: "manual", disabled: true, status_message: "not account_on_hold" },
+    { id: "active", disabled: false, refresh_error: { code: "account_on_hold" } },
+    { id: "codex", disabled: true, status_message: "account_on_hold" },
+  ];
+  const { ui, elements } = createDashboard(async path =>
+    Response.json(path.endsWith("/status") ? { accounts } : { files }));
+  const { accounts: merged } = await ui.readDashboard();
+  assert.deepEqual(Array.from(merged.filter(a => a.accountRestricted), a => a.id), ["hold", "restart"]);
+  assert.doesNotMatch(JSON.stringify(merged), /private details/);
+  const held = merged[0];
+  const route = ui.routeOrder([held], now)[0];
+  assert.equal(route.availableAt, Infinity);
+  assert.equal(ui.connectionCells(route, now)[1].textContent, "Restricted");
+  assert.equal(ui.connectionCells(route, now)[4].textContent, "—");
+  assert.equal(ui.claudeNotice(merged[2], now), undefined);
+  ui.drawClaudeNotices(merged, now);
+  const list = elements.claudeNotices;
+  assert.equal(list.children.length, 2);
+  const link = list.children[0].children[1];
+  assert.equal(link.href, "https://claude.ai/restricted");
+  assert.equal(link.rel, "noopener noreferrer");
+  ui.drawClaudeNotices(merged, now);
+  assert.equal(list.children[0].children[1], link);
+  ui.drawClaudeNotices([merged.at(-1)], now);
+  assert.equal(list.children.length, 0);
+});
+
+test("a reasoning refusal and a failed quota check are separate from an account hold", () => {
+  const refused = connection("one", 0, { last_refusal_at: at, gate: "limit", policy: { limit: 100 } });
+  const denied = { ...refused, last_check_error_class: "authentication", last_check_error: at };
+  const recovered = { ...denied, last_check_success: reset };
+  const day = 24 * 3600000;
+  assert.equal(ui.claudeNotice(refused, now).title, "Claude declined a request");
+  assert.equal(ui.claudeNotice(refused, now - 1), undefined);
+  assert.equal(ui.claudeNotice(refused, now + day), undefined);
+  assert.equal(ui.claudeNotice({ ...denied, provider: "codex" }, now), undefined);
+  assert.equal(ui.claudeNotice({ ...denied, last_check_error_class: "rate_limited", last_refusal_at: null }, now), undefined);
+  assert.equal(ui.claudeNotice(denied, now).title, "Check Claude access");
+  assert.match(ui.claudeNotice(denied, now).detail, /Last flagged request/);
+  assert.equal(ui.claudeNotice(denied, now + day).href, "https://claude.ai/");
+  assert.doesNotMatch(ui.claudeNotice(denied, now + day).detail, /flagged/);
+  assert.equal(ui.claudeNotice(recovered, Date.parse(reset)).title, "Claude declined a request");
+  assert.equal(ui.claudeNotice(recovered, now + day), undefined);
+  assert.equal(ui.claudeNotice({ ...denied, accountRestricted: true, disabled: true }, now).title, "Claude account restricted");
+});
+
 function timeline(weekly, fields = {}, when = now, projection) {
   const { ui } = createDashboard();
   const row = connection("test", 1, { weekly, forecast: { pool_key: "member" }, ...fields });

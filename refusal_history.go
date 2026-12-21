@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"time"
 )
 
 const refusalSchema = `
@@ -21,6 +22,41 @@ CREATE TABLE IF NOT EXISTS refusal_5m (
 	attempts INTEGER NOT NULL,
 	PRIMARY KEY(bucket,provider,account,model,project_id,worker,issue)
 ) WITHOUT ROWID;`
+
+const refusalNoticeWindow = 24 * time.Hour
+
+func (h *usageHistory) noteRefusal(key string, at int64) {
+	if h.refusals == nil {
+		h.refusals = make(map[string]int64)
+	}
+	h.refusals[key] = max(h.refusals[key], at)
+}
+
+// Restore only the last timestamp per account. A missing notice must never
+// interrupt the history writer or require a query on each dashboard poll.
+func (s *historyStore) recentRefusals(now time.Time) map[string]int64 {
+	since := now.Add(-refusalNoticeWindow)
+	rows, err := s.db.Query(`SELECT account,max(last_at) FROM refusal_5m
+		WHERE bucket BETWEEN ? AND ? AND last_at>? AND last_at<=? GROUP BY account`,
+		historyBucket(since), historyBucket(now), since.Unix(), now.Unix())
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	recent := make(map[string]int64)
+	for rows.Next() {
+		var key string
+		var at int64
+		if rows.Scan(&key, &at) != nil {
+			return nil
+		}
+		recent[key] = at
+	}
+	if rows.Err() != nil {
+		return nil
+	}
+	return recent
+}
 
 // Called only for accepted provider attempts in the usage transaction. A
 // locally blocked request never reached Claude and cannot add a refusal.

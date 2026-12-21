@@ -144,6 +144,7 @@ type row struct {
 	Usage         usageStats      `json:"usage"`
 	Last          *hit            `json:"last,omitempty"`
 	LastActiveAt  time.Time       `json:"last_active_at,omitzero"`
+	LastRefusalAt time.Time       `json:"last_refusal_at,omitzero"`
 	Fresh         bool            `json:"fresh"`
 	FiveHourFresh bool            `json:"five_hour_fresh"`
 	Override      bool            `json:"override"`
@@ -625,6 +626,7 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 			}
 			delete(r.trends.series, seriesKey{key, "weekly"})
 			delete(r.trends.series, seriesKey{key, "five_hour"})
+			delete(r.trends.usage.refusals, key)
 			delete(r.usage, id)
 			delete(r.last, id)
 			delete(r.lastActive, id)
@@ -840,6 +842,11 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 		}
 		rr.Usage = r.usage[id].stats(now)
 		rr.LastActiveAt = r.lastActive[id]
+		if a.Provider == "claude" && len(r.trends.usage.refusals) > 0 {
+			if at, ok := r.trends.usage.refusals[accountKey(a)]; ok && at <= now.Unix() && at > now.Add(-refusalNoticeWindow).Unix() {
+				rr.LastRefusalAt = time.Unix(at, 0).UTC()
+			}
+		}
 		rr.Fresh = rr.Current.fresh(now)
 		rr.FiveHourFresh = rr.FiveHour != nil && now.Before(rr.FiveHour.At.Add(sampleTTL)) && now.Before(rr.FiveHour.Reset)
 		for _, running := range r.active {
