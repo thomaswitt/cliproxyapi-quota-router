@@ -874,9 +874,43 @@ function poolForecast(pool, accounts, now, display = {}, plan) {
     : `Partial forecast · ${pool.estimated} of ${pool.accounts} accounts`;
 }
 
+// Calendar days have variable length. Centre labels over the visible part
+// of each day, keeping the partial days clear of the edges.
+function forecastDays(start, end) {
+  const days = [];
+  for (let from = start; from < end;) {
+    const until = Math.min(end, new Date(from).setHours(24, 0, 0, 0));
+    const centre = 100 * ((from + until) / 2 - start) / (end - start);
+    days.push({ from, until, centre });
+    from = until;
+  }
+  return days;
+}
+
+function weekScale(tag, days, periods) {
+  const dates = el(tag, undefined, "weekScale");
+  for (const { from, until, centre } of days) {
+    const day = new Date(from);
+    const risk = periods.some(g => g.start < until && g.stop > from);
+    const tick = el("time", undefined, risk ? "gapDay" : "");
+    tick.dateTime = day.toISOString();
+    tick.title = date(day);
+    if (from === days[0].from) tick.textContent = "Now";
+    else {
+      const right = until === days.at(-1).until ? "1.2em" : "3.6em";
+      tick.style.left = `clamp(3.5em, ${centre}%, calc(100% - ${right}))`;
+      tick.append(el("span", weekday.format(day)), el("span", twoDigits(day.getDate())));
+    }
+    dates.append(tick);
+  }
+  return dates;
+}
+
 function capacityChart(plan, compact = false) {
   const start = Date.parse(plan.start);
-  const x = (at) => 1008 * (Date.parse(at) - start) / (Date.parse(plan.end) - start);
+  const end = Date.parse(plan.end);
+  const position = t => (t - start) / (end - start);
+  const x = at => 1008 * position(Date.parse(at));
   const figure = el("figure", undefined, "capacityChart");
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("viewBox", "0 0 1008 100");
@@ -890,10 +924,11 @@ function capacityChart(plan, compact = false) {
     node.setAttribute("class", cls);
     svg.append(node);
   }
-  for (let day = 1; day < 7; day++)
-    shape("line", { x1: day * 144, x2: day * 144, y2: 100 }, "day");
-  for (const gap of plan.gaps)
-    shape("rect", { x: x(gap.start), width: Math.max(2, x(gap.end) - x(gap.start)), height: 100 }, "gap");
+  const days = forecastDays(start, end);
+  for (const { from } of days.slice(1)) {
+    const offset = 1008 * position(from);
+    shape("line", { x1: offset, x2: offset, y2: 100 }, "day");
+  }
   // Insert the balances on both sides of each reset. Interpolating between
   // hourly readings alone would show quota returning before it is available.
   const points = [];
@@ -910,20 +945,16 @@ function capacityChart(plan, compact = false) {
     shape("rect", { x: x(gap.start), width: Math.max(2, x(gap.end) - x(gap.start)), height: 100 }, "shortGap");
   for (const reset of plan.resets)
     shape("line", { x1: x(reset.at), x2: x(reset.at), y2: 100 }, "reset");
-  const dates = el("figcaption", undefined, "chartScale");
+  for (const gap of plan.gaps) {
+    const left = Math.min(1004, x(gap.start));
+    shape("rect", { x: left, width: Math.max(4, x(gap.end) - left), height: 100 }, "gap");
+  }
   if (compact) {
-    dates.append(el("span", "Now"));
-    for (let day = 1; day <= 7; day++) {
-      const stamp = new Date(start + day * 86400000);
-      const tick = el("time");
-      tick.dateTime = stamp.toISOString();
-      tick.title = date(stamp);
-      tick.append(el("span", weekday.format(stamp)), el("span", twoDigits(stamp.getDate())));
-      dates.append(tick);
-    }
-    figure.append(svg, dates);
+    const periods = plan.gaps.map(g => ({ start: Date.parse(g.start), stop: Date.parse(g.end) }));
+    figure.append(svg, weekScale("figcaption", days, periods));
     return figure;
   }
+  const dates = el("figcaption", undefined, "chartScale");
   dates.append(el("span", date(plan.start)), el("span", date(plan.end)));
   figure.append(el("span", "100%"), svg, el("span", "0%"), dates);
   return figure;
@@ -1145,7 +1176,10 @@ function currentServiceCard(card, active, missing, holds, now, outlook) {
     const { account, block } = holds[0];
     card.append(el("small", connectionLabel(account) + " · 5h limit until " + shortTime(block.end, now), "riskNote"));
   } else if (missing.length) {
-    card.append(el("small", missingReadingText(missing, now), "riskNote"));
+    const details = missingReadingText(missing, now);
+    const note = el("small", missing.length > 2 ? missing.length + " accounts need a new 5h reading" : details, "riskNote");
+    note.title = details;
+    card.append(note);
   }
   return card;
 }
@@ -1273,25 +1307,51 @@ function shortForecastCard(name, display, accounts, now) {
   return card;
 }
 
-function weeklyForecastCard(name, display, text) {
-  const card = forecastCard(name, "Weekly quota", "Breakdown", () => byId("aboutDialog").showModal());
-  const main = el("div", undefined, "forecastMetric");
+function gapDuration(start, stop, open) {
+  const mins = Math.floor((stop - start) / minute);
+  const elapsed = mins >= 60 ? Math.floor(mins / 60) + "h " + twoDigits(mins % 60) + "m"
+    : mins > 0 ? mins + "m" : "<1m";
+  return open ? (mins > 0 ? "≥" + elapsed : "End unknown") : elapsed;
+}
+
+function gapLabel(start, stop, now, open) {
+  const day = t => weekday.format(t) + " " + new Date(t).getDate();
+  start = Math.max(start, now);
+  const sameDay = localDay(new Date(start)) === localDay(new Date(stop));
+  const from = start <= now ? "Now" : day(start) + (sameDay || open ? " · " : " ") + timeOfDay(start);
+  const range = open ? (start <= now ? "Now through forecast end" : "From " + from)
+    : from + (sameDay ? "–" : " – " + day(stop) + " ") + timeOfDay(stop);
+  return { range, duration: gapDuration(start, stop, open) };
+}
+
+function weeklyForecastCard(name, display, text, now) {
   const { balances, capacity, usableLabel } = display;
+  const gap = capacity?.gaps[0];
+  const count = balances?.filter(row => row.available > 0).length;
+  const period = !gap ? "Weekly quota" : !count ? "No usable weekly quota" : capacity.gaps.length === 1 ? "Possible weekly gap"
+    : capacity.gaps.length + " possible weekly gaps";
+  const card = forecastCard(name, period, "Breakdown", () => byId("aboutDialog").showModal());
+  const main = el("div", undefined, "forecastMetric");
   if (!balances) {
     main.append(el("strong", "Weekly estimate pending"));
     card.append(main, el("small", text));
     return card;
   }
-  const gap = capacity?.gaps[0];
-  const count = balances.filter(row => row.available > 0).length;
+  const detail = count + " of " + balances.length + (balances.length === 1 ? " account" : " accounts") + " with quota left";
+  if (gap) {
+    const { range, duration } = gapLabel(Date.parse(gap.start), Date.parse(gap.end), now ?? Date.parse(capacity.start),
+      Date.parse(gap.end) >= Date.parse(capacity.end));
+    card.className += count ? " atRisk" : " interrupted";
+    main.append(el("strong", range), el("span", duration, "gapDuration"));
+    card.append(main, capacityChart(capacity, true),
+      el("small", usableLabel + " left after reserves · " + detail));
+    return card;
+  }
   const status = !capacity ? "after reserves" : !count ? "No weekly quota available"
-    : gap ? "May run out " + date(gap.start)
     : display.outlook?.modelNames || display.outlook?.restricted ? "Model limits still apply" : "No weekly shortfall expected";
   main.append(el("strong", usableLabel + " left"), el("span", status));
-  const detail = count + " of " + balances.length + " accounts with quota left";
   card.append(main);
   if (capacity) {
-    if (gap) card.className += " atRisk";
     card.append(capacityChart(capacity, true),
       el("small", detail + " after reserves · Weighted by plan"));
   } else {
@@ -1360,7 +1420,7 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
     const providerName = name === "claude" ? "Claude" : "Codex";
     const display = {};
     const text = poolForecast(pool, accounts, now, display, capacity?.[name]);
-    cards.append(shortForecastCard(name, display, accounts, now), weeklyForecastCard(name, display, text));
+    cards.append(shortForecastCard(name, display, accounts, now), weeklyForecastCard(name, display, text, now));
     if (display.balances) breakdown.append(poolBreakdown(providerName, display));
     for (const a of display.saved) {
       const w = a.forecast.pool_sample;
@@ -2006,14 +2066,24 @@ function drawConnections(routes, badges, plans, now) {
   routes = orderedConnections(routes, byId("connectionOrder").value);
   const container = byId("accounts");
   const inspector = byId("accountDialog");
-  const previous = new Map([...container.querySelectorAll("button")].map(row => [row.dataset.id, row]));
+  const previous = new Map([...container.querySelectorAll("button[data-id]")].map(row => [row.dataset.id, row]));
   const content = document.createDocumentFragment();
   const head = el("div", undefined, "connectionRow connectionLabels");
   for (const name of ["Account", "Status", "5h left", "Week left", "Next reset"])
     head.append(el("span", name));
-  head.append(axes.get("claude").dates);
+  const warnings = [];
   content.append(head);
   const focused = document.activeElement;
+  for (const [name, plan] of plans) {
+    if (!routes.some(r => r.account.provider === name)) continue;
+    const axis = axes.get(name);
+    const periods = projectedGaps(plan, axis);
+    if (!periods.length) continue;
+    warnings.push(...periods);
+    const existing = container.querySelectorAll(".gapSummary." + name)[0];
+    content.append(gapSummary(name, plan, axis, periods, existing));
+  }
+  head.append(timelineHours === 168 ? weekScale("div", forecastDays(now, end), warnings) : axes.get("claude").dates);
   for (const route of routes) {
     const id = route.account.id;
     const row = previous.get(id) || el("button");
@@ -2225,6 +2295,72 @@ function coverageScale(now, end, outlook) {
   return { now, end, horizon, measured, x, dates, lane, segment };
 }
 
+// A joint simulation supersedes the weekly projection during the first five
+// hours. Missing readings and individual model holds do not imply a pool gap.
+function projectedGaps(plan, { now, end, horizon }) {
+  const outlook = plan.short_term;
+  const joint = outlook?.options;
+  const short = outlook?.modelNames ? [] : (joint || outlook)?.gaps ?? [];
+  const until = Date.parse(plan.end);
+  const periods = [];
+  function add(gap, from, to, weekly) {
+    const start = Math.max(from, Date.parse(gap.start));
+    const stop = Math.min(to, Date.parse(gap.end));
+    if (start < stop) periods.push({ start, stop, weekly, open: stop === to });
+  }
+  for (const gap of short) add(gap, now, horizon, false);
+  for (const gap of plan.gaps) add(gap, joint ? horizon : now, until, true);
+  // A single interruption may straddle the two forecasts or the selected
+  // range. Clip the bar only, keeping the full duration and recovery time.
+  const merged = [];
+  for (const period of periods.sort((a, b) => a.start - b.start)) {
+    const prev = merged.at(-1);
+    if (!prev || prev.stop < period.start) {
+      merged.push(period);
+      continue;
+    }
+    prev.weekly &&= period.weekly;
+    if (period.stop > prev.stop) {
+      prev.stop = period.stop;
+      prev.open = period.open;
+    }
+  }
+  return merged.filter(p => p.start < end);
+}
+
+function gapSummary(name, plan, axis, periods, previous) {
+  const row = previous || button(undefined, () => byId("coverageDialog").showModal(), "connectionRow gapSummary " + name);
+  row.setAttribute("aria-haspopup", "dialog");
+  const label = el("div", undefined, "gapTimes");
+  const providerName = name === "claude" ? "Claude" : "Codex";
+  const title = periods.every(p => p.weekly) ? "Possible weekly gap" : "Possible gap";
+  label.append(el("b", providerName + " · " + title + (periods.length > 1 ? "s" : "")));
+  const bar = axis.lane();
+  const boundary = axis.horizon || axis.now + 300 * minute;
+  const covered = axis.measured ? boundary : partialCoverage(plan.short_term, axis.now, boundary);
+  let from = axis.now;
+  function paintUntil(stop) {
+    if (covered) axis.segment(bar, from, Math.min(covered, stop), "jointCoverage", "Both limits covered");
+    axis.segment(bar, Math.max(from, covered || axis.now), Math.min(boundary, stop), "unestimated", "Incomplete 5h data");
+    axis.segment(bar, Math.max(from, boundary), stop, "projected", "Weekly quota only");
+  }
+  for (const [i, period] of periods.entries()) {
+    const { range, duration } = gapLabel(period.start, period.stop, axis.now, period.open);
+    paintUntil(period.start);
+    from = period.stop;
+    axis.segment(bar, period.start, period.stop, "poolGap", title + " · " + range + " · " + duration);
+    if (i < 2) {
+      const interval = el("span", range);
+      interval.append(el("span", duration, "gapDuration"));
+      label.append(interval);
+    }
+  }
+  paintUntil(Date.parse(plan.end));
+  if (periods.length > 2) label.append(el("span", "+" + (periods.length - 2) + " more"));
+  row.replaceChildren(label, bar);
+  return row;
+}
+
 function coverageGaps(group, plan, axis) {
   const { now, end, horizon, measured, lane, segment } = axis;
   const line = el("div", undefined, "timelineRow poolRow");
@@ -2252,10 +2388,7 @@ function coverageGaps(group, plan, axis) {
     const start = Math.max(now, Date.parse(gap.start)), stop = Math.min(end, Date.parse(gap.end));
     if (stop <= start) continue;
     weeklyCoverage(from, start, "Usable weekly quota until " + date(start));
-    const mins = Math.floor(stop / minute) - Math.floor(start / minute);
-    const elapsed = mins >= 60 ? Math.floor(mins / 60) + "h " + twoDigits(mins % 60) + "m"
-      : mins > 0 ? mins + "m" : "<1m";
-    const duration = stop >= end && mins > 0 ? "≥" + elapsed : elapsed;
+    const duration = gapDuration(start, stop, stop >= end);
     const range = (start === now ? "Now" : date(start)) + " → " +
       (stop >= end ? "forecast end" : date(stop));
     segment(bar, Math.max(weeklyFrom, start), stop, "poolGap", "No weekly quota at this usage · " + range, duration);

@@ -237,17 +237,40 @@ a {
 .forecastCard .capacityChart svg { height: 47px; display: block; background: transparent; margin-bottom: 1px; overflow: visible; }
 .forecastCard .capacityChart .reset { stroke: #97a395; opacity: .3; }
 .forecastCard .capacityChart .day { stroke: #70766c; opacity: .7; }
-.forecastCard .capacityChart .chartScale {
-  display: grid;
-  grid-template-columns: 1fr repeat(6, 2fr) 1fr;
-  text-align: center;
+.forecastCard .capacityChart .gap { fill: var(--amber); opacity: .9; }
+.weekScale {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: normal;
+  letter-spacing: normal;
+  text-transform: none;
+  position: relative;
+  text-align: left;
+  height: 2.5em;
   line-height: 1.25;
-  margin-top: 4px;
+  white-space: nowrap;
 }
-.forecastCard .capacityChart .chartScale > :first-child { text-align: left; white-space: nowrap; }
-.forecastCard .capacityChart time { display: grid; }
-.forecastCard .capacityChart time:last-child { text-align: right; }
-.forecastCard .capacityChart time span:last-child { color: var(--ink); }
+.forecastCard .weekScale { margin-top: 4px; }
+.weekScale time:first-child, .weekScale time span:last-child { color: var(--ink); }
+.weekScale time:not(:first-child) {
+  display: grid;
+  position: absolute;
+  top: 0;
+  text-align: center;
+  transform: translateX(-50%);
+}
+.weekScale time.gapDay, .weekScale .gapDay span:last-child { color: var(--amber); font-weight: 700; }
+.forecastMetric .gapDuration, .gapTimes .gapDuration {
+  display: inline-block;
+  background: #493a27;
+  color: #ffcb83;
+  border-radius: 6px;
+  padding: 3px 7px;
+  font-size: 13px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.forecastMetric:has(.gapDuration) { align-items: center; margin-bottom: 5px; }
 .forecastCard small { margin-top: 5px; text-wrap: balance; }
 @media (max-width: 350px) {
   .forecastCard .forecastHead :is(h3, .cardLink) { font-size: 11px; gap: 4px; }
@@ -297,6 +320,21 @@ button.connectionRow:focus { outline: 2px solid var(--green); outline-offset: -2
 .connectionLabels { background: #1c1e1a; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; font-weight: 550; font-size: 11px; min-height: 34px; }
 .connectionLabels .dates { text-transform: none; letter-spacing: normal; }
 .connectionLabels::after { display: none; }
+button.gapSummary { min-height: 42px; background: #322a1d; border-color: #554832; }
+button.gapSummary:hover { background: #413522; }
+.gapTimes { grid-column: 1 / 6; display: flex; flex-wrap: wrap; align-items: center; gap: 5px 14px; }
+.gapTimes b { color: #ffcb83; }
+.gapTimes b::before {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 8px;
+  border-radius: 2px;
+  background: var(--amber);
+}
+.gapTimes .gapDuration { margin-left: 8px; }
+.gapSummary .lane .poolGap { background: var(--amber); min-width: 3px; box-shadow: 0 0 0 1px #201910; }
 .connectionName { gap: 9px; overflow-wrap: anywhere; }
 .connectionName b { font-weight: 530; }
 .connectionState, .nextReset { color: var(--muted); }
@@ -1603,6 +1641,10 @@ label input {
   .connectionLabels { font-size: 10px; }
   .connectionRow { grid-template-columns: minmax(0,2fr) 99px repeat(2, minmax(0,1fr)) 119px 8px; }
   .connectionRow > :nth-child(6) { grid-column: 1 / -1; }
+  .connectionRow.gapSummary { grid-template-areas: none; }
+  .connectionRow.gapSummary > .gapTimes { grid-area: 1 / 1 / 2 / -2; }
+  .connectionRow.gapSummary > .lane { grid-area: 2 / 1 / 3 / -1; justify-self: stretch; }
+  .connectionRow.gapSummary::after { grid-area: 1 / -2; }
   .connectionRow::after { grid-area: 1 / -2; }
   .forecastCard { padding: 13px 15px; }
   .forecastMetric strong { font-size: 23px; }
@@ -1671,7 +1713,7 @@ label input {
   .compactBalance { gap: 4px; }
   .compactBalance .meter + span { width: auto; min-width: 23px; }
   .dashboardLinks { font-size: 11px; gap: 5px 12px; }
-  .forecastCard .chartScale { font-size: 10px; }
+  .forecastCard .chartScale, .weekScale { font-size: 10px; }
   #balanceBreakdown tr {
     display: grid;
     grid-template-columns: repeat(5, 1fr);

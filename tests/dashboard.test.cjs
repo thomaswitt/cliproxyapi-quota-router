@@ -752,20 +752,47 @@ test("the 5-hour horizon is not a promised reset and recovery times after midnig
   assert.equal(render(5)[1].textContent, "for at least 5h");
 });
 
-test("the compact weekly balance labels each of the next seven days", () => {
+test("the compact weekly balance marks local midnight, not the forecast's start time", () => {
   const capacity = { ...projection(), gaps: [] };
   const card = ui.weeklyForecastCard("claude", { capacity, usableLabel: "7.4%", balances: [{ available: 12 }] });
   assert.equal(card.children[1].children[0].textContent, "7.4% left");
   assert.equal(card.children[1].children[1].textContent, "No weekly shortfall expected");
   const chart = card.children[2];
   const ticks = chart.children[1].children;
-  assert.equal(ticks.length, 8);
+  const midnight = new Date(now);
+  midnight.setHours(24, 0, 0, 0);
+  const days = chart.children[0].children.filter(node => node.class === "day");
+  assert.equal(ticks.length, days.length + 1);
+  assert.ok(ticks.length >= 7);
   assert.equal(ticks[0].textContent, "Now");
   for (const [i, tick] of ticks.slice(1).entries()) {
-    const stamp = new Date(now + (i + 1) * 86400000);
-    assert.equal(tick.dateTime, stamp.toISOString());
-    assert.equal(tick.children[1].textContent, String(stamp.getDate()).padStart(2, "0"));
+    assert.equal(tick.dateTime, midnight.toISOString());
+    assert.equal(tick.children[1].textContent, String(midnight.getDate()).padStart(2, "0"));
+    assert.equal(+days[i].x1, 1008 * ((+midnight - now) / (7 * 86400000)));
+    midnight.setDate(midnight.getDate() + 1);
   }
+});
+
+test("the weekly warning leads with the next gap and marks every affected local day", () => {
+  const local = (day, hour, minute = 0) => new Date(2026, 11, day, hour, minute).toISOString();
+  const start = local(21, 19, 33);
+  const capacity = { ...projection(), start, end: local(28, 19, 33), resets: [],
+    points: [{ at: start, remaining: 61.1 }, { at: local(28, 19, 33), remaining: 25 }],
+    gaps: [{ start: local(27, 3, 34), end: local(27, 9) }, { start: local(27, 23), end: local(28, 2) }] };
+  const card = ui.weeklyForecastCard("claude", { capacity, usableLabel: "61.1%", balances: [{ available: 12 }] }, "", +new Date(start));
+  assert.match(card.children[0].children[0].children[1], /2 possible weekly gaps/);
+  const [range, duration] = card.children[1].children;
+  assert.equal(range.textContent, "Sun 27 · 03:34–09:00");
+  assert.equal(duration.textContent, "5h 26m");
+  assert.match(card.children[3].textContent, /^61.1% left after reserves/);
+  const [chart, dates] = card.children[2].children;
+  assert.equal(chart.children.filter(c => c.class === "gap").length, 2);
+  assert.deepEqual(dates.children.filter(t => t.className === "gapDay").map(t => t.children[0].textContent), ["Sun", "Mon"]);
+  const from = Date.parse(local(27, 23)), stop = Date.parse(local(28, 2));
+  assert.equal(ui.gapLabel(from, stop, now, false).range, "Sun 27 23:00 – Mon 28 02:00");
+  assert.equal(ui.gapLabel(from, stop, now, true).range, "From Sun 27 · 23:00");
+  assert.equal(ui.gapLabel(from, stop, now, true).duration, "≥3h 00m");
+  assert.equal(ui.gapLabel(from, stop, stop - 25_000, true).duration, "End unknown");
 });
 
 test("weekly exhaustion takes precedence over a five-hour limit without moving the retry time", () => {
@@ -1439,16 +1466,21 @@ test("inline coverage opens on 7 days, respects the five-hour horizon and keeps 
   const extra = connection("idle", 1, { provider: "codex" });
   const render = rows => {
     ui.drawConnections(ui.routeOrder(rows, begin), new Map(), new Map([["claude", plan]]), begin);
-    return elements.accounts.children[0].children;
+    return elements.accounts.children[0].children.filter(row => !row.className.includes("gapSummary"));
   };
   ui.document.getElementById("connectionOrder").value = "reset";
   ui.draw = () => render(accounts);
   const [defaultHeader] = render(accounts);
   assert.equal(elements.timelineWeek["aria-pressed"], "true");
   assert.equal(elements.timelineShort["aria-pressed"], "false");
-  assert.ok(defaultHeader.children[5].children.some(tick => tick.textContent === "Mon 21"));
+  assert.ok(defaultHeader.children[5].children.some(tick => tick.children.map(c => c.textContent).join(" ") === "Mon 21"));
   elements.timelineShort.onclick();
   const initial = render([...accounts, extra]);
+  const summary = elements.accounts.children[0].children[1];
+  assert.match(summary.className, /gapSummary claude/);
+  assert.equal(summary.children[0].children[1].textContent, "Now–22:10");
+  assert.equal(summary.children[0].children[2].textContent, "Sat 19 · 22:44–22:50");
+  assert.equal(summary.children[1].children.filter(node => node.className === "poolGap").length, 2);
   assert.equal(elements.timelineShort["aria-pressed"], "true");
   assert.deepEqual(initial.slice(1).map(row => row.dataset.id), ["team", "max", "weekly", "idle"]);
   const onBar = (row, cls) => row.children[5].children.filter(s => s.className === cls);
@@ -1473,7 +1505,7 @@ test("inline coverage opens on 7 days, respects the five-hour horizon and keeps 
   elements.timelineWeek.onclick();
   const [week, first] = render(accounts);
   assert.equal(elements.timelineWeek["aria-pressed"], "true");
-  assert.ok(week.children[5].children.some(tick => tick.textContent === "Mon 21"));
+  assert.ok(week.children[5].children.some(tick => tick.children.map(c => c.textContent).join(" ") === "Mon 21"));
   assert.ok(Math.abs(parseFloat(onBar(first, "horizonTick")[0].style.left) - 100 * 5 / 168) < 1e-8);
   const pool = ui.coverageGroup("claude", accounts, begin, plan).children[1].children[1];
   assert.equal(pool.children.filter(s => s.className === "poolGap").length, 1);
@@ -1485,6 +1517,34 @@ test("inline coverage opens on 7 days, respects the five-hour horizon and keeps 
   assert.equal(elements.quotaTimeline.hidden, true);
 });
 
+test("the summary merges overlapping forecasts and only clips the bar to the selected range", () => {
+  const after = h => new Date(now + h * 3600000).toISOString();
+  const gap = (a, b) => ({ start: after(a), end: after(b) });
+  const plan = { end: after(168), gaps: [gap(4, 8), gap(23, 28), gap(35, 40)], short_term: { at, rate: 1 } };
+  const day = ui.coverageScale(now, Date.parse(after(24)), plan.short_term);
+  const short = ui.coverageScale(now, Date.parse(after(5)), plan.short_term);
+  const periods = axis => Array.from(ui.projectedGaps(plan, axis), p => [(p.start - now) / 3600000, (p.stop - now) / 3600000, p.open]);
+  assert.deepEqual(periods(day), [[4, 8, false], [23, 28, false]]);
+  const render = axis => ui.gapSummary("codex", plan, axis, ui.projectedGaps(plan, axis));
+  const summary = render(day);
+  const bars = summary.children[1].children.filter(s => s.className === "poolGap");
+  assert.ok(Math.abs(parseFloat(bars[1].style.width) - 100 / 24) < 1e-8);
+  assert.match(bars[1].title, /5h 00m$/);
+  assert.equal(summary.children[0].children[2].children[0].textContent, "5h 00m");
+  assert.match(render(ui.coverageScale(now, Date.parse(after(168)))).children[0].children.at(-1).textContent, /\+1 more/);
+  plan.short_term.gaps = [gap(3, 5)];
+  assert.deepEqual(periods(short), [[3, 8, false]]);
+  plan.short_term.options = { gaps: [gap(1, 2), gap(4, 5)] };
+  assert.deepEqual(periods(short), [[1, 2, false], [4, 8, false]]);
+  plan.short_term.options = {};
+  assert.deepEqual(periods(short), []);
+  assert.deepEqual(periods(day), [[5, 8, false], [23, 28, false]]);
+  assert.doesNotMatch(render(day).children[0].children[1].textContent, /Now/);
+  plan.short_term = { at, modelNames: "Opus", gaps: [gap(0, 3)] };
+  plan.gaps = [];
+  assert.deepEqual(periods(short), []);
+});
+
 test("uncertain five-hour data shows stale and missing readings without green coverage", () => {
   const { ui, elements } = createDashboard();
   const plan = projection();
@@ -1493,7 +1553,9 @@ test("uncertain five-hour data shows stale and missing readings without green co
   for (const stale of [false, true]) {
     if (stale) row.five_hour = { at: new Date(now - 300000).toISOString(), used: 99, reset };
     ui.drawConnections(ui.routeOrder([row], now), new Map(), new Map([["claude", plan]]), now);
-    const member = elements.accounts.children[0].children[1];
+    const [, summary, member] = elements.accounts.children[0].children;
+    assert.equal(summary.children[1].children.filter(s => s.className === "poolGap").length, 1);
+    assert.equal(summary.children[0].children[0].textContent, "Claude · Possible weekly gap");
     const segments = member.children[5].children;
     assert.ok(!segments.some(s => s.className === "jointCoverage" || s.className === "shortGap"));
     assert.ok(segments.some(s => s.className === "unestimated"));

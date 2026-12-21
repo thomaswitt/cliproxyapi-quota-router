@@ -89,12 +89,12 @@ Enable native session affinity, SQLite history and routing for the provider. On 
 
 ## Quota forecast
 
-The first card shows when requests can resume and how long the wait may last. A later interruption can follow the first reset. The weekly card shows how much of the full weekly allowance remains after reserves and whether the next seven days of demand fit after resets. **Breakdown** shows how each account contributes.
+The first card shows when requests can resume and how long the wait may last. A later interruption can follow the first reset. If weekly quota may run out, the weekly card leads with the next gap and its estimated duration. **≥** marks a minimum when the forecast ends before demand is covered again. **Breakdown** shows how each account contributes to the balance after reserves.
 
-**Connections** opens on **7 days** so you can see resets by weekday. Choose **5 hours** or **24 hours** for a closer look. Each row shows when that account could serve requests, including idle backups.
+**Connections** opens on **7 days**. Days start at local midnight. Choose **5 hours** or **24 hours** for a closer look. An amber row above the accounts marks projected gaps across a provider's accounts in the selected range. Select it to open **Forecast details**. The first five hours use the combined forecast when available. Later gaps reflect weekly quota alone. Missing readings and individual model limits do not trigger this row on their own.
 
 - Green means both the five-hour and weekly forecasts show available quota. Amber stripes mark five-hour limits. A short gap can occur even when the weekly balance is positive.
-- The dashed line marks the end of the five-hour forecast. Blue-gray shows weekly quota alone. Red stripes signal a weekly shortage across all accounts. White marks show weekly resets.
+- The dashed line marks the end of the five-hour forecast. Blue-gray shows weekly quota alone. Solid amber marks projected gaps in the overview. **Forecast details** uses red stripes for weekly gaps. White marks show weekly resets.
 - Dots indicate incomplete data. Confirmed five-hour rejections and 100% readings hold through reset unless superseded. After traffic stops, a known reset can still be shown even when there is too little recent usage to estimate how long the new allowance will last.
 
 Hover over the forecast to see when the plugin calculated it. Connection details may already show a newer reading from CLIProxyAPI. The forecast and Statistics use the readings that produced the simulation. A new reset time, a newly reached limit or reserve, or a cleared block invalidates the affected forecast until the next consistent update.
