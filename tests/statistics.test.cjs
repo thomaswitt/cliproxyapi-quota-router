@@ -1412,6 +1412,52 @@ test("Plans keeps the weekly budget separate from pooled 5h sizing and withholds
   assert.match(await read(), /Waiting for updated quotas/);
 });
 
+test("Claude refusals stay separate from 429s and appear only for the selected project", async () => {
+  const first = new Date(2026, 11, 21, 0, 3, 48).getTime() / 1000;
+  const entry = { model: base.model, first_at: first, last_at: first + 36 * 60, attempts: 6, issue: 3809 };
+  const data = {
+    enabled: true, available: true, usage: [], quota: [], timing: [],
+    refusals: [
+      { ...entry, project_id: "one", project: "vendis", github_repo: "owner/example" },
+      { ...entry, project_id: "two", project: "workers", github_repo: "owner/../../bad", attempts: 2 },
+      { ...entry, project_id: "unmeasured", project: "Not measured", issue: 0 },
+    ],
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.equal(elements.statsNoRouting.hidden, true);
+  assert.equal(elements.statsRetries.hidden, true);
+  assert.equal(elements.statsRefusals.hidden, false);
+  const text = renderedText(elements.statsRefusalRows);
+  assert.match(text, /Project & issue Model First declined Last declined Attempts/);
+  assert.match(text, /vendis #3809 Opus 5\.5 Dec 21, 00:03 Dec 21, 00:39 6/);
+  assert.match(text, /workers #3809 .* 2 Not measured Opus/);
+  const [linked, plain] = elements.statsRefusalRows.children[0].children[1].children;
+  const link = linked.children[0].children[0].children[0];
+  assert.equal(link.href, "https://github.com/owner/example/issues/3809");
+  assert.equal(link.target, "_blank");
+  assert.equal(link.rel, "noopener noreferrer");
+  assert.equal(plain.children[0].children[0].children.length, 0);
+  report.close();
+  assert.equal(elements.statsRefusalRows.children.length, 0);
+
+  vm.runInContext('provider = "projects"', ui);
+  projectDimensions(ui, elements);
+  data.usage = [{ ...base, project_id: "one", project: "vendis", issue: 3809 }];
+  data.projects = { available: true, rows: data.usage };
+  await report.refresh();
+  assert.equal(elements.projectRefusals.hidden, true);
+  elements.projectRows.children[0].children[1].children[0].children[0].children[0].onclick();
+  assert.equal(elements.projectRefusals.hidden, false);
+  assert.match(renderedText(elements.projectRefusalRows), /vendis #3809 .* 6$/);
+  assert.doesNotMatch(renderedText(elements.projectRefusalRows), /workers|Not measured/);
+  data.refusals.shift();
+  await report.refresh();
+  assert.equal(elements.projectRefusals.hidden, true);
+  assert.equal(elements.projectRefusalRows.children.length, 0);
+});
+
 test("5-hour warnings show each model's coverage, timing samples and unverified warnings without provider attempts", async () => {
   const data = {
     enabled: true, available: true, usage: [], quota: [], timing: [], routing: [],

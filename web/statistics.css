@@ -165,6 +165,12 @@
 .projectMeter span { min-width: 62px; }
 .projectMeter .statsTrack { flex: 1; height: 10px; }
 .projectUnknown { color: var(--muted); }
+.refusalRows th { overflow-wrap: anywhere; }
+.refusalRows .issueLink { margin-left: 8px; color: var(--green); }
+@media (min-width: 821px) {
+  .refusalRows th:first-child { width: 30%; }
+  .refusalRows tr > :is(th, td):not(:first-child, :last-child) { width: 20%; text-align: left; }
+}
 #statsApplied .statsTrack { height: 10px; }
 #statsCapacity .statsHeading { margin-bottom: 12px; }
 #statsCapacity .statsHeading + small { padding: 8px 0; }

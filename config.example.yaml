@@ -12,6 +12,9 @@ plugins:
       history_enabled: true
       # Optional. Install the local Claude Code hook first (docs/projects.md).
       # project_registry_dir: "~/.local/share/weekly-quota-router/projects"
+      # Optional. Requires the worker registry above and a separate private
+      # directory shared with quota-review. See docs/projects.md.
+      # worker_review_dir: "~/.local/share/weekly-quota-router/review"
       # project_aliases:
       #   "<64 lowercase hex characters from quota-project identify>": "My Project"
       # Observe model limits and write pacing.json beside history.db every 30s.

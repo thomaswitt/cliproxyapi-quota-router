@@ -76,7 +76,7 @@ def check_archive(archive):
     member = name + "." + ext
     with TemporaryDirectory() as work, ZipFile(archive) as package:
         for required in (member, "README.md", "TECHNICAL-BACKGROUND.md", "docs/projects.md",
-                         "scripts/quota-project", "scripts/quota-issues"):
+                         "scripts/quota-project", "scripts/quota-issues", "scripts/quota-review"):
             assert package.namelist().count(required) == 1, package.namelist()
         assert package.testzip() is None
         library = package.extract(member, work)

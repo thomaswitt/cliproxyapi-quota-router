@@ -255,6 +255,10 @@
           <p id="statsNotice" role="status" hidden></p>
           <div id="projectsContent" hidden>
             <div class="statsChart statsKPI" id="projectTotals"></div>
+            <section id="projectRefusals" class="statsChart" hidden>
+              <h3>Requests Claude declined</h3>
+              <div id="projectRefusalRows" class="statsScroll refusalRows"></div>
+            </section>
             <section class="statsChart">
               <div class="statsHeading">
                 <h3 id="projectBreakdown">By project</h3>
@@ -322,6 +326,10 @@
               </section>
             </div>
             <div id="view-routing" hidden>
+              <section id="statsRefusals" class="statsChart" hidden>
+                <h3>Requests Claude declined</h3>
+                <div id="statsRefusalRows" class="statsScroll refusalRows"></div>
+              </section>
               <section id="statsPacing" class="statsChart" hidden>
                 <div class="statsHeading"><h3>Claude worker starts</h3><span id="statsPacingMode"></span></div>
                 <div id="statsWorkerRows" class="statsScroll"></div>

@@ -147,6 +147,7 @@ const statisticsTimingSQL = `
 
 type statisticsReport struct {
 	Projects         *projectReport    `json:"projects,omitempty"`
+	Refusals         []map[string]any  `json:"refusals"`
 	Pacing           pacingReport      `json:"pacing"`
 	CacheResumptions []cacheResumeRow  `json:"cache_resumptions"`
 	CacheHealth      []cacheHealthRow  `json:"cache_health"`
@@ -477,6 +478,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 
 	report := statisticsReport{Enabled: cfg.Enabled && cfg.HistoryEnabled, Coverage: [][2]int64{},
+		Refusals: []map[string]any{},
 		Accounts: map[string]string{}, Models: []string{}, FiveHour: []map[string]any{},
 		Bindings: []bindingSummary{}, Restores: []map[string]any{},
 		Usage: []map[string]any{}, Timing: []map[string]any{}, Quota: []map[string]any{}}
@@ -566,6 +568,9 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
 	if err != nil {
+		return nil, err
+	}
+	if err := report.readRefusals(ctx, tx, edges, filter, args, cfg); err != nil {
 		return nil, err
 	}
 	if report.Projects != nil {

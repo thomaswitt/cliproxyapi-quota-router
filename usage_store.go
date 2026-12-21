@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS usage_timing_5m (
 	ttft INTEGER NOT NULL,
 	latency INTEGER NOT NULL,
 	PRIMARY KEY(bucket,provider,account,model,bin)
-) WITHOUT ROWID;` + cacheHealthSchema + cacheResumeSchema
+) WITHOUT ROWID;` + cacheHealthSchema + cacheResumeSchema + refusalSchema
 
 var usageColumns = strings.Fields(`success failed streams missing_tokens input_tokens output_tokens
 		reasoning_tokens cached_tokens cache_read_tokens cache_creation_tokens total_tokens
@@ -238,6 +238,7 @@ func (s *historyStore) saveUsage(batch *usageBatch, now time.Time) error {
 	}{
 		{"DELETE FROM usage_seen WHERE expires <= ?", now.Unix()},
 		{"DELETE FROM routing_5m WHERE bucket < ?", historyBucket(before)},
+		{"DELETE FROM refusal_5m WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM retry_blocks WHERE bucket < ?", historyBucket(before)},
 		{"DELETE FROM retry_workers WHERE ended < ?", before.Unix()},
 		{"DELETE FROM usage_visits WHERE started_ns <= ?", expireVisits},
@@ -362,11 +363,20 @@ func writeUsage(tx *sql.Tx, batch *usageBatch, now time.Time, resumes *resumeCac
 			groups[k] = g
 		}
 		if k.provider == "claude" {
-			if p := batch.projects[d.event.projectRoot]; p.ID != "" && d.event.projectDir == batch.projectDir {
+			var p projectRegistration
+			if d.event.projectDir == batch.projectDir {
+				p = batch.projects[d.event.projectRoot]
+			}
+			if p.ID != "" {
 				key := projectKey{k, p}
 				t := projects[key]
 				t.add(d.event.Totals)
 				projects[key] = t
+			}
+			if d.event.ErrorClass == "policy_refusal" {
+				if err := writeRefusal(tx, k, p, d.event.completedAt); err != nil {
+					return err
+				}
 			}
 			g.recordCacheHealth(d.event)
 			g.recordResume(resumes, k, d.event, batch.resumedAt, now)

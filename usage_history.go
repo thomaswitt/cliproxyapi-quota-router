@@ -98,6 +98,7 @@ func (r *router) enqueueUsage(a account, model, requestID string, at, now time.T
 	if event.resume.start.Before(r.startedAt) || event.resume.end.After(at) {
 		event.resume = resumeSample{}
 	}
+	event.completedAt = at.Unix()
 	d := usageDelta{
 		key:   usageKey{historyBucket(at), a.Provider, accountKey(a), strings.Clone(model)},
 		event: event,

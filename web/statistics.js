@@ -258,6 +258,15 @@ const usageReport = (() => {
     return modelLabel(key);
   }
 
+  function issueLink(repo, number) {
+    const link = el("a", "#" + number, "issueLink");
+    link.href = "https://github.com/" + repo + "/issues/" + number;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = "Open " + repo + "#" + number + " on GitHub in a new tab";
+    return link;
+  }
+
   function issueCell(label, rows) {
     if (!rows?.length || !/^#[1-9]\d*$/.test(label)) return el("th", label);
     const first = rows[0];
@@ -271,19 +280,16 @@ const usageReport = (() => {
 
     function part(number, title, stateField) {
       const item = el("span", undefined, "issuePart");
-      const link = el(repo ? "a" : "span", "#" + number, repo ? "issueLink" : "");
-      if (repo) {
-        link.href = "https://github.com/" + repo + "/issues/" + number;
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        link.title = title || "Open " + repo + "#" + number + " on GitHub in a new tab";
-        const state = title && first.github_checked_at && first[stateField];
+      const link = repo ? issueLink(repo, number) : el("span", "#" + number);
+      if (repo && title) {
+        link.title = title;
+        const state = first.github_checked_at && first[stateField];
         if ((state === "OPEN" || state === "CLOSED") && rows.every(r => r[stateField] === state)) {
           link.setAttribute("data-state", state);
           const status = state === "CLOSED" ? "Closed" : "Open";
           link.title = status + " · GitHub checked " + stamp(first.github_checked_at) + "\n" + title;
           link.setAttribute("aria-label", "#" + number + " " + status + " · " + title);
-        } else if (title) link.setAttribute("aria-label", "#" + number + " " + title);
+        } else link.setAttribute("aria-label", "#" + number + " " + title);
       }
       item.append(link);
       if (title) {
@@ -400,6 +406,8 @@ const usageReport = (() => {
     if (project && rows[0]?.project) project.name = rows[0].project;
     projectHeading();
     byId("projectsContent").hidden = !available || !rows.length;
+    refusalSummary("project", project && available && rows.length
+      ? report.refusals?.filter(row => row.project_id === project.id) : []);
     if (!rows.length || !available) return;
     const groups = byId("projectGroup");
     const dimensions = project
@@ -1142,6 +1150,35 @@ const usageReport = (() => {
     const s = Math.round(seconds);
     if (s < 60) return fmt(s) + "s";
     return (s >= 3600 ? Math.floor(s / 3600) + "h " : "") + Math.floor(s % 3600 / 60) + "m " + s % 60 + "s";
+  }
+
+  const refusalTime = new Intl.DateTimeFormat("en-US", {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  });
+
+  function refusalSummary(prefix, rows) {
+    const id = prefix + "RefusalRows";
+    byId(prefix + "Refusals").hidden = !rows?.length;
+    if (!rows?.length) return byId(id).replaceChildren();
+    const time = seconds => {
+      const d = new Date(seconds * 1000);
+      if (!seconds || !Number.isFinite(d.getTime())) return "—";
+      const node = el("time", refusalTime.format(d));
+      node.dateTime = d.toISOString();
+      node.title = date(d, true);
+      return node;
+    };
+    summaryTable(id, ["Project & issue", "Model", "First declined", "Last declined", "Attempts"],
+      rows.map(row => {
+        const name = el("span", row.project || "Unassigned");
+        if (isProject(row.project_id) && Number.isSafeInteger(row.issue) && row.issue > 0) {
+          if (/^[a-z0-9_][a-z0-9_.-]{0,99}\/[a-z0-9_][a-z0-9_.-]{0,99}$/.test(row.github_repo))
+            name.append(issueLink(row.github_repo, row.issue));
+          else name.textContent += " #" + row.issue;
+        }
+        return [name, modelLabel(row.model), time(row.first_at), time(row.last_at),
+          el("strong", fmt(row.attempts), "metric-warn")];
+      }));
   }
 
   function retrySummary({ retries = [], endings = [] } = {}) {
@@ -1921,13 +1958,14 @@ const usageReport = (() => {
     bindingEvents(report);
     recovery(report);
     routing(report);
+    refusalSummary("stats", report.refusals);
     pacingSummary(report, live);
     resumeSummary(report);
     planLifetime(report, live);
     planValue(report, live);
     byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden ||
       !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden || !byId("statsRetries").hidden ||
-      !byId("statsWarnings").hidden;
+      !byId("statsWarnings").hidden || !byId("statsRefusals").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;
     updateDetailsButton();
     availability(report);
@@ -1956,6 +1994,8 @@ const usageReport = (() => {
     byId("statsExport").disabled = true;
     byId("statsContent").hidden = true;
     byId("projectsContent").hidden = true;
+    refusalSummary("stats", []);
+    refusalSummary("project", []);
     if (leaving && savedFilters) {
       Object.assign(filters, savedFilters);
       savedFilters = undefined;

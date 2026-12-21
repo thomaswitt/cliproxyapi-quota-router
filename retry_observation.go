@@ -43,6 +43,25 @@ func retryUUID(id string) bool {
 	return len(id) == 36 && id != "00000000-0000-0000-0000-000000000000" && projectSession.MatchString("claude:"+id)
 }
 
+func (q pacingRequest) claudeSession() (string, []string, bool) {
+	session, ok := retryHeader(q.Headers, "x-claude-code-session-id")
+	if !ok || session != "" && !retryUUID(session) {
+		return "", nil, false
+	}
+	var agents []string
+	if canonical := q.Metadata.Session; canonical != "" {
+		if len(canonical) > 1024 || !projectSession.MatchString(canonical) {
+			return "", nil, false
+		}
+		path := strings.Split(strings.TrimPrefix(canonical, "claude:"), ":agent:")
+		if !retryUUID(path[0]) || session != "" && !strings.EqualFold(session, path[0]) {
+			return "", nil, false
+		}
+		session, agents = path[0], path[1:]
+	}
+	return strings.ToLower(session), agents, true
+}
+
 func (q pacingRequest) retryObservation(now time.Time) retryObservation {
 	model := q.RequestedModel
 	if model == "" {
@@ -54,22 +73,10 @@ func (q pacingRequest) retryObservation(now time.Time) retryObservation {
 		return o
 	}
 	const prefix = "x-claude-code-"
-	session, ok := retryHeader(q.Headers, prefix+"session-id")
-	if !ok || session != "" && !retryUUID(session) {
+	session, agents, ok := q.claudeSession()
+	if !ok {
 		return o
 	}
-	var agents []string
-	if canonical := q.Metadata.Session; canonical != "" {
-		if len(canonical) > 1024 || !projectSession.MatchString(canonical) {
-			return o
-		}
-		path := strings.Split(strings.TrimPrefix(canonical, "claude:"), ":agent:")
-		if !retryUUID(path[0]) || session != "" && !strings.EqualFold(session, path[0]) {
-			return o
-		}
-		session, agents = path[0], path[1:]
-	}
-	session = strings.ToLower(session)
 	if session != "" {
 		o.worker = sha256.Sum256([]byte("quota-worker:v1\x00" + session))
 	}

@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Hold a registered Claude worker after a confirmed refusal until manual review."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import time
+import uuid
+
+BASE = Path.home() / ".local/share/weekly-quota-router"
+DIGEST = re.compile(r"[0-9a-f]{64}")
+INVALID = (OSError, ValueError, RecursionError)
+
+
+def session_key(value):
+    # Match quota-project's UUID normalization without storing the session ID.
+    if not isinstance(value, str):
+        raise ValueError("Missing session")
+    parsed = uuid.UUID(value)
+    if str(parsed) != value.lower() or not parsed.int:
+        raise ValueError("Invalid session")
+    return hashlib.sha256(b"quota-project:v1\0" + str(parsed).encode()).hexdigest()
+
+
+@contextmanager
+def private_directory(path, *, create=False):
+    if not path.is_absolute():
+        raise ValueError("Expected absolute directory")
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ValueError("Expected private directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def private_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+            and info.st_nlink == 1 and not info.st_mode & 0o077)
+
+
+def valid_label(value):
+    return (isinstance(value, str) and value.strip() and value.isprintable()
+            and len(value.encode()) <= 128 and not any(c in value for c in "/\\:@"))
+
+
+def worker(registry, key):
+    """Match the version, retention and worker fields accepted by project_registry.go."""
+    try:
+        with private_directory(registry) as directory:
+            fd = os.open(key + ".json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(fd)
+                if not private_file(info) or time.time() - info.st_mtime > 90 * 86400:
+                    return None
+                raw = src.read(2049)
+        if len(raw) > 2048:
+            return None
+        row = json.loads(raw)
+        if not isinstance(row, dict):
+            return None
+        issue, parent = row.get("issue", 0), row.get("parent", 0)
+        if (type(row.get("version")) is not int or row["version"] != 1
+                or not isinstance(row.get("project"), str) or not DIGEST.fullmatch(row["project"])
+                or not valid_label(row.get("name"))
+                or (row.get("owner", "") != "" and not valid_label(row["owner"]))
+                or row.get("group") not in ("epic", "bug", "issue", "backlog", "micro")
+                or not all(type(n) is int and 0 <= n < 2**53 for n in (issue, parent))
+                or (parent and (not issue or issue == parent))):
+            return None
+        return row
+    except INVALID:
+        return None
+
+
+def refusal(event):
+    if event.get("error") not in (None, "invalid_request", "unknown"):
+        return False
+    # StopFailure supplies the rendered API error. Ignore older errors, prompts,
+    # and additional details when a different rendered error is present.
+    text = event.get("last_assistant_message") or event.get("error_details")
+    if not isinstance(text, str):
+        return False
+    latest = re.split(r"(?m)^[ \t]*(?:∷[ \t]*)?API Error:", text.replace("\r\n", "\n"))[-1].strip()
+    if re.match(r"(?:HTTP\s+)?(?!400)\d{3}\b", latest) or re.search(r"(?m)^[ \t]*❯", latest):
+        return False
+    if re.match(r"(?:400\s+)?claude refusal\s+\(reasoning_extraction\)(?::|$)", latest):
+        return True
+    labels = re.findall(r"(?m)^[ \t]*Details:\s*(`?)\[([a-z_ \t\n]{1,80})\]\1[ \t]*$", latest)
+    return bool(labels and re.sub(r"[ \t]*\n[ \t]*", "", labels[-1][1]) == "reasoning_extraction")
+
+
+def marker(directory, name):
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not private_file(info) or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size:
+        raise ValueError("Invalid review marker")
+    return info
+
+
+def hold(args, key):
+    if not worker(args.registry, key):
+        raise ValueError("Expected a registered worker")
+    with private_directory(args.directory, create=True) as directory:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        name = key + ".hold"
+        try:
+            os.close(os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory))
+        except FileExistsError:
+            if marker(directory, name) and args.command == "hook":
+                # Another confirmed refusal invalidates a concurrent review.
+                os.utime(name, dir_fd=directory, follow_symlinks=False)
+
+
+def reviewed(args):
+    name = args.digest + ".hold"
+    done = args.digest + ".reviewed"
+    with private_directory(args.directory) as directory:
+        # Refusals during this review must survive even if the proxy had to
+        # delay publishing their marker until we released the directory lock.
+        cutoff = time.time_ns()
+        original = marker(directory, name)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        current = marker(directory, name)
+        if (not original or not current or not os.path.samestat(original, current)
+                or original.st_ctime_ns != current.st_ctime_ns):
+            raise ValueError("Missing or changed hold")
+        marker(directory, done)
+        # Publish the release timestamp and remove the hold in one rename.
+        os.utime(name, ns=(cutoff, cutoff), dir_fd=directory, follow_symlinks=False)
+        os.replace(name, done, src_dir_fd=directory, dst_dir_fd=directory)
+
+
+def list_holds(args):
+    try:
+        with private_directory(args.directory) as directory:
+            for name in sorted(os.listdir(directory)):
+                if not re.fullmatch(r"[a-f0-9]{64}\.hold", name) or not marker(directory, name):
+                    continue
+                key = name[:-5]
+                row = worker(args.registry, key)
+                label = "Worker registration unavailable"
+                if row:
+                    issue = f" #{row['issue']}" if row.get("issue") else ""
+                    label = f"{row['name']}{issue} ({row['group']})"
+                print(key, label, sep="\t")
+    except FileNotFoundError:
+        pass
+
+
+def hook(args):
+    event = json.load(sys.stdin.buffer)
+    if not isinstance(event, dict):
+        return
+    key = session_key(event.get("session_id"))
+    kind = event.get("hook_event_name")
+    if kind == "StopFailure" and refusal(event):
+        hold(args, key)
+    elif kind == "UserPromptSubmit":
+        # A hold outlives the registration that authorized its creation.
+        with private_directory(args.directory) as directory:
+            if marker(directory, key + ".hold"):
+                print(json.dumps({
+                    "decision": "block",
+                    "reason": "This worker needs manual review after a refusal. Run quota-review list.",
+                    "hookSpecificOutput": {"hookEventName": kind, "suppressOriginalPrompt": True},
+                }))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["hook", "list", "hold", "reviewed"])
+    parser.add_argument("digest", nargs="?")
+    parser.add_argument("--registry", type=Path, default=BASE / "projects")
+    parser.add_argument("--directory", type=Path, default=BASE / "review")
+    args = parser.parse_intermixed_args()
+    if args.command in ("hold", "reviewed"):
+        if not DIGEST.fullmatch(args.digest or ""):
+            parser.error("Expected a 64-character lowercase worker digest")
+    elif args.digest is not None:
+        parser.error("This command takes no worker digest")
+    try:
+        if args.command == "hook":
+            hook(args)
+        elif args.command == "list":
+            list_holds(args)
+        elif args.command == "hold":
+            hold(args, args.digest)
+            print("Worker held for manual review.")
+        else:
+            reviewed(args)
+            print("Hold cleared. No work was started.")
+    except INVALID:
+        if args.command != "hook":
+            sys.exit("Unable to update or read holds. Check the worker digest, registration and permissions.")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    main()

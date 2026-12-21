@@ -108,6 +108,9 @@ func (r *router) pacingIntercept(raw []byte, now time.Time) (any, error) {
 		// remove the marker and leave the decision to the host.
 		return map[string]any{"ClearHeaders": []string{pacingHeader}}, nil
 	}
+	if r.workerHeld(q) {
+		return reviewRequired(), nil
+	}
 	r.observeRetry(q, now)
 	var present bool
 	for k := range q.Headers {

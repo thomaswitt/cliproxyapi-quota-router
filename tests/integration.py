@@ -456,6 +456,14 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
     config = folder / "config.yaml"
     if pacing:
         assert official and not migrate_from
+        if system in ("darwin", "linux"):
+            registry = folder / "projects"
+            review = folder / "review"
+            registry.mkdir(mode=0o700, exist_ok=True)
+            review.mkdir(mode=0o700)
+            cfg["plugins"]["configs"][PLUGIN].update(
+                project_registry_dir=str(registry), worker_review_dir=str(review),
+            )
         cfg["plugins"]["configs"][PLUGIN].update(
             pacing_retry_after=True, pacing_long_retry_after=True,
             pacing_clients=[client_scope], accounts={},
@@ -830,6 +838,41 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                     "SELECT sum(requests) FROM cache_resumptions_5m WHERE gap='under_5m'"
                 ).fetchone()[0] == 2  # Warm-up pair and the two successful prompts in one session.
             assert not Provider.leaked_pacing_header.is_set()
+            if system in ("darwin", "linux"):
+                worker = str(uuid4())
+                digest = hashlib.sha256(b"quota-project:v1\0" + worker.encode()).hexdigest()
+                path = registry / (digest + ".json")
+                path.write_text(json.dumps(dict(version=1, project="a" * 64, name="demo", group="bug", issue=42)))
+                path.chmod(0o600)
+                hits = len(Provider.hits)
+                try:
+                    response = message(claude_session=worker, stream=True)
+                    assert b"reasoning_extraction" in response
+                except HTTPError as error:
+                    with error:
+                        assert error.code == 400 and b"reasoning_extraction" in error.read()
+                Provider.policy_refusal = False
+                eventually(lambda: (review / (digest + ".hold")).is_file())
+                assert len(Provider.hits) == hits + 1
+                for params in ({}, {"marker": "worker-long", "stream": True}, {"opt_in": "true"}):
+                    try:
+                        message(claude_session=worker, **params)
+                        raise AssertionError("worker reached the provider after a refusal")
+                    except HTTPError as error:
+                        with error:
+                            body = error.read()
+                            assert error.code == 400 and b"manual review" in body and b"[reasoning_extraction]" in body
+                            assert "Retry-After" not in error.headers and error.headers["X-Should-Retry"] == "false"
+                assert len(Provider.hits) == hits + 1
+                assert message(claude_session=str(uuid4()))
+                subprocess.run([sys.executable, str(ROOT / "scripts/quota-review"), "reviewed", digest,
+                                "--registry", str(registry), "--directory", str(review)], check=True)
+                assert message(claude_session=worker)
+                assert len(Provider.hits) == hits + 3
+                eventually(lambda: policy_refusals() == 3)
+                with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                    assert db.execute("SELECT sum(attempts) FROM refusal_5m WHERE issue=42").fetchone()[0] == 1
+                print("PASS: held worker stopped before selection, other session unaffected, manual release verified.")
             print("PASS: 15/15 worker retries, two 429s and one resumed prompt, long deadline, "
                   "free alternative, no replay or switch on either policy refusal.")
             return

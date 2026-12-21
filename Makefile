@@ -10,7 +10,7 @@ TAR := $(PACKAGE).tar.gz
 ZIP := $(NAME)_$(VERSION)_$(GOOS)_$(GOARCH).zip
 SHA256 := $(if $(filter darwin,$(GOOS)),shasum -a 256,sha256sum)
 ARCHIVE_FILES := README.md TECHNICAL-BACKGROUND.md config.example.yaml LICENSE LICENSE-CLIProxyAPI \
-	scripts/quota-project scripts/quota-issues docs/projects.md docs/affinity-preference.md docs/claude-pacing-plan.md docs/dashboard.png docs/usage.sql \
+	scripts/quota-project scripts/quota-issues scripts/quota-review docs/projects.md docs/affinity-preference.md docs/claude-pacing-plan.md docs/dashboard.png docs/usage.sql \
 	docs/patches/cliproxyapi-v8.1.29-binding-restore.patch web/pricing.js \
 	third_party/GO-LICENSE third_party/GO-NOTICES third_party/GO-YAML-LICENSE \
 	third_party/GO-YAML-NOTICE third_party/GO-SQLITE3-LICENSE \
@@ -73,6 +73,7 @@ test:
 	node --test tests/*.test.cjs
 	python3 -B tests/test_quota_project.py
 	python3 -B tests/test_quota_issues.py
+	python3 -B tests/test_quota_review.py
 
 integration:
 	@test -n "$(CPA_SOURCE)" || { echo "Set CPA_SOURCE to a CLIProxyAPI source checkout, e.g. v8.1.29"; exit 1; }

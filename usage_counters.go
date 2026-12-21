@@ -10,6 +10,7 @@ import (
 type usageEvent struct {
 	projectRoot                               [32]byte
 	projectDir                                string
+	completedAt                               int64
 	resume                                    resumeSample
 	retryAfter                                string
 	Visit                                     *visitSample

@@ -64,6 +64,10 @@ Keep SQLite history enabled, [install the bundled SessionStart hook](docs/projec
 
 [Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. To show [GitHub titles, open or closed status and parent issues](docs/projects.md#github-titles-and-parent-issues), schedule the optional `quota-issues` helper for selected repositories. When upgrading, start the updated plugin once before replacing the helper. Leave the registry unset to keep the standard dashboard.
 
+## Optional worker review
+
+For registered workers, [install the review hooks and set `worker_review_dir`](docs/projects.md#pause-a-worker-after-a-claude-refusal) to stop follow-up requests after a confirmed Claude reasoning refusal. Run `quota-review list` to see current holds. **Statistics → Routing** and individual projects show past declines, including attempts before a hold took effect. Regular quota retries keep their existing settings.
+
 ## Optional Claude Code headers
 
 **Use these only for a process pointed at your local CLIProxyAPI with the matching plugin loaded.** Leave shared settings and global `.env` files alone. The plugin removes these headers before forwarding. If you already set `ANTHROPIC_CUSTOM_HEADERS`, append one header on a new line. A reserve override excludes a pacing hint.

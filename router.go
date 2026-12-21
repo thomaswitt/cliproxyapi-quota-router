@@ -29,6 +29,7 @@ type rule struct {
 }
 type settings struct {
 	ProjectRegistryDir       string            `yaml:"project_registry_dir"`
+	WorkerReviewDir          string            `yaml:"worker_review_dir"`
 	ProjectAliases           map[string]string `yaml:"project_aliases"`
 	Enabled                  bool              `yaml:"enabled"`
 	Accounts                 map[string]rule   `yaml:"accounts"`
@@ -61,6 +62,12 @@ func parseSettings(raw []byte) (settings, error) {
 	if s.ProjectRegistryDir != "" {
 		if s.ProjectRegistryDir, err = historyPath(s.ProjectRegistryDir); err != nil {
 			return s, errors.New("project_registry_dir must be absolute or start with ~/")
+		}
+	}
+	if s.WorkerReviewDir != "" {
+		s.WorkerReviewDir, err = historyPath(s.WorkerReviewDir)
+		if err != nil || !s.validReviewDirectories() {
+			return s, errors.New("worker_review_dir and project_registry_dir must be separate, existing private directories (mode 0700)")
 		}
 	}
 	for id, label := range s.ProjectAliases {
@@ -145,6 +152,7 @@ type row struct {
 }
 type router struct {
 	quotaWaits
+	pendingReviews  sync.Map // workerReviewKey → refusal time until the marker can be written
 	holds           pacingHolds
 	pacing          pacingMonitor
 	mu              sync.RWMutex

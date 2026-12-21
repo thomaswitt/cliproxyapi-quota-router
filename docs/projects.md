@@ -1,6 +1,6 @@
 # Claude project statistics
 
-**Projects** is optional. Leave `project_registry_dir` unset to keep the standard **Statistics** view. Plain Claude Code sessions in Git repositories need no issue tracker, worker launcher or extra request headers. Project data has no effect on routing, retries, reserve access or worker starts.
+**Projects** is optional. Leave `project_registry_dir` unset to keep the standard **Statistics** view. Plain Claude Code sessions in Git repositories need no issue tracker, worker launcher or extra request headers. Enabling project statistics alone leaves routing, retries, reserve access and worker starts unchanged.
 
 ## Enable a private registry
 
@@ -45,6 +45,51 @@ Start or resume Claude Code inside a Git repository and send a request through C
 Open a project to see usage by **GitHub issue** when the selected dates and filters include linked issues. Otherwise, usage is grouped by **Worker group** if available, then **Model**. Switching dashboard tabs keeps the current project and grouping until you reload the page. Select **Projects** beside the project name to return to the list.
 
 To disable collection, remove the registry setting, reload the plugin and remove only this hook. If you also scheduled `quota-issues`, stop that job to end GitHub checks for previously recorded issues. Previously recorded aggregates remain subject to normal SQLite retention.
+
+## Pause a worker after a Claude refusal
+
+This optional safeguard applies to a registered Claude session with a worker group. Enable the [private registry](#enable-a-private-registry) and configure [worker metadata](#other-launchers) first. Use a trusted local proxy on macOS or Linux. Both processes must run as the same user and share a writable directory on a local disk.
+
+```sh
+install -m 755 scripts/quota-review "$HOME/.local/bin/quota-review"
+mkdir -p -m 700 "$HOME/.local/share/weekly-quota-router/review"
+```
+
+Set the following alongside `project_registry_dir` and reload the plugin.
+
+```yaml
+worker_review_dir: ~/.local/share/weekly-quota-router/review
+```
+
+Append these two command hooks to your personal Claude Code settings, preserving any existing entries. If you use custom paths, pass both `--registry /absolute/path` and `--directory /absolute/path` to the helper for hooks and manual commands.
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/quota-review\" hook", "timeout": 3}]}
+    ],
+    "StopFailure": [
+      {"hooks": [{"type": "command", "command": "\"$HOME/.local/bin/quota-review\" hook", "timeout": 3}]}
+    ]
+  }
+}
+```
+
+Check `/hooks` in a new Claude Code session. [StopFailure](https://code.claude.com/docs/en/hooks#stopfailure) records a confirmed `reasoning_extraction` error. [UserPromptSubmit](https://code.claude.com/docs/en/hooks#userpromptsubmit) blocks further prompts for that session, including scheduled prompts delivered to the hook. The proxy also records the host's confirmed refusal and rejects matching Claude messages locally with HTTP 400 before account selection. A hold covers the worker's session and its agent suffixes across models. Other sessions, including those working on the same issue, continue normally. A 429 never creates a hold.
+
+The proxy receives usage asynchronously. A request already in flight or sent before detection can still reach Claude. A hold leaves scheduled timers in place. Protection requires an identifiable session and access to the private directories. Use `quota-review list` for current holds. Each line contains a worker key and the available project and issue information.
+
+Inspect the worker, cancel pending tasks and resolve the cause before lifting its hold. Never resubmit the declined request. Release only the reviewed worker, replacing `WORKER_KEY` with its full key.
+
+```sh
+"$HOME/.local/bin/quota-review" list
+"$HOME/.local/bin/quota-review" reviewed WORKER_KEY
+```
+
+The command starts no work. A future scheduled task can run after release. Empty `.hold` files persist across restarts. A release leaves an empty `.reviewed` file whose timestamp prevents older proxy events from restoring the hold. The helper uses a digest of the session identifier and reads no transcript. To disable both checks, remove only these two hook entries and `worker_review_dir`, then reload. Review pending work before doing so.
+
+**Statistics → Routing** shows the first and last decline and the number of provider attempts per model, project and issue in the selected period. Projects show the same history for their own workers. Local blocks never increment these counts. SQLite keeps this history with the other usage totals for 90 days. The report can include attempts with no worker registration.
 
 ## Names and worktrees
 

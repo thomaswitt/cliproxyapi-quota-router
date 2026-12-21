@@ -216,12 +216,15 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	if u.AuthID == "" {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
 	at := u.RequestedAt.Add(u.Latency)
 	if u.RequestedAt.IsZero() || u.Latency < 0 || at.After(now) {
 		at = now
 	}
+	if u.Generate && u.policyRefusal() {
+		r.holdRefusedWorker(u, at, now)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	a, monitored := r.inventory[u.AuthID]
 	enqueue := func(a account, event usageEvent) {
 		if r.config.projectsEnabled() && (a.Provider == "claude" || a.Provider == "") {
