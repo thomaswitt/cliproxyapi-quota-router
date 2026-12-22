@@ -576,8 +576,13 @@ function canRefreshQuota(account, now = Date.now()) {
 }
 
 function nextAutomaticCheck(a) {
+  if (a.auto_refresh_paused || snapshot.settings?.auto_refresh === false) return null;
   const next = Date.parse(a.next_auto_refresh);
   return next > 0 ? next : null;
+}
+
+function quotaPauseLabel() {
+  return snapshot.settings?.auto_refresh === false ? "Automatic quota checks are off" : "Automatic quota checks paused";
 }
 
 function timeUntil(reset, now) {
@@ -683,7 +688,8 @@ function quotaWarning(a, now) {
   if (a.requiresSignIn) return "Sign in again · HTTP 401";
   if (Date.parse(a.access_token_expires_at) <= now) {
     const retry = Date.parse(a.next_refresh_after);
-    return "Sign-in expired · HTTP 401" + (retry > now ? " · retry " + date(retry) : "");
+    const action = a.auto_refresh_paused ? "sign-in retry" : "retry";
+    return "Sign-in expired · HTTP 401" + (retry > now ? " · " + action + " " + date(retry) : "");
   }
   return a.error;
 }
@@ -700,6 +706,15 @@ function claudeNotice(a, now) {
     detail: "Sign in with this account to request a review" + previous,
     action: "Review on Claude.ai", href: "https://claude.ai/restricted",
   };
+  if (!a.disabled && a.auto_refresh_paused) {
+    const denied = Date.parse(a.auth_paused_at);
+    const reason = denied <= now ? "Quota check denied at " + shortTime(denied, now) : "Repeated quota checks denied";
+    return {
+      title: quotaPauseLabel(),
+      detail: reason + previous + ". Sign in again or open this account and refresh its quota.",
+      action: "Open Claude", href: "https://claude.ai/",
+    };
+  }
   const failed = Date.parse(a.last_check_error);
   if (!a.disabled && a.last_check_error_class === "authentication" && failed <= now &&
       (!a.last_check_success || failed > Date.parse(a.last_check_success))) return {
@@ -1452,7 +1467,7 @@ function drawForecast(forecast, visible, now, settings, dropped = 0, preferences
       : "";
     refresh.textContent = settings.auto_refresh === false
       ? "Automatic checks are off. Requests can still update quota, or you can refresh manually."
-      : "We check all enabled Claude and Codex accounts every 45–75 minutes, or every 20–30 minutes within 10 points of the reserve. With less than 5 points to spare, requests need a check less than 5 minutes old. After a temporary failure we retry after about 30 seconds, then less often.";
+      : "We check enabled Claude and Codex accounts every 45–75 minutes, or every 20–30 minutes within 10 points of the reserve. With less than 5 points to spare, requests need a check less than 5 minutes old. After a temporary failure we retry after about 30 seconds, then less often. If Claude denies two checks in a row, we pause automatic checks for that account.";
   }
   const pools = byId("forecastPools");
   const savedRows = [];
@@ -1630,6 +1645,7 @@ function appendRefreshControls(cell, account, now) {
     hint.push("Refresh available " + when);
   }
   const next = nextAutomaticCheck(account);
+  if (account.auto_refresh_paused && !account.refreshing) hint.push(quotaPauseLabel());
   if (next && !account.refreshing)
     hint.push(next > now ? "Next automatic check " + date(next) : "Automatic check due now");
   readQuota.setAttribute("data-hint", hint.join("\n"));
@@ -2218,6 +2234,15 @@ function workerWait(data, selected, now) {
   return w.waiting + (w.waiting === 1 ? " worker start waiting" : " worker starts waiting") + " · " + when;
 }
 
+function drawBulkRefresh(refresh, visible, now) {
+  refresh.title = provider === "all"
+    ? "Refresh all quotas"
+    : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
+  if (visible.some(a => a.auto_refresh_paused && !a.disabled)) refresh.title += " (skips paused accounts)";
+  refresh.setAttribute("aria-label", refresh.title);
+  refresh.disabled = !visible.some(a => !a.auto_refresh_paused && canRefreshQuota(a, now));
+}
+
 function draw() {
   drawTabs();
   const refresh = byId("refresh");
@@ -2233,13 +2258,9 @@ function draw() {
   const visible =
     provider === "all" ? rows : rows.filter((a) => a.provider === provider);
   drawClaudeNotices(visible, now);
-  refresh.title = provider === "all"
-    ? "Refresh all quotas"
-    : `Refresh ${provider === "claude" ? "Claude" : "Codex"} quotas`;
-  refresh.setAttribute("aria-label", refresh.title);
+  drawBulkRefresh(refresh, visible, now);
   byId("updated").textContent = date(now);
   byId("updated").dateTime = new Date(now).toISOString();
-  refresh.disabled = !visible.some((a) => canRefreshQuota(a, now));
   const routes = displayRoutes(rows, now, snapshot.settings, provider);
   const { badges, plans } = drawForecast(snapshot.forecast, visible, now, snapshot.settings,
     snapshot.usage_history_dropped, snapshot.affinity_preferences, snapshot.binding_restores, snapshot.capacity);

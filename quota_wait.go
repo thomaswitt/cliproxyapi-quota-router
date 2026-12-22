@@ -9,6 +9,39 @@ import (
 
 const quotaWaitLimit = 10 * time.Second
 
+func (o *observation) authPaused() bool {
+	return !o.AuthPausedAt.IsZero()
+}
+
+func (o *observation) lastCheckDenied() bool {
+	return o.LastCheckErrorClass == "authentication" && o.LastCheckError.After(o.LastCheckSuccess)
+}
+
+func (a account) renewedSince(denied, now time.Time) bool {
+	return a.LastRefresh.After(denied) && !a.LastRefresh.After(now)
+}
+
+// Only the host reports a renewed login. A failed manual check can change
+// LastCheckError without changing the denial that paused automatic checks.
+func (o *observation) resumeAfterRenewal(a account, now time.Time) bool {
+	denied := o.AuthPausedAt
+	if !o.authPaused() {
+		if !o.lastCheckDenied() || !o.NextAutoRefresh.After(now) || (o.Current != nil && o.Current.At.After(o.LastCheckError)) {
+			return false
+		}
+		denied = o.LastCheckError
+	}
+	if !a.renewedSince(denied, now) {
+		return false
+	}
+	o.AuthPausedAt = time.Time{}
+	o.NextAutoRefresh = now
+	if o.RefreshAfter.After(now) {
+		o.NextAutoRefresh = o.RefreshAfter
+	}
+	return true
+}
+
 func nearReserve(p rule, s *sample, now time.Time) bool {
 	if p.Limit == nil || *p.Limit >= 100 || s == nil || s.At.IsZero() || s.At.After(now) || !now.Before(s.Reset) ||
 		p.Until != nil && sameWindow(*p.Until, s.Reset, now) {
@@ -135,7 +168,7 @@ func (r *router) quotaPending(id string, now time.Time) bool {
 	if o.Refreshing {
 		return true
 	}
-	if !r.config.AutoRefresh {
+	if !r.config.AutoRefresh || o.authPaused() {
 		return false
 	}
 	// Recheck a reset or a stale, narrow balance once. Repeated attempts
@@ -167,13 +200,18 @@ func (r *router) retrySeconds(id string, now time.Time) int {
 
 func (o *observation) scheduleRefresh(err error, now time.Time) {
 	var temporary *temporaryQuotaError
-	if !errors.Is(err, quotaUnreachable) && !errors.As(err, &temporary) {
+	if errors.As(err, &temporary) && temporary.delay > manualRefreshInterval {
+		o.RefreshAfter = now.Add(temporary.delay)
+	}
+	if o.authPaused() {
+		o.retryStep = 0
+		o.NextAutoRefresh = time.Time{}
+		return
+	}
+	if !errors.Is(err, quotaUnreachable) && temporary == nil {
 		o.retryStep = 0
 		o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
 		return
-	}
-	if temporary != nil && temporary.delay > manualRefreshInterval {
-		o.RefreshAfter = now.Add(temporary.delay)
 	}
 	delays := [...]time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
 	delay := delays[o.retryStep]

@@ -41,6 +41,13 @@ for each affected account above the forecast.
 - **Check Claude access** means the latest quota check returned HTTP 401 or 403.
   Check your email and sign in to confirm the account status. Expired credentials
   can cause the same error.
+- **Automatic quota checks paused** appears after two consecutive HTTP 401 or
+  403 responses to quota checks for the same Claude account.
+  **Refresh all** skips that account. To check it yourself, open the account
+  under **Connections** and select **Refresh quota**. A successful check or
+  a newer login saved by the proxy clears the pause. A failed manual check
+  leaves it in place. If Claude denies the first check after renewal again,
+  checks pause again.
 - **Claude declined a request** shows the last [reasoning refusal][reasoning]
   for 24 hours. Review the conversation and scheduled follow-ups. See
   **Statistics → Routing** for recorded attempts and [Anthropic's guidance][help]
@@ -57,9 +64,9 @@ The [optional worker pause][pause] works independently of the notice.
 
 ### Refresh schedule and network access
 
-**Claude OAuth renewal.** CLIProxyAPI needs HTTPS access to both `api.anthropic.com` for traffic and quota checks and `platform.claude.com` for OAuth renewal. Check both destinations after replacing the executable. If a quota check fails with HTTP 401 or 403, automatic checks retry once CLIProxyAPI reports a newer login, subject to the existing cooldown. The host handles renewal. The dashboard shows an expired login and the next retry when the host reports them.
+**Claude OAuth renewal.** CLIProxyAPI needs HTTPS access to both `api.anthropic.com` for traffic and quota checks and `platform.claude.com` for OAuth renewal. Check both destinations after replacing the executable. After one HTTP 401 or 403, the next scheduled check stays in place. A newer login can bring it forward, subject to the existing cooldown. After a second consecutive denial the plugin pauses checks for that account, including checks triggered by requests. Normal traffic can still update readings. The pause leaves routing, reserves and the host's login renewal unchanged. With SQLite history enabled, the plugin restores the pause after a restart. With history off, it lasts only in memory.
 
-**Automatic quota checks** are on by default, including after an upgrade. Each enabled Claude and Codex account with no reading gets a check after startup. Normal checks run independently for each account every 45–75 minutes, even with the dashboard closed. Traffic defers the next check only when it refreshes both the weekly balance and a numeric five-hour reading. With up to ten percentage points left above a reserve, the next check is due within 20–30 minutes or sooner if already scheduled. Provider backoff still applies. Set `auto_refresh: false` for manual checks and normal traffic only.
+**Automatic quota checks** are on by default, including after an upgrade. Each enabled Claude and Codex account with no reading gets a check after startup unless its checks are paused. Normal checks run independently for each account every 45–75 minutes, even with the dashboard closed. Traffic defers the next check only when it refreshes both the weekly balance and a numeric five-hour reading. With up to ten percentage points left above a reserve, the next check is due within 20–30 minutes or sooner if already scheduled. Provider backoff still applies. Set `auto_refresh: false` for manual checks and normal traffic only.
 
 Quota checks use the account’s `proxy_url` first, then CLIProxyAPI’s `requests.proxy-url`, then the service’s `HTTPS_PROXY` and `NO_PROXY` environment variables. Set an account to `direct` to bypass proxies. If a configured proxy fails, the quota check reports an error.
 

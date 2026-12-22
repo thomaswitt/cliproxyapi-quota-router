@@ -13,28 +13,40 @@ type quotaPlan struct {
 	Weight int    `json:"weight"`
 }
 
-// Regular traffic can postpone automatic checks indefinitely. Read only the
-// two tier fields from the host's local records, outside the routing lock.
-func (r *router) readPlans(list []account, now time.Time) map[string]quotaPlan {
+// The host can report a runtime refresh even when no OAuth exchange took
+// place. Only the login timestamp saved with the Claude credentials can
+// resume checks. A file change triggers a local reread, never a quota check.
+func (r *router) readClaudeMetadata(list []account, now time.Time) map[string]quotaPlan {
 	plans := map[string]quotaPlan{}
-	for _, a := range list {
-		if a.Provider != "claude" || a.Disabled || a.Source != "file" || a.AccountType == "api_key" || a.ID == "" || a.Index == "" {
+	for i, a := range list {
+		if a.Provider != "claude" || a.Source != "file" || a.AccountType == "api_key" || a.ID == "" {
 			continue
 		}
 		r.mu.RLock()
-		due := !now.Before(r.readings[a.ID].nextPlanRead)
+		prev, o := r.inventory[a.ID], r.readings[a.ID]
 		r.mu.RUnlock()
-		if !due {
+		list[i].LastRefresh = prev.LastRefresh
+		changed := (o.authPaused() || o.lastCheckDenied()) && !a.ModTime.Equal(prev.ModTime)
+		if a.Disabled || a.Index == "" || (!changed && now.Before(o.nextPlanRead)) {
 			continue
 		}
 		var data struct {
 			JSON struct {
-				Org  string `json:"organization_type"`
-				Tier string `json:"rate_limit_tier"`
+				Org   string `json:"organization_type"`
+				Tier  string `json:"rate_limit_tier"`
+				Login string `json:"last_refresh"`
 			} `json:"json"`
 		}
 		if hostCall("host.auth.get", map[string]string{"auth_index": a.Index}, &data) == nil {
 			plans[a.ID] = claudeQuotaPlan(data.JSON.Org, data.JSON.Tier)
+			login, err := time.Parse(time.RFC3339, data.JSON.Login)
+			if err == nil && !login.After(now) {
+				list[i].LastRefresh = login
+			} else {
+				list[i].LastRefresh = time.Time{}
+			}
+		} else if changed {
+			list[i].ModTime = prev.ModTime
 		}
 	}
 	return plans
@@ -97,6 +109,7 @@ CREATE TABLE IF NOT EXISTS quota_states (
 	rejected_ns INTEGER NOT NULL, rejected_reset_ns INTEGER NOT NULL,
 	last_success_ns INTEGER NOT NULL, last_error_ns INTEGER NOT NULL, error_class TEXT NOT NULL,
 	refresh_after_ns INTEGER NOT NULL, next_check_ns INTEGER NOT NULL, weekly_block_ns INTEGER NOT NULL,
+	auth_paused_ns INTEGER,
 	PRIMARY KEY(account, at_ns)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS quota_states_time ON quota_states(at_ns);`
@@ -112,6 +125,7 @@ type quotaState struct {
 	plan                                              quotaPlan
 	weeklyAbsent, fiveAbsent, rejected, rejectedReset int64
 	success, failure                                  int64
+	authPaused                                        int64
 	class                                             string
 	after, next                                       int64
 }
@@ -139,7 +153,8 @@ func quotaStateAt(a account, o observation, p rule, now time.Time) quotaState {
 		disabled: a.Disabled, unavailable: a.Unavailable, plan: o.Plan,
 		weeklyAbsent: stateNS(o.WeeklyAbsentAt), fiveAbsent: stateNS(o.FiveHourAbsentAt),
 		success: stateNS(o.LastCheckSuccess), failure: stateNS(o.LastCheckError), class: o.LastCheckErrorClass,
-		after: stateNS(o.RefreshAfter), next: stateNS(o.NextAutoRefresh)}
+		authPaused: stateNS(o.AuthPausedAt),
+		after:      stateNS(o.RefreshAfter), next: stateNS(o.NextAutoRefresh)}
 	if p.Limit != nil {
 		s.limit = sql.NullFloat64{Float64: *p.Limit, Valid: true}
 	}
@@ -237,6 +252,9 @@ func (r *router) noteQuotaState(a account, o observation, now time.Time) {
 			o.LastCheckError = time.Time{}
 			o.LastCheckErrorClass = ""
 		}
+		if o.authPaused() && o.AuthPausedAt.Before(at) {
+			o.AuthPausedAt = stateTime(prev.authPaused)
+		}
 		if o.LastCheckSuccess.Before(at) && prev.success != stateNS(o.LastCheckSuccess) {
 			o.LastCheckSuccess = time.Time{}
 		}
@@ -272,8 +290,8 @@ func saveQuotaStates(tx *sql.Tx, batch map[stateKey]quotaState, now time.Time) e
 	}
 	st, err := tx.Prepare(`INSERT OR REPLACE INTO quota_states(account,at_ns,provider,priority,disabled,unavailable,
 		weekly_limit,override_until_ns,plan,weight,availability,weekly_absent_ns,five_absent_ns,
-		rejected_ns,rejected_reset_ns,last_success_ns,last_error_ns,error_class,refresh_after_ns,next_check_ns,weekly_block_ns)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		rejected_ns,rejected_reset_ns,last_success_ns,last_error_ns,error_class,refresh_after_ns,next_check_ns,weekly_block_ns,auth_paused_ns)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		return err
 	}
@@ -284,7 +302,7 @@ func saveQuotaStates(tx *sql.Tx, batch map[stateKey]quotaState, now time.Time) e
 		}
 		if _, err := st.Exec(s.key, s.at, s.provider, s.priority, s.disabled, s.unavailable, s.limit, s.override,
 			s.plan.Name, s.plan.Weight, s.availability, s.weeklyAbsent, s.fiveAbsent, s.rejected, s.rejectedReset,
-			s.success, s.failure, s.class, s.after, s.next, s.weeklyBlock); err != nil {
+			s.success, s.failure, s.class, s.after, s.next, s.weeklyBlock, s.authPaused); err != nil {
 			return err
 		}
 	}
@@ -299,11 +317,27 @@ func loadQuotaStates(path string, now time.Time) map[string]quotaState {
 		return nil
 	}
 	defer db.Close()
+	// Startup reads before the writer migrates the database. For older
+	// checkpoints, count distinct checks, not repeated copies of one error.
+	var hasPause bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('quota_states') WHERE name='auth_paused_ns')").Scan(&hasPause); err != nil {
+		return nil
+	}
+	pause := "NULL"
+	if hasPause {
+		pause = "s.auth_paused_ns"
+	}
 	rows, err := db.Query(`WITH latest AS (
 		SELECT account,max(at_ns) AS at_ns FROM quota_states WHERE at_ns BETWEEN ? AND ? GROUP BY account
 	)
 	SELECT account,plan,weight,weekly_absent_ns,five_absent_ns,
 		rejected_ns,rejected_reset_ns,last_success_ns,last_error_ns,error_class,refresh_after_ns,next_check_ns,weekly_block_ns,
+		coalesce(`+pause+`, CASE WHEN s.provider='claude' AND s.error_class='authentication'
+			AND s.last_error_ns>s.last_success_ns AND (
+				SELECT p.error_class='authentication' AND p.last_error_ns>s.last_success_ns
+				FROM quota_states p WHERE p.account=s.account AND p.at_ns<s.at_ns AND p.last_error_ns<s.last_error_ns
+				ORDER BY p.at_ns DESC LIMIT 1
+			) THEN s.last_error_ns ELSE 0 END),
 		EXISTS(SELECT 1 FROM quota_history h WHERE h.account=s.account AND h.window='weekly'
 			AND h.bucket>=? AND h.observed_ns>=? AND h.observed_ns<=? AND h.reset_ns>?)
 		FROM quota_states s JOIN latest USING(account,at_ns) WHERE availability<>'removed'
@@ -318,7 +352,7 @@ func loadQuotaStates(path string, now time.Time) map[string]quotaState {
 		var s quotaState
 		var recent bool
 		if err := rows.Scan(&s.key, &s.plan.Name, &s.plan.Weight, &s.weeklyAbsent, &s.fiveAbsent, &s.rejected, &s.rejectedReset,
-			&s.success, &s.failure, &s.class, &s.after, &s.next, &s.weeklyBlock, &recent); err != nil {
+			&s.success, &s.failure, &s.class, &s.after, &s.next, &s.weeklyBlock, &s.authPaused, &recent); err != nil {
 			return nil
 		}
 		if !recent || s.weeklyAbsent != 0 {
@@ -346,6 +380,7 @@ func (r *router) recoverQuotaState(a account, now time.Time) {
 		return
 	}
 	o.LastCheckSuccess, o.LastCheckError, o.LastCheckErrorClass = stateTime(s.success), stateTime(s.failure), s.class
+	o.AuthPausedAt = stateTime(s.authPaused)
 	o.Plan = s.plan
 	o.WeeklyAbsentAt = stateTime(s.weeklyAbsent)
 	if s.weeklyBlock > now.UnixNano() {
@@ -357,10 +392,10 @@ func (r *router) recoverQuotaState(a account, now time.Time) {
 		o.FiveHourSource = "saved"
 	}
 	o.RefreshAfter = stateTime(s.after)
-	if r.config.Accounts[a.ID].Limit == nil {
+	if !o.authPaused() && r.config.Accounts[a.ID].Limit == nil {
 		o.NextAutoRefresh = stateTime(s.next)
 	}
-	if o.RefreshAfter.After(now) && o.RefreshAfter.After(o.NextAutoRefresh) {
+	if !o.authPaused() && o.RefreshAfter.After(now) && o.RefreshAfter.After(o.NextAutoRefresh) {
 		o.NextAutoRefresh = o.RefreshAfter
 	}
 	r.readings[a.ID] = o

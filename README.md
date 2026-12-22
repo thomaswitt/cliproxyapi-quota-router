@@ -56,6 +56,8 @@ Restart CLIProxyAPI (`brew services restart cliproxyapi` for Homebrew). Open [We
 
 Under **Connections**, refresh an account and confirm its weekly balance and reset time. Choose **Set reserve** and enter `20` to keep 20%. Leave it blank for unrestricted use or enter `100` to pause the account.
 
+If Claude denies two quota checks in a row (HTTP 401 or 403), automatic checks pause for that account. A renewed login or a successful **Refresh quota** from the account details [resumes checks](TECHNICAL-BACKGROUND.md#claude-access-and-request-warnings). **Refresh all** skips paused accounts.
+
 If readings fail, check outbound HTTPS access to `api.anthropic.com` and `platform.claude.com` for Claude or `chatgpt.com` for Codex. See [quota checks and recovery](TECHNICAL-BACKGROUND.md#connections-and-quota-checks).
 
 ## Optional project statistics

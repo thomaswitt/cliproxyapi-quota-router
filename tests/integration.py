@@ -56,6 +56,7 @@ class Provider(BaseHTTPRequestHandler):
     quota_reads: ClassVar[list[tuple[str, bool]]] = []
     quota_agents: ClassVar[list[str]] = []
     rate_limited: ClassVar[set[str]] = set()
+    quota_denials: ClassVar[dict[str, int]] = {}
     release = threading.Event()
     entered = threading.Event()
     quota_entered = threading.Event()
@@ -122,6 +123,8 @@ class Provider(BaseHTTPRequestHandler):
             self.quota_entered.set()
             if not self.quota_release.wait(8):
                 return self.send_error(504)
+        if denial := self.quota_denials.get(name):
+            return self.reply("{}", status=denial)
         if name in self.rate_limited:
             self.send_response(429)
             self.send_header("Retry-After", "7200")
@@ -1565,6 +1568,46 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
         eventually(lambda: used("personal.json") == Provider.samples["personal"])
         assert "next_auto_refresh" in status()["team.json"]
         assert Provider.quota_reads == [("personal", False)]
+
+        # A reserve normally forces a live check on restart. Two denied
+        # checks must suppress it even after the manual cooldown expires.
+        def personal_ready():
+            after = status()["personal.json"]["refresh_after"]
+            return datetime.fromisoformat(after).timestamp() <= time.time()
+
+        for code in (401, 403):
+            eventually(personal_ready)
+            Provider.quota_denials["personal"] = code
+            assert refresh(account_id="personal.json")["scheduled"] == 1
+            row = eventually(lambda code=code: (
+                (r := status()["personal.json"]).get("error") == f"Quota service returned HTTP {code}" and r
+            ))
+            assert bool(row.get("auto_refresh_paused")) == (code == 403)
+            assert ("next_auto_refresh" in row) == (code == 401)
+
+        if system == "windows":  # terminate() skips the shutdown flush.
+            with closing(sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)) as db:
+                eventually(lambda: db.execute("SELECT 1 FROM quota_states WHERE auth_paused_ns > 0").fetchone())
+        stop(p)
+        Provider.quota_denials.clear()
+        Provider.quota_reads.clear()
+        p = start()
+        eventually(lambda: len(status()) == 3)
+        eventually(personal_ready)
+        # A host inventory tick can report a fresh login timestamp on startup.
+        time.sleep(5.2)
+        paused = status()["personal.json"]
+        assert paused.get("auto_refresh_paused") and paused["auth_paused_at"] == row["last_check_error"], paused
+        assert not paused["sample"] and paused["gate"] == "unknown" and "next_auto_refresh" not in paused
+        assert refresh(provider="claude")["scheduled"] == 1
+        eventually(lambda: used("team.json") == Provider.samples["team"])
+        assert Provider.quota_reads == [("team", False)]
+        assert refresh(account_id="personal.json")["scheduled"] == 1
+        eventually(lambda: used("personal.json") == Provider.samples["personal"])
+        recovered = status()["personal.json"]
+        assert not recovered.get("auto_refresh_paused") and "next_auto_refresh" in recovered
+        assert recovered["sample_source"] == "manual" and not recovered["gate"]
+        print("PASS: quota denials pause automatic and bulk checks across restart until manual recovery.", flush=True)
 
         # An installation with no saved readings picks up the new default.
         stop(p)

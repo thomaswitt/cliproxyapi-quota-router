@@ -254,7 +254,7 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 		if o.Current != r.readings[u.AuthID].Current {
 			// A weekly header alone says nothing about the five-hour window.
 			// Postpone the full check only if both readings were renewed.
-			if o.FiveHour != r.readings[u.AuthID].FiveHour && o.FiveHour != nil && o.FiveHour.Used != nil {
+			if !o.authPaused() && o.FiveHour != r.readings[u.AuthID].FiveHour && o.FiveHour != nil && o.FiveHour.Used != nil {
 				o.retryStep = 0
 				o.NextAutoRefresh = nextRefresh(now, o.RefreshAfter)
 			}

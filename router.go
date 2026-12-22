@@ -96,6 +96,7 @@ type account struct {
 	Disabled    bool      `json:"disabled"`
 	Unavailable bool      `json:"unavailable"`
 	Status      string    `json:"status"`
+	ModTime     time.Time `json:"modtime,omitzero"`
 	LastRefresh time.Time `json:"last_refresh,omitzero"`
 	NextRetry   time.Time `json:"next_retry_after"`
 	Models      []string  `json:"models"`
@@ -108,6 +109,7 @@ type observation struct {
 	LastCheckSuccess    time.Time      `json:"last_check_success,omitzero"`
 	LastCheckError      time.Time      `json:"last_check_error,omitzero"`
 	LastCheckErrorClass string         `json:"last_check_error_class,omitempty"`
+	AuthPausedAt        time.Time      `json:"auth_paused_at,omitzero"`
 	Current             *sample        `json:"sample"`
 	WeeklyAbsentAt      time.Time      `json:"weekly_absent_at,omitzero"`
 	FiveHour            *sessionSample `json:"five_hour"`
@@ -137,19 +139,20 @@ type attempt struct {
 type row struct {
 	account
 	observation
-	ModelHolds    []pacingHold    `json:"model_holds,omitempty"`
-	Policy        rule            `json:"policy"`
-	Access        *reserveGrant   `json:"reserve_access,omitempty"`
-	Active        map[string]int  `json:"active"`
-	Usage         usageStats      `json:"usage"`
-	Last          *hit            `json:"last,omitempty"`
-	LastActiveAt  time.Time       `json:"last_active_at,omitzero"`
-	LastRefusalAt time.Time       `json:"last_refusal_at,omitzero"`
-	Fresh         bool            `json:"fresh"`
-	FiveHourFresh bool            `json:"five_hour_fresh"`
-	Override      bool            `json:"override"`
-	Gate          string          `json:"gate"`
-	Forecast      accountForecast `json:"forecast"`
+	AutoRefreshPaused bool            `json:"auto_refresh_paused,omitempty"`
+	ModelHolds        []pacingHold    `json:"model_holds,omitempty"`
+	Policy            rule            `json:"policy"`
+	Access            *reserveGrant   `json:"reserve_access,omitempty"`
+	Active            map[string]int  `json:"active"`
+	Usage             usageStats      `json:"usage"`
+	Last              *hit            `json:"last,omitempty"`
+	LastActiveAt      time.Time       `json:"last_active_at,omitzero"`
+	LastRefusalAt     time.Time       `json:"last_refusal_at,omitzero"`
+	Fresh             bool            `json:"fresh"`
+	FiveHourFresh     bool            `json:"five_hour_fresh"`
+	Override          bool            `json:"override"`
+	Gate              string          `json:"gate"`
+	Forecast          accountForecast `json:"forecast"`
 }
 type router struct {
 	quotaWaits
@@ -279,7 +282,8 @@ func (r *router) requestRefresh(scope refreshScope, now time.Time) (refreshResul
 			continue
 		}
 		o := r.readings[id]
-		if a.Disabled || o.Refreshing || now.Before(o.RefreshAfter) {
+		// A paused account requires an explicit check from its own details.
+		if a.Disabled || o.Refreshing || now.Before(o.RefreshAfter) || (o.authPaused() && scope.AccountID == "") {
 			result.Skipped++
 			continue
 		}
@@ -344,7 +348,7 @@ func (r *router) scanInventory() {
 		models[it.ID] = it.Models
 	}
 	now := time.Now()
-	plans := r.readPlans(list.Files, now)
+	plans := r.readClaudeMetadata(list.Files, now)
 	inventory := map[string]account{}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -418,7 +422,7 @@ func (r *router) dueRefreshes(now time.Time) []refreshJob {
 			if len(due) == free {
 				return due
 			}
-		} else if len(automatic) < free && r.config.AutoRefresh && r.inventoryReady &&
+		} else if len(automatic) < free && r.config.AutoRefresh && r.inventoryReady && !o.authPaused() &&
 			!now.Before(o.NextAutoRefresh) && !now.Before(o.RefreshAfter) {
 			automatic = append(automatic, refreshJob{a, "automatic"})
 		}
@@ -471,7 +475,14 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		r.observeQuota(id, r.readings[id], o)
 	}
 	if err != nil {
-		o.LastCheckError, o.LastCheckErrorClass = now.UTC(), quotaCheckFailure(err)
+		class := quotaCheckFailure(err)
+		if r.inventory[id].Provider == "claude" && class == "authentication" {
+			o.nextPlanRead = time.Time{}
+			if o.authPaused() || o.lastCheckDenied() {
+				o.AuthPausedAt = now.UTC()
+			}
+		}
+		o.LastCheckError, o.LastCheckErrorClass = now.UTC(), class
 		o.Error = err.Error()
 		// Absence of the weekly window supersedes an older successful reading.
 		if errors.Is(err, noWindow) && !now.Before(o.WeeklyAbsentAt) && (o.Current == nil || !now.Before(o.Current.At)) {
@@ -483,6 +494,7 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 		}
 	} else {
 		o.LastCheckSuccess = now.UTC()
+		o.AuthPausedAt = time.Time{}
 		o.Error = ""
 	}
 	o.scheduleRefresh(err, now)
@@ -661,17 +673,8 @@ func (r *router) replaceInventory(inventory map[string]account, now time.Time) {
 	}
 	for _, a := range inventory {
 		r.recoverQuotaState(a, now)
-		// OAuth renewal belongs to the host. A newer login makes a failed
-		// quota check worth retrying once, including across a plugin reload.
 		o := r.readings[a.ID]
-		if r.config.AutoRefresh && !a.Disabled && !o.Refreshing &&
-			o.LastCheckErrorClass == "authentication" && o.LastCheckError.After(o.LastCheckSuccess) &&
-			a.LastRefresh.After(o.LastCheckError) && !a.LastRefresh.After(now) &&
-			(o.Current == nil || !o.Current.At.After(o.LastCheckError)) && o.NextAutoRefresh.After(now) {
-			o.NextAutoRefresh = now
-			if o.RefreshAfter.After(now) {
-				o.NextAutoRefresh = o.RefreshAfter
-			}
+		if r.config.AutoRefresh && !a.Disabled && !o.Refreshing && o.resumeAfterRenewal(a, now) {
 			r.readings[a.ID] = o
 		}
 	}
@@ -837,7 +840,8 @@ func (r *router) dashboardSnapshot(now time.Time) (map[string]any, map[string]*c
 			rr.Access = &copy
 		}
 		rr.Active = map[string]int{}
-		if !r.config.AutoRefresh || a.Disabled {
+		rr.AutoRefreshPaused = rr.authPaused()
+		if !r.config.AutoRefresh || a.Disabled || rr.AutoRefreshPaused {
 			rr.NextAutoRefresh = time.Time{}
 		}
 		rr.Usage = r.usage[id].stats(now)

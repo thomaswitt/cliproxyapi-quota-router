@@ -223,6 +223,22 @@ test("a reasoning refusal and a failed quota check are separate from an account 
   assert.equal(ui.claudeNotice({ ...denied, accountRestricted: true, disabled: true }, now).title, "Claude account restricted");
 });
 
+test("a paused Claude account keeps the denial time after an unrelated manual check failure", () => {
+  const { ui } = createDashboard();
+  const paused = connection("one", 0, { auto_refresh_paused: true, auth_paused_at: at, last_refusal_at: at,
+    last_check_error_class: "unreachable", last_check_error: reset });
+  const when = Date.parse(reset);
+  const notice = ui.claudeNotice(paused, when);
+  assert.equal(notice.title, "Automatic quota checks paused");
+  assert.ok(notice.detail.startsWith("Quota check denied at " + ui.shortTime(now, when)));
+  assert.match(notice.detail, /Last flagged request.*Sign in again or open this account and refresh its quota/);
+  assert.equal(notice.href, "https://claude.ai/");
+  assert.equal(ui.claudeNotice({ ...paused, accountRestricted: true, disabled: true }, when).title, "Claude account restricted");
+  assert.equal(ui.claudeNotice({ ...paused, provider: "codex" }, when), undefined);
+  vm.runInContext("snapshot.settings = { auto_refresh: false }", ui);
+  assert.equal(ui.claudeNotice(paused, when).title, "Automatic quota checks are off");
+});
+
 function timeline(weekly, fields = {}, when = now, projection) {
   const { ui } = createDashboard();
   const row = connection("test", 1, { weekly, forecast: { pool_key: "member" }, ...fields });
@@ -958,6 +974,28 @@ test("scheduled checks keep manual refresh available and never invent a timestam
   assert.equal(cooldown[0].disabled, true);
   assert.match(cooldown[0]["data-hint"], /Refresh available in 25s/);
   assert.match(cooldown[0]["data-hint"], /Next automatic check/);
+});
+
+test("paused quota checks skip bulk refresh but allow a manual check for that account", async () => {
+  const { ui } = createDashboard();
+  const paused = connection("one", 1, { auto_refresh_paused: true, next_auto_refresh: reset, gate: "unknown" });
+  const bulk = element(), cell = element();
+  ui.drawBulkRefresh(bulk, [paused], now);
+  assert.equal(bulk.disabled, true);
+  ui.drawBulkRefresh(bulk, [paused, connection("two", 2)], now);
+  assert.equal(bulk.disabled, false);
+  assert.match(bulk["aria-label"], /skips paused accounts/);
+  assert.equal(ui.availability(paused, now).blocked, "Refresh quota to check the reserve");
+  ui.appendRefreshControls(cell, paused, now);
+  const button = cell.children[0];
+  assert.equal(button.disabled, false);
+  assert.equal(button["data-hint"], "Refresh quota\nAutomatic quota checks paused");
+  assert.match(button["aria-label"], /Automatic quota checks paused/);
+  let scope;
+  ui.refreshQuotas = request => { scope = request; };
+  await button.onclick();
+  assert.deepEqual({ ...scope }, { account_id: "one" });
+  assert.equal(ui.canRefreshQuota({ ...paused, refresh_after: reset }, now), false);
 });
 
 test("releasing a reserve makes the remaining quota available until the actual allowance runs out", () => {
@@ -1834,7 +1872,8 @@ test("switches preserve other config and ignore double clicks and stale polls", 
   assert.equal(elements.codex_routing["aria-checked"], "false");
   assert.equal(elements.history_enabled["aria-checked"], "true");
   assert.equal(elements.auto_refresh["aria-checked"], "true");
-  assert.match(elements.refreshHint.textContent, /all enabled Claude and Codex accounts/);
+  assert.match(elements.refreshHint.textContent, /enabled Claude and Codex accounts/);
+  assert.match(elements.refreshHint.textContent, /denies two checks in a row/);
   assert.match(elements.refreshHint.textContent, /retry after about 30 seconds/);
   let release;
   state.delay = new Promise((resolve) => { release = resolve; });
@@ -1899,6 +1938,7 @@ test("expired logins explain a quota 401 and the host retry without guessing at 
   await ui.load();
   const row = vm.runInContext("rows[0]", ui);
   assert.equal(ui.quotaWarning(row, now), "Sign-in expired · HTTP 401 · retry " + ui.date(reset));
+  assert.equal(ui.quotaWarning({ ...row, auto_refresh_paused: true }, now), "Sign-in expired · HTTP 401 · sign-in retry " + ui.date(reset));
   assert.match(ui.poolForecast({ complete: false, accounts: 1, estimated: 0 }, [row], now),
     /^Weekly forecast unavailable · work · Sign-in expired · HTTP 401/);
   assert.equal(ui.quotaWarning(row, now - 1), a.error);

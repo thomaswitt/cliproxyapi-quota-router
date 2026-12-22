@@ -246,7 +246,7 @@ func BenchmarkPlanEquivalents90Days(b *testing.B) {
 		b.Fatal(err)
 	}
 	if _, err := s.db.Exec(`INSERT INTO quota_states SELECT account,observed_ns,'claude',
-			0,0,0,NULL,0,'Max 20x',20,'available',0,0,0,0,0,0,'',0,0,0
+			0,0,0,NULL,0,'Max 20x',20,'available',0,0,0,0,0,0,'',0,0,0,0
 		FROM quota_history WHERE bucket%12=0;
 		INSERT INTO usage_5m SELECT bucket,'claude',account,'claude-opus-5-5',
 			1,0,0,0,100` + strings.Repeat(",0", len(usageColumns)-5) + ` FROM quota_history`); err != nil {
