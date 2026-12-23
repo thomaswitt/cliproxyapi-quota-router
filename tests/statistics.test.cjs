@@ -240,7 +240,11 @@ test("hourly and daily slots follow local days across both clock changes", () =>
     assert.equal(ui.statisticsEdges("today", march).length, 24);
     assert.equal(ui.statisticsEdges("today", october).length, 26);
     assert.deepEqual(ui.statisticsEdges("yesterday", new Date(2026, 2, 30)), ui.statisticsEdges("today", march));
-    for (const days of [7, 8, 30, 90]) {
+    const source = readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+    const presets = source.match(/id="statsRange">([\s\S]*?)<\/div>/)[1];
+    const dayRanges = Array.from(presets.matchAll(/value="(\d+)"/g), match => Number(match[1]));
+    assert.deepEqual(dayRanges, [7, 30, 90]);
+    for (const days of dayRanges) {
       const edges = ui.statisticsEdges(String(days), october);
       assert.equal(edges.length, days + 1);
       assert.equal(edges.at(-1) - edges[0], days * 86400 + 3600);
@@ -1103,8 +1107,8 @@ test("Progress loads outside local usage, separates tracked and repo dates, and 
   await click("progressScope", "completed");
   assert.match(renderedText(elements.progressRows), /Partial history .*≥ 1d/);
   assert.match(renderedText(elements.progressDurations), /Measured 0 of 1/);
-  await click("statsRange", "8");
-  assert.equal(calls.at(-1).edges.length, 9);
+  await click("statsRange", "7");
+  assert.equal(calls.at(-1).edges.length, 8);
   assert.equal(calls.at(-1).progress_project, "one");
   progress.first_activity = 0;
   await click("progressScope", "tracked");
