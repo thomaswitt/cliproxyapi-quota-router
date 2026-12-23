@@ -158,9 +158,17 @@ install -m 755 scripts/quota-issues "$HOME/.local/bin/quota-issues"
 
 Schedule the second command with launchd or cron every ten minutes. Use absolute paths to the helper and `gh`, and make sure the scheduled user can run `gh` without a prompt. Repeat `--repo` for additional repositories (up to eight per invocation). For a custom history path, add `--db /absolute/path/to/history.db`.
 
-The helper uses `gh api graphql` only for known issues in the selected repositories. It fetches up to 60 issues per repository per run, in batches of 20. New issues and previously cached titles without a status are eligible immediately. Each result is checked again after 24 hours, including issues GitHub explicitly reports as missing or inaccessible. Temporary failures leave earlier results in place for the next run. A run with no due issues makes no GitHub requests.
+The helper uses `gh api graphql` only for known issues in the selected repositories. New issues and cached titles without a status are eligible immediately. After a successful check, the next check depends on the issue's latest state.
 
-The local `project_issues` table holds the number, title and status of each issue and its direct parent in the same repository, plus the last check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Cached records expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
+| GitHub result | Next check due |
+|---|---|
+| Open | After 60 minutes |
+| Closed | After 48 hours |
+| Missing or inaccessible | After 24 hours |
+
+The helper fetches the direct parent alongside the child, using the child's schedule. A reopened issue returns to hourly checks once the helper sees it open. Each run processes up to 60 due issues per repository in batches of 20, starting with the earliest deadlines. Actual refresh times depend on the schedule and any backlog. Temporary failures preserve the previous result and leave the issue due for retry. A run with no due issues makes no GitHub requests.
+
+The local `project_issues` table holds the number, title and status of each issue and its direct parent in the same repository, plus the last check time. When several tasks share an epic, Projects uses the most recently verified title and status for that parent. Hover over each link to see its own check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Cached records expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
 
 ## Coverage and privacy
 

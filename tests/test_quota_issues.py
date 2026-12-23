@@ -122,8 +122,10 @@ class IssueSyncTest(unittest.TestCase):
     def states(self):
         return self.db.execute("SELECT issue,state,parent_state FROM project_issues ORDER BY issue").fetchall()
 
-    def expire(self):
-        self.db.execute("UPDATE project_issues SET checked_at=checked_at-?", (DAY,))
+    def expire(self, seconds=2 * DAY):
+        # Age both timestamps together to test expiry, not legacy backfill.
+        self.db.execute("UPDATE project_issues SET checked_at=checked_at-?1, state_checked_at=state_checked_at-?1",
+                        (seconds,))
 
     def test_explicit_repos_only_and_verified_active_usage(self):
         self.usage(1)
@@ -145,7 +147,7 @@ class IssueSyncTest(unittest.TestCase):
         self.assertEqual(self.calls()[-1], ["other/project", [2]])
         self.assertEqual(self.issues(), [(1, "Title 1", 0, ""), (2, "Title 2", 0, "")])
 
-    def test_refresh_new_issue_immediately_and_parent_changes_daily(self):
+    def test_refresh_new_issue_immediately_and_parent_with_child(self):
         self.usage(10)
         self.sync({10: {"state": "CLOSED", "parent": parent(5)}})
         self.assertEqual(self.issues(), [(10, "Title 10", 5, "Parent title")])
@@ -165,6 +167,21 @@ class IssueSyncTest(unittest.TestCase):
         self.sync()
         self.assertEqual(self.issues()[0], (10, "Title 10", 0, ""))
         self.assertEqual(self.states()[0], (10, "OPEN", ""))
+
+    def test_refresh_uses_last_known_child_state_and_changes_after_close_or_reopen(self):
+        for issue in range(1, 7):
+            self.usage(issue)
+        self.sync({1: {"parent": parent(10, state="CLOSED")}, 3: {"state": "CLOSED", "parent": parent(11)},
+                   4: {"state": "CLOSED"}, 5: None, 6: {"error": "FORBIDDEN"}})
+        now = int(time.time())
+        ages = [3600, 3540, 2 * DAY, 2 * DAY - 60, DAY, DAY - 60]
+        self.db.executemany("UPDATE project_issues SET checked_at=?1, state_checked_at=?1 WHERE issue=?2",
+                            [(now - age, n) for n, age in enumerate(ages, start=1)])
+        self.sync({1: {"state": "CLOSED"}, 3: {"state": "OPEN"}, 5: None})
+        self.assertCountEqual(self.calls()[-1][1], [1, 3, 5])
+        self.expire(3600)
+        self.sync()
+        self.assertCountEqual(self.calls()[-1][1], [2, 3, 4, 6])
 
     def test_backfills_recent_titles_without_rechecking_complete_issues_or_misses(self):
         for issue in range(1, 5):
@@ -232,6 +249,21 @@ class IssueSyncTest(unittest.TestCase):
         self.assertEqual([len(batch) for _, batch in self.calls()], [20, 20, 20])
         self.sync()
         self.assertEqual(self.calls()[-1], [REPO, [61, 62, 63]])
+
+    def test_batch_limit_prioritizes_earlier_deadline_over_older_check(self):
+        for issue in range(1, 62):
+            self.usage(issue)
+        self.db.execute("UPDATE project_usage_5m SET bucket=?", (int(time.time()) // 300,))
+        self.sync({i: {"state": "CLOSED"} for i in range(1, 61)})
+        self.sync()
+        self.expire()
+        # All 60 closed issues are due now, but #61 has already waited an extra hour.
+        self.db.execute("UPDATE project_issues SET checked_at=?1, state_checked_at=?1 WHERE issue=61",
+                        (int(time.time()) - 7200,))
+        self.sync()
+        self.assertEqual(self.calls()[-3][1][0], 61)
+        self.sync()
+        self.assertEqual(self.calls()[-1], [REPO, [60]])
 
     def test_expired_history_is_not_resurrected_during_network_request(self):
         self.usage(1)

@@ -91,7 +91,7 @@ func TestProjectIssueMetadata(t *testing.T) {
 		return report.Projects.Rows
 	}
 	noMetadata := func(row map[string]any) {
-		for _, name := range []string{"github_title", "github_parent", "github_parent_title", "github_checked_at", "github_state", "github_parent_state"} {
+		for _, name := range []string{"github_title", "github_parent", "github_parent_title", "github_checked_at", "github_state", "github_parent_state", "github_parent_checked_at"} {
 			if _, ok := row[name]; ok {
 				t.Fatalf("unexpected %s in %v", name, row)
 			}
@@ -108,7 +108,7 @@ func TestProjectIssueMetadata(t *testing.T) {
 				t.Fatal("returned an unmeasured state", row)
 			}
 			if row["project_id"] == a.ID && (row["github_title"] != "First" ||
-				row["github_parent_title"] != "Current epic" || row["github_checked_at"] != at) {
+				row["github_parent_title"] != "Current epic" || row["github_checked_at"] != at || row["github_parent_checked_at"] != at) {
 				t.Fatal(row)
 			}
 		}
@@ -137,7 +137,7 @@ func TestProjectIssueMetadata(t *testing.T) {
 		case b.ID:
 			if row["github_title"] != "Second" || row["github_parent"] != int64(0) ||
 				row["github_state"] != nil || row["github_parent_state"] != nil ||
-				row["github_parent_title"] != "" || row["parent"] != int64(1) {
+				row["github_parent_title"] != "" || row["github_parent_checked_at"] != nil || row["parent"] != int64(1) {
 				t.Fatal(row)
 			}
 		default:
@@ -163,6 +163,62 @@ func TestProjectIssueMetadata(t *testing.T) {
 	if usageValue(t, s, "SELECT count(*) FROM sqlite_schema WHERE name='project_issues'") != 0 {
 		t.Fatal("statistics migrated the legacy database")
 	}
+}
+
+func TestProjectParentUsesLatestVerifiedObservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	now := time.Now().UTC().Truncate(5 * time.Minute)
+	at, bucket := now.Unix(), historyBucket(now)
+	project := fmt.Sprintf("%x", sha256.Sum256([]byte("quota-repository:v1\x00github.com/owner/example")))
+	child := func(number int64) projectRegistration {
+		return projectRegistration{ID: project, Name: "example", Owner: "owner", Issue: number, Group: "epic", Parent: 99}
+	}
+	key := usageKey{bucket, "claude", "account", "opus"}
+	earlier := usageKey{bucket - 10, "claude", "account", "sonnet"}
+	seedIssueUsage(t, s, map[projectKey]usageTotals{
+		{key, child(42)}:     {Success: 1, Total: 10},
+		{key, child(43)}:     {Success: 2, Total: 20},
+		{earlier, child(44)}: {Success: 4, Total: 40},
+	})
+	if _, err := s.db.Exec(`INSERT INTO project_issues(project_id,issue,title,parent,parent_title,checked_at,state,parent_state,state_checked_at)
+		VALUES (?1,42,'First',3,'Old epic',?2-500,'CLOSED','OPEN',?2-500),
+			(?1,43,'Second',3,'Renamed epic',?2-400,'OPEN','OPEN',?2-400),
+			(?1,44,'Earlier',3,'Finished epic',?2-300,'OPEN','CLOSED',?2-300),
+			(?1,45,'Legacy',3,'Unverified',?2-200,'OPEN','OPEN',?2-600),
+			(?1,46,'Invalid',3,' ',?2-100,'OPEN','OPEN',?2-100),
+			(?1,47,'Future',3,'Future',?2+500,'OPEN','OPEN',?2+500),
+			('other',48,'Unrelated',3,'Other repository',?2,'OPEN','OPEN',?2)`, project, at); err != nil {
+		t.Fatal(err)
+	}
+	r := testUsageRouter(path, now)
+	r.config.ProjectRegistryDir = t.TempDir()
+	check := func(title, state string, checked int64) {
+		t.Helper()
+		body := fmt.Appendf(nil, `{"edges":[%d,%d],"projects":true,"model":"opus"}`, at, at+300)
+		result, err := r.statistics(body, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows := result.(statisticsReport).Projects.Rows
+		if len(rows) != 2 {
+			t.Fatal("filter changed", rows)
+		}
+		for i, row := range rows {
+			if row["github_parent"] != int64(3) || row["parent"] != int64(99) || row["github_parent_title"] != title ||
+				row["github_parent_state"] != state || row["github_parent_checked_at"] != checked ||
+				row["github_checked_at"] != at-500+int64(i)*100 || row["github_state"] != []string{"CLOSED", "OPEN"}[i] ||
+				row["success"] != int64(i+1) {
+				t.Fatal(row)
+			}
+		}
+	}
+	check("Finished epic", "CLOSED", at-300)
+	if _, err := s.db.Exec(`INSERT INTO project_issues(project_id,issue,title,parent,parent_title,checked_at,state,parent_state,state_checked_at)
+		VALUES (?1,3,'Reopened epic',0,'',?2,'OPEN','',?2)`, project, at); err != nil {
+		t.Fatal(err)
+	}
+	check("Reopened epic", "OPEN", at)
 }
 
 func TestProjectIssueTitles(t *testing.T) {

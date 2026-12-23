@@ -16,7 +16,8 @@ import time
 import unicodedata
 
 DATABASE = Path.home() / ".local/share/cliproxyapi/weekly-quota-router/history.db"
-DAY = 86400
+HOUR = 3600
+DAY = 24 * HOUR
 BATCH = 20
 MAX_BATCHES = 3
 MAX_REPOS = 8
@@ -31,11 +32,22 @@ ACTIVE = """
 # Backfill pre-upgrade titles immediately. Empty titles are cached misses.
 NEEDS_STATE = """(i.title<>'' AND (i.state_checked_at<>i.checked_at
     OR i.state='' OR (i.parent>0 AND i.parent_state='')))"""
+# The parent arrives in the same response. Only the child's state determines
+# when to query it again. Order by due time so the longer TTL cannot claim
+# every batch just because a closed issue has an older check timestamp.
 DUE = f"""
-    SELECT u.issue FROM project_usage_5m u
+    SELECT u.issue, CASE
+        WHEN i.checked_at IS NULL THEN 0
+        WHEN {NEEDS_STATE} THEN i.checked_at
+        WHEN i.state='OPEN' THEN i.checked_at + :open_ttl
+        WHEN i.state='CLOSED' THEN i.checked_at + :closed_ttl
+        ELSE i.checked_at + :miss_ttl
+    END AS due_at
+    FROM project_usage_5m u
     LEFT JOIN project_issues i ON i.project_id=u.project_id AND i.issue=u.issue
-    WHERE {ACTIVE} AND (i.checked_at IS NULL OR i.checked_at<=:cutoff OR {NEEDS_STATE})
-    GROUP BY u.issue ORDER BY coalesce(i.checked_at,0), max(u.bucket) DESC, u.issue
+    WHERE {ACTIVE}
+    GROUP BY u.issue HAVING due_at<=:checked_at
+    ORDER BY due_at, max(u.bucket) DESC, u.issue
     LIMIT :limit
 """
 UPSERT = f"""
@@ -172,7 +184,7 @@ def sync(db, gh, repo):
     identity = hashlib.sha256(b"quota-repository:v1\0github.com/" + repo.encode()).hexdigest()
     params = dict(project_id=identity, owner=owner, name=name, checked_at=now,
                   oldest=(now - 90 * DAY) // 300, latest=now // 300,
-                  cutoff=now - DAY, limit=BATCH * MAX_BATCHES)
+                  open_ttl=HOUR, closed_ttl=2 * DAY, miss_ttl=DAY, limit=BATCH * MAX_BATCHES)
     due = [row[0] for row in db.execute(DUE, params).fetchall()]
     checked = 0
     for start in range(0, len(due), BATCH):

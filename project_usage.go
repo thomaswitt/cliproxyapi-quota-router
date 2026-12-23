@@ -113,8 +113,7 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 				i.parent_title AS github_parent_title, i.checked_at AS github_checked_at`
 			if states {
 				// An older helper can change the parent without refreshing its status.
-				query += `, CASE WHEN i.state_checked_at=i.checked_at THEN i.state END AS github_state,
-					CASE WHEN i.state_checked_at=i.checked_at THEN i.parent_state END AS github_parent_state`
+				query += `, CASE WHEN i.state_checked_at=i.checked_at THEN i.state END AS github_state`
 			}
 			query += ` FROM (` + grouped + `) u LEFT JOIN project_issues i
 				ON i.project_id=u.project_id AND i.issue=u.issue AND i.checked_at BETWEEN 1 AND unixepoch()`
@@ -162,9 +161,6 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 		if !valid || !validIssueState(r["github_state"]) {
 			delete(r, "github_state")
 		}
-		if !valid || r["github_parent"] == int64(0) || !validIssueState(r["github_parent_state"]) {
-			delete(r, "github_parent_state")
-		}
 		r["group"] = r["worker"]
 		delete(r, "name")
 		delete(r, "owner")
@@ -181,6 +177,9 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 			row[c] = value
 		}
 	}
+	if err := p.readParents(ctx, tx, states); err != nil {
+		return err
+	}
 	var keys []string
 	for model, r := range missing {
 		if r["success"].(int64) > 0 || r["failed"].(int64) > 0 {
@@ -194,21 +193,90 @@ func (p *projectReport) read(ctx context.Context, tx *sql.Tx, usage []map[string
 	return nil
 }
 
+// Siblings refresh on different schedules. Keep each child's own relationship
+// but share the latest verified parent observation across all dates and models.
+func (p *projectReport) readParents(ctx context.Context, tx *sql.Tx, states bool) error {
+	type key struct {
+		project string
+		number  int64
+	}
+	wanted := make(map[key][]map[string]any)
+	var projects []any
+	for _, row := range p.Rows {
+		if number, _ := row["github_parent"].(int64); number > 0 {
+			k := key{row["project_id"].(string), number}
+			wanted[k] = append(wanted[k], row)
+			if len(projects) == 0 || projects[len(projects)-1] != k.project {
+				projects = append(projects, k.project)
+			}
+		}
+	}
+	if len(projects) == 0 {
+		return nil
+	}
+	status := "NULL AS state, NULL AS parent_state"
+	if states {
+		status = `CASE WHEN state_checked_at=checked_at THEN state END AS state,
+			CASE WHEN state_checked_at=checked_at THEN parent_state END AS parent_state`
+	}
+	query := `WITH cache AS (
+		SELECT project_id,issue,title,parent,parent_title,checked_at,` + status + `
+		FROM project_issues WHERE project_id IN (?` + strings.Repeat(",?", len(projects)-1) + `)
+			AND typeof(checked_at)='integer' AND checked_at BETWEEN 1 AND unixepoch()
+			AND typeof(issue)='integer' AND issue BETWEEN 1 AND 9007199254740991 AND issue<>parent AND title<>''
+	), observations AS (
+		SELECT project_id,issue AS number,title,state,checked_at,issue FROM cache
+		UNION ALL
+		SELECT project_id,parent,parent_title,parent_state,checked_at,issue FROM cache WHERE typeof(parent)='integer' AND parent>0
+	)
+	SELECT project_id,number,title,state,checked_at FROM observations WHERE typeof(title)='text'
+	ORDER BY coalesce(state IN ('OPEN','CLOSED'),0) DESC, checked_at DESC, issue=number DESC, issue`
+	rows, err := tx.QueryContext(ctx, query, projects...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k key
+		var title string
+		var state any
+		var checked int64
+		if err := rows.Scan(&k.project, &k.number, &title, &state, &checked); err != nil {
+			return err
+		}
+		if len(wanted[k]) == 0 || !validIssueTitle(title) {
+			continue
+		}
+		for _, row := range wanted[k] {
+			row["github_parent_title"], row["github_parent_checked_at"] = title, checked
+			if validIssueState(state) {
+				row["github_parent_state"] = state
+			}
+		}
+		delete(wanted, k)
+		if len(wanted) == 0 {
+			break
+		}
+	}
+	return rows.Err()
+}
+
 func validIssueState(value any) bool {
 	return value == "OPEN" || value == "CLOSED"
 }
 
+func validIssueTitle(s string) bool {
+	return strings.TrimSpace(s) != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 512 &&
+		strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
 func validIssueMetadata(row map[string]any, issue int64) bool {
-	validTitle := func(s string) bool {
-		return strings.TrimSpace(s) != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= 512 &&
-			strings.IndexFunc(s, unicode.IsControl) < 0
-	}
 	title, _ := row["github_title"].(string)
 	parent, hasParent := row["github_parent"].(int64)
 	parentTitle, hasTitle := row["github_parent_title"].(string)
 	_, checked := row["github_checked_at"].(int64)
-	return checked && validTitle(title) && hasParent && hasTitle &&
-		(parent == 0 && parentTitle == "" || parent > 0 && parent <= 1<<53-1 && parent != issue && validTitle(parentTitle))
+	return checked && validIssueTitle(title) && hasParent && hasTitle &&
+		(parent == 0 && parentTitle == "" || parent > 0 && parent <= 1<<53-1 && parent != issue && validIssueTitle(parentTitle))
 }
 
 func projectNames(rows []map[string]any, aliases map[string]string) map[string]string {
