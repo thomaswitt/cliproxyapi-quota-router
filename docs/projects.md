@@ -199,7 +199,9 @@ GitHub's **Epic** issue type identifies epics. For untyped issues, a title start
 
 Elapsed time includes nights and pauses. **Issue completion time** uses completed issues with known starts. It shows the average, median, middle 50%, shortest and longest durations, and the number measured. Select **Usage → GitHub issue** to inspect API cost estimates for the selected period.
 
-**Epic completion time** compares the median and mean across epics with a second mean weighted by completed direct sub-issues. An epic with ten completed tasks has twice the weight of an epic with five. The result is still the duration of a whole epic. Dropped tasks carry no weight. The size table groups epics by the same count and gives each timed epic equal weight within its group.
+**Epic completion time** shows the median and an average weighted by completed direct sub-issues. An epic with ten completed tasks has twice the weight of an epic with five. The result is still the duration of a whole epic. Dropped tasks carry no weight.
+
+The comparison table shows the median for locally tracked issues and for each epic size across the repository. Size counts completed direct sub-issues. Each timed epic counts once within its size group. **Measured** shows how many items contributed to each median. The epic start filter leaves the tracked issue row unchanged.
 
 When a task has no recorded start but could have begun before the first recorded task, **All epics** shows a range. The short end uses the first confirmed task start. The long end uses the earliest possible start based on creation and parent links. A task added later cannot move a confirmed start backwards. Choose **with known starts** to exclude uncertain epics. A blank duration or a minimum marked **≥** stays out of the calculations.
 

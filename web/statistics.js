@@ -562,6 +562,31 @@ const usageReport = (() => {
     return exact ? known : all;
   }
 
+  const epicSizes = [
+    { name: "Small", label: "1–3", max: 3 }, { name: "Medium", label: "4–10", max: 10 },
+    { name: "Large", label: "11–20", max: 20 }, { name: "XL", label: "21+", max: Infinity },
+  ];
+
+  function epicSize(row) {
+    return row.done > 0 ? epicSizes.find(size => row.done <= size.max) : null;
+  }
+
+  function completionBySize(rows, issues) {
+    const measured = (count, total) => count === total ? fmt(count) : fmt(count) + " of " + fmt(total);
+    const tracked = progressDurations(issues);
+    const comparison = [["Tracked issue", measured(tracked.count, issues.length),
+      tracked.count ? durationLabel(tracked.median) : "—"]];
+    for (const size of epicSizes) {
+      const group = rows.filter(r => epicSize(r) === size);
+      const s = epicDurations(group);
+      const title = el("span", size.name + " epic");
+      title.append(el("small", size.label + " sub-issues done"));
+      comparison.push([title, measured(s.count, group.length), epicTime(s.ends.map(t => t.median))]);
+    }
+    byId("epicSizes").hidden = false;
+    summaryTable("epicSizeRows", ["Work", "Measured", "Median time"], comparison, false);
+  }
+
   function epicMetrics(rows) {
     const { count, done, ends } = epicDurations(rows);
     const field = key => epicTime(ends.map(s => s[key]));
@@ -572,28 +597,15 @@ const usageReport = (() => {
       : "Measured " + fmt(count) + " of " + fmt(rows.length);
     metrics("progressDurations", [
       ["Median per epic", field("median"), coverage, "metric-good"],
-      ["Average per epic", field("mean"), "Each epic counts once"],
       ["Average weighted by sub-issues", field("weighted"),
         largest ? "#" + largest.issue + " accounts for " + share + " of the weight" : "No eligible sub-issues", "epicWeighted"],
     ]);
-    const groups = [
-      ["Small", "1–3", 1, 3], ["Medium", "4–10", 4, 10],
-      ["Large", "11–20", 11, 20], ["XL", "21+", 21, Infinity],
-    ];
-    byId("epicSizes").hidden = !rows.some(r => r.done);
-    summaryTable("epicSizeRows", ["Size", "Sub-issues done", "Epics timed", "Average", "Median"],
-      groups.map(([name, label, min, max]) => {
-        const group = rows.filter(r => r.done >= min && r.done <= max);
-        const s = epicDurations(group);
-        return [name, label, fmt(s.count) + " of " + fmt(group.length),
-          epicTime(s.ends.map(t => t.mean)), epicTime(s.ends.map(t => t.median))];
-      }));
     return { count, done, ends, ranges };
   }
 
-  function epicWeight(value, total, color) {
+  function epicWeight(value, total) {
     const meter = el("div", undefined, "projectMeter");
-    if (total && value != null) meter.append(bar([[value, color]], total));
+    if (total && value != null) meter.append(bar([[value, "#c6abed"]], total));
     meter.append(el("span", value != null ? observedShare(value, total) : "—"));
     return meter;
   }
@@ -684,7 +696,7 @@ const usageReport = (() => {
     };
     const max = rows.reduce((v, r) => Math.max(v, r.incomplete ? 0 : elapsedTime(r)), 0);
     const headers = weights
-      ? ["Epic", "First recorded start", "Completed", "Epic duration", "Equal weight", "By sub-issues"]
+      ? ["Epic", "First recorded start", "Completed", "Epic duration", "Size", "Weight by sub-issues"]
       : [epic ? "Epic" : "Issue", epic ? "First task" : "Started", open ? "In progress" : "Completed", "Elapsed time"];
     summaryTable("progressRows", headers, rows.map(r => {
       const title = el("div", undefined, "issuePart");
@@ -708,8 +720,7 @@ const usageReport = (() => {
         const time = el("span", duration, r.incomplete ? "metric-warn" : "");
         if (r.bounds && r.incomplete) time.title = "Earliest possible start · " + stamp(r.earliest_start);
         return [title, r.started_at ? stamp(r.started_at) : "—", stamp(r.completed_at), time,
-          epicWeight(r.bounds && 1, weights.count, "var(--green)"),
-          epicWeight(r.bounds && r.done, weights.done, "#c6abed")];
+          epicSize(r)?.name || "—", epicWeight(r.bounds && r.done, weights.done)];
       }
       let end = r.completed_at ? stamp(r.completed_at) : r.in_progress ? "In progress" : r.open ? "Open" : "—";
       if (open && r.active_issues?.length) {
@@ -765,18 +776,21 @@ const usageReport = (() => {
       ({ rows, mode } = progressIssues(p.issues.filter(included), p.epics.filter(included), tracked));
       [heading, context] = progressModes[mode];
     }
-    const showTimes = mode === "completed" && rows.length > 0;
+    const trackedIssues = scope === "completed" ? p.issues.filter(r => r.tracked && r.completed) : [];
+    const showTimes = mode === "completed" && (rows.length > 0 || trackedIssues.length > 0);
     byId("progressTiming").hidden = !showTimes;
     byId("progressTimingTitle").textContent = epic ? "Epic completion time" : "Issue completion time";
     byId("progressDurations").setAttribute("data-epics", String(epic));
     byId("epicSizes").hidden = byId("epicStarts").hidden = true;
     let weights, note = "";
     if (showTimes && epic) {
-      rows = filterEpicStarts(rows);
+      const hasEpics = rows.length > 0;
+      if (hasEpics) rows = filterEpicStarts(rows);
       weights = epicMetrics(rows);
+      completionBySize(rows, trackedIssues);
       const done = rows.reduce((n, r) => n + r.done, 0);
       context = rows.length ? fmt(done) + (done === 1 ? " completed sub-issue" : " completed sub-issues") :
-        "Choose All epics to include incomplete histories.";
+        hasEpics ? "Choose All epics to include incomplete histories." : "";
       if (weights.ranges) note += "A sub-issue may have started before the first recorded start. ";
       if (weights.count < rows.length) note += fmt(rows.length - weights.count) + " excluded from timing. ";
       if (weights.count > 1) {
@@ -806,7 +820,7 @@ const usageReport = (() => {
     byId(id).replaceChildren(...cells);
   }
 
-  function summaryTable(id, labels, rows) {
+  function summaryTable(id, labels, rows, stack = true) {
     const table = el("table");
     const header = table.createTHead().insertRow();
     header.append(...labels.map(name => el("th", name)));
@@ -821,7 +835,7 @@ const usageReport = (() => {
         tr.append(cell);
       }
     }
-    stackLabels(table, header, body);
+    if (stack) stackLabels(table, header, body);
     byId(id).replaceChildren(table);
   }
 

@@ -1061,7 +1061,10 @@ test("Completed epics show size and timing, preserving known-only selection on d
   const epic = (issue, done, days) => ({ issue, done, dropped: 1, remaining: 0,
     title: "Work " + issue, completed_at: end, started_at: end - days * day, completed: true });
   const partial = { ...epic(1, 21, 60), earliest_start: end - 80 * day, incomplete: true };
-  const progress = { project_id: "one", github_repo: "owner/repo", complete: true, issues: [],
+  const issue = { tracked: true, completed: true, started_at: end - 71040, completed_at: end };
+  const progress = { project_id: "one", github_repo: "owner/repo", complete: true,
+    issues: [issue, { ...issue, started_at: 0 }, { ...issue, tracked: false, started_at: end - day },
+      { ...issue, completed: false, started_at: end - day }],
     epics: [partial, epic(2, 3, 2), epic(3, 4, 4), epic(4, 10, 6), epic(5, 11, 8), epic(6, 20, 10)] };
   const { ui, elements } = setup(async () => ({
     ok: true, json: () => ({ available: true, enabled: true, usage: [],
@@ -1075,23 +1078,35 @@ test("Completed epics show size and timing, preserving known-only selection on d
   await report.refresh();
   assert.equal(elements.progressTimingTitle.textContent, "Epic completion time");
   assert.match(renderedText(elements.progressDurations), /Median per epic 7.0 days 5 exact · 1 range/);
-  assert.match(renderedText(elements.progressDurations), /Average per epic 15.0 – 18.3 days/);
-  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days 16.67% 30.43%/);
-  assert.match(renderedText(elements.epicSizeRows), /Small 1–3 1 of 1 .*Medium 4–10 2 of 2 5.0 days .*Large 11–20 2 of 2 .*XL 21\+ 1 of 1/);
+  assert.doesNotMatch(renderedText(elements.progressDurations), /Average per epic/);
+  assert.match(renderedText(elements.progressDurations), /Average weighted by sub-issues 23.6 – 29.7 days/);
+  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days XL 30.43%/);
+  assert.equal(renderedText(elements.epicSizeRows), "Work Measured Median time Tracked issue 1 of 2 19h 44m " +
+    "Small epic 1–3 sub-issues done 1 2.0 days Medium epic 4–10 sub-issues done 2 5.0 days " +
+    "Large epic 11–20 sub-issues done 2 9.0 days XL epic 21+ sub-issues done 1 60.0 – 80.0 days");
   await click("epicStarts", "known");
-  assert.match(renderedText(elements.progressDurations), /Average per epic 6.0 days/);
-  assert.match(renderedText(elements.progressRows), /20% 41.67%/);
+  assert.match(renderedText(elements.progressDurations), /Average weighted by sub-issues 7.7 days/);
+  assert.match(renderedText(elements.progressRows), /Large 41.67%/);
   assert.doesNotMatch(renderedText(elements.progressRows), /Partial history/);
-  assert.match(renderedText(elements.epicSizeRows), /XL 21\+ 0 of 0 — —/);
+  assert.match(renderedText(elements.epicSizeRows), /XL epic 21\+ sub-issues done 0 —/);
   progress.epics = [partial];
   await click("statsRange", "week");
   assert.equal(elements.epicStarts.hidden, false);
   assert.equal(elements.knownEpics["aria-pressed"], "true");
   assert.equal(elements.progressDurations.hidden, true);
+  assert.match(renderedText(elements.epicSizeRows), /Tracked issue 1 of 2 19h 44m/);
   assert.match(renderedText(elements.progressRows), /No matches/);
   await click("epicStarts", "all");
   assert.equal(elements.progressDurations.hidden, false);
-  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days 100% 100%/);
+  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days XL 100%/);
+  progress.epics = [];
+  progress.issues = [issue];
+  await click("statsRange", "yesterday");
+  assert.equal(elements.progressTiming.hidden, false);
+  assert.equal(elements.progressDurations.hidden, true);
+  assert.equal(elements.epicStarts.hidden, true);
+  assert.match(renderedText(elements.epicSizeRows), /Tracked issue 1 19h 44m/);
+  assert.doesNotMatch(elements.progressContext.textContent, /Choose All epics/);
   await click("progressScope", "open");
   assert.equal(elements.progressTiming.hidden, true);
   assert.equal(elements.epicSizes.hidden, true);

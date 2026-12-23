@@ -279,7 +279,12 @@
                     <button value="known" aria-pressed="false" id="knownEpics">Known starts</button>
                   </div>
                 </div>
-                <div id="progressDurations" class="statsKPI statsChart" aria-live="polite"></div>
+                <div id="timingSummary" class="statsChart" aria-live="polite">
+                  <div id="progressDurations" class="statsKPI"></div>
+                  <section id="epicSizes" aria-label="Typical time by work size" hidden>
+                    <div id="epicSizeRows" class="statsScroll"></div>
+                  </section>
+                </div>
               </div>
               <section class="statsChart">
                 <div class="statsHeading">
@@ -289,13 +294,6 @@
                 <div id="progressGroups" role="group" aria-label="Filter by parent"></div>
                 <div id="progressRows" class="statsScroll"></div>
                 <small id="progressFootnote"></small>
-              </section>
-              <section id="epicSizes" class="statsChart" hidden>
-                <div class="statsHeading">
-                  <h3>Completion time by epic size</h3>
-                  <small>Size counts completed sub-issues</small>
-                </div>
-                <div id="epicSizeRows" class="statsScroll"></div>
               </section>
             </div>
             <div class="statsChart statsKPI" id="projectTotals"></div>

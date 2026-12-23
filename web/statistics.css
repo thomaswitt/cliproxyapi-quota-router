@@ -192,15 +192,33 @@ a.issueLink:hover, a.issueLink:focus-visible { text-decoration: underline; }
 #progressCards strong span { font-size: .73em; white-space: nowrap; letter-spacing: normal; }
 #progressDurations strong { font-size: clamp(16px, 1.7vw, 22px); }
 #progressTiming { margin-top: 20px; }
-#projectsContent #progressDurations { margin-top: 10px; }
-#progressDurations[data-epics=true] { grid-template-columns: 1fr 1.05fr 1.25fr; }
+#projectsContent #timingSummary { margin-top: 10px; }
+#progressDurations { margin: 0; }
+#progressDurations[data-epics=true] { grid-template-columns: 1fr; gap: 14px; align-content: center; }
+#progressDurations[data-epics=true] > div + div { border: 0; padding: 14px 0 0; border-top: 1px solid var(--line); }
 #progressDurations[data-epics=true] strong { font-size: clamp(20px, 2.2vw, 28px); }
 #progressDurations small { display: block; margin-top: 4px; }
 .epicWeighted { color: #c6abed; }
 #progressRows[data-weights=true] .projectMeter { gap: 7px; }
 #progressRows[data-weights=true] .projectMeter span { min-width: 52px; }
-#epicSizeRows { margin-bottom: 0; }
+#epicSizeRows { margin: 0; }
+#epicSizeRows :is(th, td) { padding-block: 7px; }
+#epicSizeRows thead th { padding-top: 0; }
+#epicSizeRows small { display: inline-block; margin-left: 10px; font-weight: 400; }
+#epicSizeRows td { font-variant-numeric: tabular-nums; color: var(--muted); }
+#epicSizeRows td:last-child { color: var(--ink); font-weight: 650; }
 #epicSizeRows tbody tr:last-child > * { border-bottom: 0; }
+@media (min-width: 821px) {
+  #timingSummary { display: flex; gap: 28px; }
+  #progressDurations, #epicSizes { flex: 1; min-width: 0; }
+  #progressDurations[data-epics=true] { flex: 0 0 36%; padding-right: 28px; border-right: 1px solid var(--line); }
+}
+@media (max-width: 960px) {
+  #epicSizeRows small { display: block; margin: 2px 0 0; }
+}
+@media (max-width: 374px) {
+  #epicSizeRows td { white-space: normal; }
+}
 #progressGroups { margin: 14px 0; }
 #progressGroups select { max-width: 100%; font-size: 13px; }
 #progressGroups button {
@@ -227,7 +245,7 @@ a.issueLink:hover, a.issueLink:focus-visible { text-decoration: underline; }
   #progressRows tbody th { width: 43%; }
   #progressRows td:last-child { width: 23%; }
   #progressRows[data-weights=true] tbody th { width: 32%; }
-  #progressRows[data-weights=true] td:nth-last-child(-n+2) { width: 16%; }
+  #progressRows[data-weights=true] td:last-child { width: 20%; }
   #progressRows[data-weights=true] thead th { white-space: normal; }
   #progressRows[data-weights=true] td:nth-child(4) { font-weight: 600; }
 }
@@ -295,8 +313,11 @@ dialog.statsDialog {
   #progressRows .progressLinks { justify-content: flex-start; }
   #projectsContent #progressRows[data-weights=false] td:last-child,
   #projectsContent #progressRows[data-weights=true] td:nth-child(4) { grid-column: 1 / -1; }
-  #progressDurations[data-epics=true] { grid-template-columns: 1fr; gap: 10px; }
-  #progressDurations[data-epics=true] > div + div { border: 0; padding: 10px 0 0; border-top: 1px solid var(--line); }
+  #progressDurations:not([hidden]) + #epicSizes { margin-top: 18px; }
+  #epicSizeRows small { font-size: 11px; }
+  #epicSizeRows :is(th, td) { padding-inline: 3px; }
+  #epicSizeRows thead th { white-space: nowrap; }
+  #epicSizeRows tr > :nth-child(2) { text-align: center; }
   #projectsContent .statsChart { padding: 14px; }
   #projectsContent .statsStack, #projectsContent .statsStack tfoot { display: block; }
   #projectsContent .statsStack :is(tbody, tfoot) tr {
