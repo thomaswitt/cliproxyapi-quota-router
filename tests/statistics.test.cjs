@@ -4,11 +4,11 @@ const path = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-function setup(fetch) {
+function setup(fetch, globals = {}) {
   const elements = {};
   function element() {
     const node = {
-      children: [], style: { setProperty(k, v) { this[k] = v; } },
+      children: [], dataset: {}, style: { setProperty(k, v) { this[k] = v; } },
       classList: { add(name) { node.className = [node.className, name].filter(Boolean).join(" "); } },
       focus() {},
       setAttribute(k, v) { this[k] = v; },
@@ -27,6 +27,7 @@ function setup(fetch) {
   }
   const ui = vm.createContext({
     AbortController, fetch, setTimeout, clearTimeout, setInterval() {}, localStorage: { getItem() {} },
+    ...globals,
     document: { getElementById: id => elements[id] ??= element(), createElement: element },
   });
   for (const file of ["dashboard", "pricing", "statistics"])
@@ -1220,6 +1221,97 @@ test("Projects stays out of the tab order until the plugin reports a configured 
   assert.equal(projects["aria-selected"], "true");
   assert.equal(elements.statisticsPanel["aria-labelledby"], "tab-projects");
   assert.equal(stats.tabIndex, -1);
+});
+
+async function loadView(storage, { enabled = true, removed = false } = {}) {
+  const project = { project_id: "a".repeat(64), project: "Private repository", github_repo: "owner/repo" };
+  const progress = { ...project, complete: true, issues: [], epics: [
+    { issue: 1, title: "Private title", completed: true, started_at: 20, completed_at: 100, done: 2 },
+    { issue: 2, completed: true, started_at: 30, completed_at: 100, done: 3, incomplete: true, earliest_start: 10 },
+  ] };
+  const queries = [], events = {};
+  const { ui, elements } = setup(async (url, options) => {
+    if (url.endsWith("/status")) return { ok: true, json: () => ({ accounts: [], projects_enabled: enabled }) };
+    if (url.endsWith("/credentials")) return { ok: true, json: () => ({ files: [] }) };
+    const body = JSON.parse(options.body);
+    queries.push(body);
+    return { ok: true, json: () => ({
+      enabled: true, available: true, usage: [], quota: [], timing: [], accounts: { A: "claude", B: "codex" },
+      projects: body.projects && { available: true, rows: removed ? [] : [{ ...base, ...project, issue: 1 }],
+        progress_projects: removed ? [] : [project], progress: !removed && body.progress_project ? progress : undefined },
+    }) };
+  }, { sessionStorage: storage, addEventListener(name, handler) { events[name] = handler; } });
+  const tabs = reportTabs(ui, elements);
+  projectDimensions(ui, elements);
+  for (const [id, values] of Object.entries({
+    statsRange: ["today", "30"], statsTabs: ["overview", "routing"], statsMetric: ["total", "cost"],
+    statsGroup: ["model", "day"], progressScope: ["tracked", "completed"],
+  })) {
+    for (const value of values) elements[id].append(Object.assign(ui.document.createElement("button"), { value }));
+  }
+  ui.draw = ui.drawTabs;
+  vm.runInContext('key = "fixture-secret"', ui);
+  await ui.load();
+  await new Promise(resolve => setImmediate(resolve));
+  return { ui, elements, tabs, queries, events };
+}
+
+test("hard reload restores the project, completed epics and filters using fresh data", async () => {
+  const storage = { getItem() { return this.value; }, setItem(k, v) { this.value = v; } };
+  const first = await loadView(storage);
+  first.ui.chooseTab(first.tabs.projects);
+  await new Promise(resolve => setImmediate(resolve));
+  first.elements.projectRows.children[0].children[1].children[0].children[0].children[0].onclick();
+  for (const [id, value] of [["statsRange", "30"], ["projectViews", "progress"], ["progressScope", "completed"], ["epicStarts", "known"]]) {
+    first.elements[id].onclick({ target: { closest: () => ({ value, getAttribute() {} }) } });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  first.events.pagehide();
+  assert.doesNotMatch(storage.value, /fixture-secret|Private repository|Private title|owner\/repo/);
+  const next = await loadView(storage);
+  assert.equal(next.tabs.projects["aria-selected"], "true");
+  assert.equal(next.elements.projectName.textContent, "Private repository");
+  assert.equal(next.elements.progressHeading.textContent, "Completed epics · 1");
+  assert.equal(next.elements.knownEpics["aria-pressed"], "true");
+  assert.equal(next.elements.statsRange.children[1]["aria-pressed"], "true");
+  assert.equal(next.queries.length, 1);
+  assert.equal(next.queries[0].progress_project, "a".repeat(64));
+  assert.equal(next.queries[0].edges.length, 31);
+  const removed = await loadView(storage, { removed: true });
+  assert.equal(removed.elements.projectsBack.hidden, true);
+  assert.equal(removed.queries.at(-1).progress_project, undefined);
+  const disabled = await loadView(storage, { enabled: false });
+  assert.equal(disabled.tabs.all["aria-selected"], "true");
+  assert.equal(disabled.queries.length, 0);
+  next.elements.projectsBack.onclick();
+  next.events.pagehide();
+  assert.equal((await loadView(storage)).elements.projectsBack.hidden, true);
+});
+
+test("restored statistics keep custom dates and exclude a Codex account from Projects", async () => {
+  const today = new Date();
+  const from = new Date(today);
+  from.setDate(today.getDate() - 3);
+  const day = d => [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(n => String(n).padStart(2, "0")).join("-");
+  const stored = { provider: "statistics", report: { section: "routing", range: "custom",
+    from: day(from), through: day(today), metric: "cost", group: "day", filters: { account: "B" }, accountProvider: "codex" } };
+  const page = await loadView({ getItem: () => JSON.stringify(stored) });
+  assert.equal(page.queries[0].edges.length, 5);
+  assert.equal(page.elements.statsTabs.children[1]["aria-pressed"], "true");
+  assert.equal(page.elements.statsMetric.children[1]["aria-pressed"], "true");
+  assert.equal(page.queries[0].account, "B");
+  page.ui.chooseTab(page.tabs.projects);
+  assert.equal(page.queries.at(-1).account, "");
+  stored.report.from = "2001-01-01";
+  stored.report.section = { toString: null };
+  const expired = await loadView({ getItem: () => JSON.stringify(stored) });
+  assert.equal(expired.elements.statsRange.children[0]["aria-pressed"], "true");
+  assert.equal(expired.tabs.stats["aria-selected"], "true");
+  for (const storage of [{ getItem: () => "{" }, { getItem() { throw Error("disabled"); } }]) {
+    const fallback = await loadView(storage);
+    assert.equal(fallback.tabs.all["aria-selected"], "true");
+    assert.doesNotThrow(fallback.events.pagehide);
+  }
 });
 
 test("Projects remembers the selected project and grouping across tabs until the breadcrumb returns to the list", async () => {

@@ -2038,7 +2038,8 @@ function chooseModel(select, routes) {
   const models = [...new Set(routes.flatMap(r => r.account.models || []))].sort();
   const names = models.join("\n");
   if (select.dataset.models !== names) {
-    const previous = select.value;
+    const previous = select.value || select.dataset.savedModel;
+    delete select.dataset.savedModel;
     select.replaceChildren(...models.map(m => {
       const option = el("option", modelLabel(m));
       option.value = m;
@@ -2835,6 +2836,39 @@ async function readDashboard(signal, workweekZone) {
   return { data, accounts: connectionLabels(accounts) };
 }
 
+// A host reload recreates the embedded page with its original URL. Keep the
+// view in this tab, independent of the management console's own fragment.
+const viewKey = plugin + ":view:v1";
+let viewReady = false;
+function rememberView() {
+  if (!viewReady || !key) return;
+  try {
+    sessionStorage.setItem(viewKey, JSON.stringify({
+      provider, timelineHours, order: byId("connectionOrder").value,
+      claude: byId("claudeModel").value || byId("claudeModel").dataset.savedModel,
+      codex: byId("codexModel").value || byId("codexModel").dataset.savedModel,
+      report: usageReport.view(),
+    }));
+  } catch { /* Storage can be disabled for embedded pages. */ }
+}
+globalThis.addEventListener?.("pagehide", rememberView);
+
+function restoreView() {
+  let saved;
+  try {
+    saved = JSON.parse(sessionStorage.getItem(viewKey));
+  } catch { return; }
+  if (!saved || typeof saved !== "object") return;
+  if (saved.provider === "statistics" || (saved.provider === "projects" && snapshot.projects_enabled) ||
+      rows.some(a => a.provider === saved.provider)) provider = saved.provider;
+  if ([5, 24, 168].includes(saved.timelineHours)) timelineHours = saved.timelineHours;
+  if (["route", "active", "reset"].includes(saved.order)) byId("connectionOrder").value = saved.order;
+  for (const name of ["claude", "codex"]) {
+    if (typeof saved[name] === "string") byId(name + "Model").dataset.savedModel = saved[name];
+  }
+  if (saved.report) usageReport.restore(saved.report);
+}
+
 async function load(afterSave = false) {
   if (!key || loading || (writing && !afterSave)) return;
   const read = loading = Symbol();
@@ -2843,11 +2877,15 @@ async function load(afterSave = false) {
     if (read !== loading) return;
     rows = accounts;
     snapshot = data;
+    const initial = !viewReady;
+    if (initial) restoreView();
+    viewReady = true;
     byId("dashboard").hidden = false;
     byId("refresh").hidden = false;
     byId("login").hidden = true;
     if (data.error) notify(data.error);
     draw();
+    if (initial && reportTab()) void usageReport.refresh();
     void updateRoutingAdvice();
   } catch (e) {
     if (read === loading) notify(e.message);
@@ -3025,9 +3063,12 @@ function rememberedLogin() {
     return "";
   }
 }
-key = rememberedLogin();
-if (key) load();
-else byId("login").hidden = false;
-setInterval(() => {
-  if (!document.hidden && !reportTab()) load();
-}, 2000);
+// The first draw can restore a report tab, so wait for all deferred scripts.
+document.addEventListener?.("DOMContentLoaded", () => {
+  key = rememberedLogin();
+  if (key) load();
+  else byId("login").hidden = false;
+  setInterval(() => {
+    if (!document.hidden && !reportTab()) load();
+  }, 2000);
+}, { once: true });

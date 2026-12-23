@@ -42,7 +42,9 @@ Append a [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)
 
 Start or resume Claude Code inside a Git repository and send a request through CLIProxyAPI. Once usage has been written, open **Projects** next to **Statistics** and choose the repository. Existing sessions without a registration need a new hook invocation. Earlier usage cannot be assigned retroactively.
 
-Open a project to see usage by **GitHub issue** when the selected dates and filters include linked issues. Otherwise, usage is grouped by **Worker group** if available, then **Model**. Switching dashboard tabs keeps the current project and grouping until you reload the page. Select **Projects** beside the project name to return to the list.
+Open a project to see usage by **GitHub issue** when the selected dates and filters include linked issues. Otherwise, usage is grouped by **Worker group** if available, then **Model**. Select **Projects** beside the project name to return to the list.
+
+Reloading the dashboard in the same browser tab restores the selected project, view, grouping, filters and date range. Relative dates such as **Today** follow the current day. The browser keeps these choices in tab-scoped session storage, including the project ID and any selected account filter. The plugin reloads the data after authentication. The URL stays unchanged, including when the dashboard is embedded in the management console.
 
 To disable collection, remove the registry setting, reload the plugin and remove only this hook. If you also scheduled `quota-issues`, stop that job to end GitHub checks for previously recorded issues. Previously recorded aggregates remain subject to normal SQLite retention.
 

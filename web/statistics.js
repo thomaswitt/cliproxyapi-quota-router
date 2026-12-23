@@ -424,7 +424,7 @@ const usageReport = (() => {
     const project = provider === "projects" && selectedProject;
     byId("statsTitle").hidden = !!project;
     byId("projectsBack").hidden = byId("projectName").hidden = !project;
-    byId("projectName").textContent = project ? project.name : "";
+    byId("projectName").textContent = project ? project.name || "…" : "";
     byId("statsFilters").hidden = !!project?.progress;
     byId("projectViews").hidden = !project?.synced && !project?.progress;
     for (const button of byId("projectViews").children)
@@ -441,6 +441,12 @@ const usageReport = (() => {
       const source = synced.find(p => p.project_id === project.id);
       project.synced = !!source;
       project.name = rows[0]?.project || source?.project || project.name;
+      // Resolve restored IDs against fresh data. A removed project or sync
+      // should leave a usable list, not an empty project with no name.
+      if (available && projects?.available && !source && !projects.progress && (project.progress || !project.name)) {
+        selectedProject = undefined;
+        return project.progress ? reload() : renderProjects();
+      }
     }
     projectHeading();
     const progress = !!project?.progress;
@@ -2741,5 +2747,56 @@ const usageReport = (() => {
   setInterval(() => {
     if (!document.hidden && !pending && reportTab()) void refresh();
   }, 60000);
-  return { refresh, close, show };
+  function view() {
+    let project;
+    if (selectedProject) {
+      const { id, by, progress, scope, mode, parent, knownStarts } = selectedProject;
+      project = { id, by, progress, scope, mode, parent, knownStarts };
+    }
+    const selection = savedFilters || filters;
+    return {
+      section, metric, group, range, project,
+      filters: selection, accountProvider: choices.accounts[selection.account],
+      ...(range === "custom" && { from: byId("statsFrom").value, through: byId("statsThrough").value }),
+    };
+  }
+
+  function restore(saved) {
+    const buttons = (id, value, fallback) => {
+      const items = [...byId(id).children];
+      const choice = items.some(b => b.value === value) ? value : fallback;
+      for (const b of items) b.setAttribute("aria-pressed", String(b.value === choice));
+      return choice;
+    };
+    const custom = saved.range === "custom" && typeof saved.from === "string" && typeof saved.through === "string" &&
+      statisticsEdges("custom", new Date(), saved.from, saved.through).length > 0;
+    range = buttons("statsRange", saved.range, custom ? "custom" : "today");
+    if (custom) {
+      byId("statsFrom").value = saved.from;
+      byId("statsThrough").value = saved.through;
+    }
+    metric = buttons("statsMetric", saved.metric, "total");
+    group = buttons("statsGroup", saved.group, "model");
+    if (typeof saved.section === "string") show(saved.section);
+    const f = saved.filters;
+    if (["claude", "codex"].includes(f?.provider)) filters.provider = f.provider;
+    if (typeof f?.model === "string" && f.model.length <= 128) filters.model = f.model;
+    if (typeof f?.account === "string" && f.account && f.account.length <= 1024) {
+      filters.account = f.account;
+      // Projects opens before the first statistics response can identify Codex accounts.
+      if (["claude", "codex"].includes(saved.accountProvider))
+        choices.accounts = { [f.account]: saved.accountProvider };
+    }
+    const p = saved.project;
+    if (snapshot.projects_enabled && typeof p?.id === "string" && /^[a-f0-9]{64}$/.test(p.id)) {
+      selectedProject = {
+        id: p.id, progress: p.progress === true, knownStarts: p.knownStarts === true,
+        by: ["issue", "group", "model"].includes(p.by) ? p.by : undefined,
+        scope: ["tracked", "repo", "open", "completed"].includes(p.scope) ? p.scope : "tracked",
+        mode: typeof p.mode === "string" && Object.hasOwn(progressModes, p.mode) ? p.mode : "in_progress",
+        parent: Number.isSafeInteger(p.parent) && p.parent >= 0 ? p.parent : undefined,
+      };
+    }
+  }
+  return { refresh, close, show, view, restore };
 })();
