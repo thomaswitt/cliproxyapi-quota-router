@@ -4,12 +4,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 HELPER = Path(__file__).resolve().parents[1] / "scripts" / "quota-issues"
 REPO = "owner/project"
@@ -100,10 +102,10 @@ class IssueSyncTest(unittest.TestCase):
         self.db.execute("INSERT INTO project_usage_5m VALUES (?,?,?,?,?,?)",
                         ((int(time.time()) - age) // 300, provider, identity, issue, name, owner))
 
-    def sync(self, options=None, repos=(REPO,), path=None, code=0):
+    def sync(self, options=None, repos=(REPO,), path=None, code=0, flags=()):
         self.db.commit()
         (self.root / "options").write_text(json.dumps(options or {}))
-        args = [sys.executable, "-B", HELPER, "--db", path or self.file, "--gh", self.gh]
+        args = [sys.executable, "-B", HELPER, "--db", path or self.file, "--gh", self.gh, *flags]
         for repo in repos:
             args += ["--repo", repo]
         result = subprocess.run(args, cwd=self.root, text=True, capture_output=True, timeout=5,
@@ -288,6 +290,243 @@ class IssueSyncTest(unittest.TestCase):
         self.db.execute("DROP TABLE project_issues")
         self.sync(code=1)
         self.assertEqual(self.calls(), [])
+
+    def test_progress_requires_opt_in_and_matching_project_usage(self):
+        self.usage(1, origin="gitlab.com/" + REPO)
+        self.usage(1, age=91 * DAY)
+        self.sync(flags=["--progress", "--board", "1"])
+        self.sync(flags=["--board", "1"], code=2)
+        self.sync(flags=["--progress", "--board", "-1"], code=2)
+        self.sync(flags=["--progress", "--progress-batches", "0"], code=2)
+        self.assertEqual(self.calls(), [])
+        self.assertIsNone(self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='project_progress'").fetchone())
+
+    def progress(self, responses, board=1, batches=8, pages=16):
+        self.db.commit()
+        fn = runpy.run_path(str(HELPER))["sync_progress"]
+        calls = []
+
+        def fake(gh, repo, fields, declarations="", variables=None):
+            self.assertFalse(self.db.in_transaction)
+            self.assertEqual(repo, REPO)
+            self.assertNotIn("body", fields)
+            calls.append((fields, variables))
+            payload = responses[len(calls)-1]
+            if isinstance(payload, Exception):
+                raise payload
+            if isinstance(payload, tuple):
+                return payload
+            return {"data": {"repository": {"nameWithOwner": repo, **payload}}}, 0
+
+        with patch.dict(fn.__globals__, graphql=fake, SCAN_PAGES=pages):
+            counts = fn(self.db, self.gh, REPO, board, batches)
+        self.assertEqual(len(calls), len(responses))
+        return counts, calls
+
+    def test_progress_uses_history_even_when_there_was_no_local_activity_at_completion(self):
+        self.usage(12)
+        task = detail(12, parent=parent(10), issueType={"name": "Internal"})
+        task["timelineItems"] = connection([
+            event("ProjectV2ItemStatusChangedEvent", 2, status="Ready", project=board(2)),
+            event("ParentIssueAddedEvent", 1, parent=parent(10)),
+            event("ProjectV2ItemStatusChangedEvent", 3, status="In progress", project=board(1)),
+            event("ClosedEvent", 4, stateReason="COMPLETED"),
+        ], after="events")
+        epic = detail(10, issueType={"name": "EPIC"})
+        epic["subIssues"] = {**connection([parent(12)], "more"), "totalCount": 2}
+        counts, calls = self.progress([
+            {"issues": connection([{"number": 12}])},
+            {"issues": connection([{"number": 9}])},
+            {"i12": task, "i9": detail(9)},
+            {"item": {"number": 12, "timelineItems": connection([
+                event("ReopenedEvent", 6), event("ParentIssueAddedEvent", 5, parent=parent(10))
+            ])}},
+            {"i10": epic},
+            {"item": {"number": 10, "subIssues": connection([parent(11)])}},
+            {"i11": detail(11, parent=parent(10), state="CLOSED", stateReason="COMPLETED",
+                           closedAt="2026-01-01T10:00:00Z")},
+        ])
+        self.assertEqual(counts, (4, 0, 0))
+        self.assertIn("states:[OPEN]", calls[0][0])
+        self.assertIn("since", calls[1][1])
+        self.assertIn("PARENT_ISSUE_ADDED_EVENT", calls[2][0])
+        self.assertIn("issueType { name }", calls[2][0])
+        self.assertIn("ClosedEvent { createdAt stateReason }", calls[2][0])
+        self.assertEqual(calls[3][1]["cursor"], "events")
+        self.assertEqual(calls[5][1]["cursor"], "more")
+        self.assertEqual(self.db.execute("SELECT repo,complete,board FROM project_progress_sync").fetchone(),
+                         (REPO, 1, 1))
+        self.assertEqual(self.db.execute("SELECT issue_type FROM project_progress ORDER BY issue").fetchall(),
+                         [("",), ("EPIC",), ("",), ("Internal",)])
+        self.assertEqual(self.db.execute("SELECT issue,parent,reason,children FROM project_progress ORDER BY issue").fetchall(),
+                         [(9, 0, "", 0), (10, 0, "", 2), (11, 10, "COMPLETED", 0), (12, 10, "", 0)])
+        added, history = self.db.execute("SELECT added_at,events FROM project_progress WHERE issue=12").fetchone()
+        self.assertEqual(added, 1767225605)
+        self.assertEqual(json.loads(history), [
+            {"at": 1767225603, "kind": "status", "status": "In progress"},
+            {"at": 1767225604, "kind": "closed", "reason": "COMPLETED"},
+            {"at": 1767225605, "kind": "reparented"},
+            {"at": 1767225606, "kind": "reopened"},
+        ])
+        self.progress([])
+        self.db.execute("UPDATE project_progress_queue SET due_at=due_at-3600")
+        counts, _ = self.progress([{"i12": detail(12), "i9": detail(9), "i10": detail(10)}])
+        self.assertEqual(counts, (3, 0, 0))
+        self.db.execute("UPDATE project_progress_queue SET due_at=due_at-? WHERE issue=11", (2*DAY,))
+        self.progress([{"i11": detail(11)}])
+        self.assertEqual(self.db.execute("SELECT state,closed_at FROM project_progress WHERE issue=11").fetchone(),
+                         ("OPEN", 0))
+
+    def test_progress_resumes_scan_and_detail_queue_across_invocations(self):
+        self.usage(123)
+        events = [event("ProjectV2ItemStatusChangedEvent", 2, status="Started", project=board(2))]
+        items = {f"i{i}": detail(i) for i in range(1, 27)}
+        counts, calls = self.progress([
+            {"issues": connection([{"number": i} for i in range(1, 27)], "next")},
+            {"i123": detail(123, timelineItems=connection(events)), **items}
+        ], batches=1, pages=1)
+        self.assertEqual(counts, (25, 0, 2))
+        self.assertIn("i123:", calls[1][0])
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (0,))
+        counts, calls = self.progress([{"issues": connection([])}, {"issues": connection([])}, items])
+        self.assertEqual(calls[0][1]["cursor"], "next")
+        self.assertIsNone(calls[1][1]["cursor"])
+        self.assertEqual(counts, (2, 0, 0))
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (1,))
+        self.assertEqual(self.db.execute("SELECT events FROM project_progress WHERE issue=123").fetchone(), ("[]",))
+        self.progress([{"i123": detail(123, timelineItems=connection(events)), **items}, items], board=0)
+        self.assertIn("Started", self.db.execute("SELECT events FROM project_progress WHERE issue=123").fetchone()[0])
+
+    def test_progress_does_not_replace_valid_history_on_errors(self):
+        self.usage(3)
+        self.progress([{"issues": connection([])}, {"issues": connection([])}, {"i3": detail(3)}])
+        before = self.db.execute("SELECT * FROM project_progress").fetchall()
+        for bad in ({"i3": detail(3, title="Bad\nvalue")}, {"i3": detail(3, subIssues={"totalCount": 9})},
+                    {"i3": detail(3, repository={"nameWithOwner": "other/repo"})}, OSError("timeout")):
+            self.db.execute("UPDATE project_progress_queue SET due_at=0")
+            counts, _ = self.progress([bad])
+            self.assertEqual(counts[1], 1)
+            self.assertEqual(self.db.execute("SELECT * FROM project_progress").fetchall(), before)
+            self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (0,))
+
+    def test_inaccessible_issue_and_external_children_never_establish_full_coverage(self):
+        self.usage(1)
+        task = detail(1, subIssues={**connection([parent(3, repo="other/private")]), "totalCount": 1})
+        counts, _ = self.progress([
+            {"issues": connection([{"number": 2}])}, {"issues": connection([])}, {"i1": task, "i2": None}
+        ])
+        self.assertEqual(counts, (1, 0, 2))
+        self.assertEqual(self.db.execute("SELECT issue,children FROM project_progress").fetchall(), [(1, 1)])
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (0,))
+        self.progress([])
+        self.db.execute("UPDATE project_progress_queue SET due_at=0")
+        self.progress([{"i1": detail(1), "i2": detail(2)}])
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (1,))
+
+    def test_explicit_misses_remove_stale_titles_and_retain_retry_deadlines(self):
+        for n in range(1, 6):
+            self.usage(n)
+        self.sync({5: {"parent": parent(1)}})
+        self.progress([{"issues": connection([])}, {"issues": connection([])},
+                       {f"i{i}": detail(i) for i in range(1, 6)}])
+        self.db.execute("UPDATE project_progress_queue SET due_at=0 WHERE issue<5")
+        errors = [{"type": kind, "path": ["repository", f"i{n}"]}
+                  for n, kind in [(1, "NOT_FOUND"), (2, "FORBIDDEN"), (4, "INTERNAL")]]
+        node = {"nameWithOwner": REPO, "i1": None, "i2": None, "i3": None, "i4": None}
+        now = int(time.time())
+        counts, _ = self.progress([({"data": {"repository": node}, "errors": errors}, 1)])
+        self.assertEqual(counts, (0, 1, 4))
+        self.assertEqual(self.db.execute("SELECT issue FROM project_progress ORDER BY issue").fetchall(), [(4,), (5,)])
+        self.assertEqual(self.issues(), [(1, "", 0, ""), (2, "", 0, ""), (3, "", 0, ""),
+                                         (4, "Title 4", 0, ""), (5, "Title 5", 0, "")])
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (0,))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM project_progress_queue WHERE pending=1 AND due_at>=?",
+                                         (now + DAY,)).fetchone(), (3,))
+
+    def test_parent_moves_store_timestamps_without_previous_repository_identity(self):
+        self.usage(3)
+        events = [event("ParentIssueAddedEvent", 1, parent=parent(7, repo="other/private")),
+                  event("ParentIssueRemovedEvent", 3),
+                  event("ParentIssueAddedEvent", 3, parent=parent(10)),
+                  event("ParentIssueRemovedEvent", 6)]
+        self.progress([{"issues": connection([])}, {"issues": connection([])},
+                       {"i3": detail(3, timelineItems=connection(events))}])
+        parent_id, added, raw = self.db.execute("SELECT parent,added_at,events FROM project_progress").fetchone()
+        self.assertEqual((parent_id, added), (0, 0))
+        self.assertEqual(json.loads(raw), [{"at": 1767225603, "kind": "reparented"},
+                                           {"at": 1767225606, "kind": "reparented"}])
+
+    def test_progress_discovery_does_not_override_open_or_closed_refresh_deadlines(self):
+        self.usage(3)
+        closed = detail(3, state="CLOSED", stateReason="COMPLETED", closedAt="2026-01-02T00:00:00Z")
+        recent = {"issues": connection([{"number": 3}, {"number": 4}])}
+        self.progress([{"issues": connection([])}, recent, {"i3": closed, "i4": detail(4)}])
+        self.db.execute("UPDATE project_progress_sync SET scan_started=scan_started-3600")
+        self.db.execute("UPDATE project_progress_queue SET due_at=due_at-3600")
+        count, calls = self.progress([recent, {"i4": detail(4)}])
+        self.assertEqual(count, (1, 0, 0))
+        self.assertIn("since", calls[0][1])
+        self.assertNotIn("i3:", calls[1][0])
+        self.db.execute("UPDATE project_progress_queue SET due_at=due_at-? WHERE issue=3", (2*DAY - 3600,))
+        self.progress([{"i3": closed}])
+
+    def test_partial_refresh_does_not_report_past_due_issues_as_current(self):
+        self.usage(1)
+        items = {f"i{i}": detail(i) for i in range(1, 27)}
+        self.progress([{"issues": connection([{"number": n} for n in range(1, 27)])},
+                       {"issues": connection([])}, items, items])
+        self.db.execute("UPDATE project_progress_queue SET due_at=due_at-3600")
+        counts, _ = self.progress([items], batches=1)
+        self.assertEqual(counts, (25, 0, 1))
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (0,))
+        self.progress([items])
+        self.assertEqual(self.db.execute("SELECT complete FROM project_progress_sync").fetchone(), (1,))
+
+    def test_board_switch_hides_old_status_while_preserving_other_events(self):
+        self.usage(3)
+        events = [event("ProjectV2ItemStatusChangedEvent", 2, status="In progress", project=board(1)),
+                  event("ClosedEvent", 3), event("ReopenedEvent", 4)]
+        self.progress([{"issues": connection([])}, {"issues": connection([])},
+                       {"i3": detail(3, timelineItems=connection(events))}])
+        self.progress([OSError("interrupted")], board=2)
+        self.assertEqual(self.db.execute("SELECT complete,board FROM project_progress_sync").fetchone(), (0, 2))
+        values = json.loads(self.db.execute("SELECT events FROM project_progress").fetchone()[0])
+        self.assertEqual([x["kind"] for x in values], ["closed", "reopened"])
+
+    def test_same_number_under_different_board_owners_never_mixes_statuses(self):
+        self.usage(3)
+        history = [
+            event("ProjectV2ItemStatusChangedEvent", 2, status="In progress", project=board(1, "OWNER")),
+            event("ProjectV2ItemStatusChangedEvent", 3, status="Waiting", project=board(1, "external")),
+            event("ClosedEvent", 4, stateReason="NOT_PLANNED"),
+        ]
+        detail_page = {"i3": detail(3, timelineItems=connection(history))}
+        _, calls = self.progress([{"issues": connection([])}, {"issues": connection([])}, detail_page])
+        self.assertIn("Organization { login }", calls[2][0])
+        self.assertIn("User { login }", calls[2][0])
+        values = json.loads(self.db.execute("SELECT events FROM project_progress").fetchone()[0])
+        self.assertEqual([x.get("status", x.get("reason")) for x in values], ["In progress", "NOT_PLANNED"])
+        self.progress([detail_page], board=0)
+        values = json.loads(self.db.execute("SELECT events FROM project_progress").fetchone()[0])
+        self.assertEqual(values, [{"kind": "closed", "reason": "NOT_PLANNED", "at": 1767225604}])
+
+
+def board(num, owner="owner"):
+    return {"number": num, "owner": {"login": owner}}
+
+
+def connection(nodes, after=None):
+    return {"nodes": nodes, "pageInfo": {"hasNextPage": bool(after), "endCursor": after}}
+
+
+def event(kind, seconds, **fields):
+    return {"__typename": kind, "createdAt": f"2026-01-01T00:00:{seconds:02d}Z", **fields}
+
+
+def detail(issue, **fields):
+    return {**parent(issue), "parent": None, "createdAt": "2026-01-01T00:00:00Z", "closedAt": None,
+            "stateReason": None, "timelineItems": connection([]), "subIssues": {**connection([]), "totalCount": 0},
+            **fields}
 
 
 if __name__ == "__main__":

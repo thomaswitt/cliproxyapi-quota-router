@@ -73,9 +73,11 @@ func saveProjectTotals(tx *sql.Tx, totals map[projectKey]usageTotals) error {
 }
 
 type projectReport struct {
-	Available   bool             `json:"available"`
-	FirstBucket int64            `json:"first_bucket,omitempty"`
-	Rows        []map[string]any `json:"rows"`
+	Available        bool              `json:"available"`
+	FirstBucket      int64             `json:"first_bucket,omitempty"`
+	Rows             []map[string]any  `json:"rows"`
+	ProgressProjects []progressProject `json:"progress_projects,omitempty"`
+	Progress         *progressReport   `json:"progress,omitempty"`
 }
 
 func newProjectReport(cfg settings) *projectReport {

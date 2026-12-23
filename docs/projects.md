@@ -158,7 +158,7 @@ install -m 755 scripts/quota-issues "$HOME/.local/bin/quota-issues"
 
 Schedule the second command with launchd or cron every ten minutes. Use absolute paths to the helper and `gh`, and make sure the scheduled user can run `gh` without a prompt. Repeat `--repo` for additional repositories (up to eight per invocation). For a custom history path, add `--db /absolute/path/to/history.db`.
 
-The helper uses `gh api graphql` only for known issues in the selected repositories. New issues and cached titles without a status are eligible immediately. After a successful check, the next check depends on the issue's latest state.
+By default the helper uses `gh api graphql` only for known issues in the selected repositories. New issues and cached titles without a status are eligible immediately. After a successful check, the next check depends on the issue's latest state.
 
 | GitHub result | Next check due |
 |---|---|
@@ -169,6 +169,47 @@ The helper uses `gh api graphql` only for known issues in the selected repositor
 The helper fetches the direct parent alongside the child, using the child's schedule. A reopened issue returns to hourly checks once the helper sees it open. Each run processes up to 60 due issues per repository in batches of 20, starting with the earliest deadlines. Actual refresh times depend on the schedule and any backlog. Temporary failures preserve the previous result and leave the issue due for retry. A run with no due issues makes no GitHub requests.
 
 The local `project_issues` table holds the number, title and status of each issue and its direct parent in the same repository, plus the last check time. When several tasks share an epic, Projects uses the most recently verified title and status for that parent. Hover over each link to see its own check time. Management users can see these titles, including private ones. Issue bodies, comments and credentials are excluded. Stopping the schedule stops updates. Cached records expire with the last usage record for the issue. Without a cached result the dashboard still shows the numbers supplied by the launcher.
+
+## Project progress
+
+To see issue and epic timelines, install the current helper as above. Sign in to GitHub CLI with read access to the repository and its project board. Add `--progress` to the scheduled command. Select the repository owner's board with `--board` and the number from the board URL. For example, for project 1 run
+
+```sh
+"$HOME/.local/bin/quota-issues" --repo owner/repo --progress --board 1 --gh "$(command -v gh)"
+```
+
+**Everyone with dashboard management access** can see titles, issue relationships, status changes and dates for the whole selected repository, including private issues unrelated to local sessions. The helper uses GitHub read queries only. It never requests issue bodies, comments or conversations. The proxy reads the cache locally.
+
+Choose one board per repository. Changing `--board` replaces its cached timeline. Without a board number, the helper skips status changes for issues with activity on multiple boards to avoid mixing their histories.
+
+The project must have recorded local usage in the last 90 days. The first sync discovers open issues and issues updated in the last 90 days, then follows parent and child links in the same repository. It reads earlier events for these issues so a filter such as **Yesterday** can still show a start from last month. By default a run checks up to eight batches of 25 issue histories per repository. Large repositories take several runs. Increase `--progress-batches` to process more due issues per run, up to 200 batches. The dashboard identifies partial results during the import. New issues are discovered hourly. Open and closed issues follow the refresh intervals above.
+
+Choose **Projects → your repository → Progress**. The dates follow the browser's local calendar. The view combines all models and accounts.
+
+| View | What it shows |
+|---|---|
+| Tracked work | Issues linked to retained local usage. **Worked on** counts issues with at least one successful local request during the selected period. |
+| Repository | GitHub activity across the repository, including issues without local requests. |
+| Open epics | Unfinished epics at the end of the period, with their direct task counts and active task links. |
+| Completed epics | Epics completed during the period after their remaining tasks closed. |
+
+**Started** counts the first move to **In progress**. **In progress** shows issues still in that state at the end of the period. **Completed** requires GitHub's completed close reason. Reopening an issue puts it back into the open work until it closes again. Dropped tasks and duplicates are separate. A missing board history leaves the start unknown. Issue creation and first observed usage are not substitutes.
+
+GitHub's **Epic** issue type identifies epics. For untyped issues, a title starting with `EPIC:` or a top-level issue with children also qualifies. Epic timing starts with the first task in progress while it belongs to the epic and ends when the epic and its last task have closed. Counts show direct children. Nested tasks can delay completion. The dashboard warns when later changes to parent links could affect historical totals.
+
+Elapsed time includes nights and pauses. The duration summary uses completed work with known starts. It shows the average, median, middle 50%, shortest and longest durations, and the number measured. A minimum duration marked **≥** is excluded. Select **Usage → GitHub issue** to inspect API cost estimates for the selected period.
+
+Removing `--progress` from the schedule stops refreshes. The progress cache persists separately from the 90-day usage data and remains visible until removed. To remove it for a repository, stop its scheduled sync, back up the database, and run these statements on the private history database with the correct lowercase repository name.
+
+```sql
+BEGIN;
+DELETE FROM project_progress WHERE project_id IN
+  (SELECT project_id FROM project_progress_sync WHERE repo = 'owner/repo');
+DELETE FROM project_progress_queue WHERE project_id IN
+  (SELECT project_id FROM project_progress_sync WHERE repo = 'owner/repo');
+DELETE FROM project_progress_sync WHERE repo = 'owner/repo';
+COMMIT;
+```
 
 ## Coverage and privacy
 

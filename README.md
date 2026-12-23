@@ -66,6 +66,8 @@ Keep SQLite history enabled, [install the bundled SessionStart hook](docs/projec
 
 [Worker groups and issue numbers](docs/projects.md#other-launchers) require extra metadata from a compatible launcher. To show [GitHub titles, open or closed status and parent issues](docs/projects.md#github-titles-and-parent-issues), schedule the optional `quota-issues` helper for selected repositories. When upgrading, start the updated plugin once before replacing the helper. Leave the registry unset to keep the standard dashboard.
 
+For **Projects → Progress**, add `--progress --board 1` to the helper command, replacing `1` with your GitHub project number. This opts into storing repository-wide issue titles and history, including work outside your local sessions. Check [setup and visibility](docs/projects.md#project-progress) before enabling it.
+
 ## Optional worker review
 
 For registered workers, [install the review hooks and set `worker_review_dir`](docs/projects.md#pause-a-worker-after-a-claude-refusal) to stop follow-up requests after a confirmed Claude reasoning refusal. Run `quota-review list` to see current holds. **Statistics → Routing** and individual projects show past declines, including attempts before a hold took effect. Regular quota retries keep their existing settings.

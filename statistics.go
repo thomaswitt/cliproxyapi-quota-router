@@ -19,11 +19,12 @@ import (
 var errStatisticsRange = errors.New("invalid statistics range")
 
 type statisticsQuery struct {
-	Projects bool    `json:"projects"`
-	Edges    []int64 `json:"edges"`
-	Provider string  `json:"provider"`
-	Account  string  `json:"account"`
-	Model    string  `json:"model"`
+	Projects        bool    `json:"projects"`
+	ProgressProject string  `json:"progress_project,omitempty"`
+	Edges           []int64 `json:"edges"`
+	Provider        string  `json:"provider"`
+	Account         string  `json:"account"`
+	Model           string  `json:"model"`
 }
 
 // The browser supplies local calendar boundaries, including any clock changes.
@@ -33,6 +34,10 @@ func (request *statisticsQuery) parse(body []byte, now time.Time) error {
 	d.DisallowUnknownFields()
 	if len(body) > 4096 || d.Decode(request) != nil || d.Decode(new(any)) != io.EOF ||
 		len(request.Provider) > 64 || len(request.Account) > 1024 || len(request.Model) > 128 {
+		return errStatisticsRange
+	}
+	if request.ProgressProject != "" && (!request.Projects || !projectID.MatchString(request.ProgressProject) ||
+		request.Account != "" || request.Model != "" || (request.Provider != "" && request.Provider != "claude")) {
 		return errStatisticsRange
 	}
 	const span = storeRetention + 3*time.Hour
@@ -508,6 +513,11 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	defer tx.Rollback()
 	report.Available = true
+	if report.Projects != nil {
+		if err := report.Projects.readProgress(ctx, tx, q, cfg.ProjectAliases, now); err != nil {
+			return nil, err
+		}
+	}
 	if report.Projects == nil {
 		report.Quota, err = statisticsRows(ctx, tx, labels, statisticsQuotaSQL, edges, true, "weekly")
 		if err != nil {

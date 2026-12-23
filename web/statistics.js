@@ -214,6 +214,21 @@ function planEquivalents(samples, plans = []) {
   });
 }
 
+// Duration spans the full task, even when its start precedes the selected dates.
+function progressDurations(rows) {
+  const times = rows.filter(r => !r.incomplete && r.started_at > 0 && r.completed_at >= r.started_at)
+    .map(r => r.completed_at - r.started_at).sort((a, b) => a - b);
+  if (!times.length) return { count: 0 };
+  function percentile(p) {
+    const index = p * (times.length - 1), left = Math.floor(index);
+    return times[left] + (times[Math.ceil(index)] - times[left]) * (index - left);
+  }
+  return {
+    count: times.length, mean: times.reduce((a, b) => a + b, 0) / times.length,
+    min: times[0], q1: percentile(.25), median: percentile(.5), q3: percentile(.75), max: times.at(-1),
+  };
+}
+
 const usageReport = (() => {
   const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
   const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -385,6 +400,10 @@ const usageReport = (() => {
     byId("statsTitle").hidden = !!project;
     byId("projectsBack").hidden = byId("projectName").hidden = !project;
     byId("projectName").textContent = project ? project.name : "";
+    byId("statsFilters").hidden = !!project?.progress;
+    byId("projectViews").hidden = !project?.synced && !project?.progress;
+    for (const button of byId("projectViews").children)
+      button.setAttribute("aria-pressed", String(button.value === (project?.progress ? "progress" : "usage")));
   }
 
   function renderProjects() {
@@ -392,7 +411,37 @@ const usageReport = (() => {
     const all = projects?.rows || [];
     const project = selectedProject;
     const rows = project ? all.filter(row => row.project_id === project.id) : all;
-    const sum = project ? usageTotals(rows) : report.sum;
+    const synced = projects?.progress_projects || [];
+    if (project) {
+      const source = synced.find(p => p.project_id === project.id);
+      project.synced = !!source;
+      project.name = rows[0]?.project || source?.project || project.name;
+    }
+    projectHeading();
+    const progress = !!project?.progress;
+    byId("projectProgress").hidden = !progress;
+    byId("projectTotals").hidden = byId("projectUsage").hidden = progress || !rows.length;
+    // Keep synced repositories reachable for dates without any local usage.
+    const others = project ? [] : synced.filter(p => !rows.some(r => r.project_id === p.project_id));
+    const links = byId("progressProjects");
+    links.hidden = !others.length;
+    links.replaceChildren();
+    if (others.length) {
+      links.append(el("small", "Progress without usage in this selection"));
+      for (const p of others) {
+        const button = el("button", p.project, "projectLink");
+        button.onclick = () => {
+          selectedProject = { id: p.project_id, name: p.project, progress: true };
+          reload();
+          byId("projectsBack").focus();
+        };
+        links.append(button);
+      }
+    }
+    byId("projectsContent").hidden = !available || !(progress || rows.length || others.length);
+    refusalSummary("project", project && !progress && available && rows.length
+      ? report.refusals?.filter(row => row.project_id === project.id) : []);
+    if (progress) return renderProgress();
     const info = [];
     if (!enabled) info.push("SQLite history is paused.");
     if (run_dropped) info.push("Some usage reports were dropped. Totals may be incomplete.");
@@ -412,12 +461,8 @@ const usageReport = (() => {
       }
     }
     notice(info.join(" "));
-    if (project && rows[0]?.project) project.name = rows[0].project;
-    projectHeading();
-    byId("projectsContent").hidden = !available || !rows.length;
-    refusalSummary("project", project && available && rows.length
-      ? report.refusals?.filter(row => row.project_id === project.id) : []);
     if (!rows.length || !available) return;
+    const sum = project ? usageTotals(rows) : report.sum;
     const groups = byId("projectGroup");
     const dimensions = project
       ? ["issue", "group", "model"].filter(field => field === "model" || rows.some(r => r[field]))
@@ -440,6 +485,195 @@ const usageReport = (() => {
     const since = project && projects.first_bucket > report.edges[0] ? " · Project data since " + stamp(projects.first_bucket) : "";
     byId("projectPricing").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) +
       " attempts priced at API rates" + (sum.priced < sum.attempts ? " · * Partial estimates" : "") + since;
+  }
+
+  const progressModes = {
+    in_progress: ["In progress", "On the board at the end of the period"],
+    worked: ["Worked on", "Successful local requests during the period"],
+    started: ["Started", "First moved to In progress during the period"],
+    completed: ["Completed", "Completed on GitHub during the period"],
+  };
+
+  function durationLabel(seconds, minimum = false) {
+    if (seconds < 86400) return elapsed(minimum ? Math.floor(seconds / 60) * 60 : seconds);
+    const hours = minimum ? Math.floor(seconds / 3600) : Math.round(seconds / 3600);
+    return Math.floor(hours / 24) + "d" + (hours % 24 ? " " + hours % 24 + "h" : "");
+  }
+
+  function durationMetrics(rows) {
+    const s = progressDurations(rows);
+    const span = (a, b) => durationLabel(a) + " – " + durationLabel(b);
+    const coverage = fmt(s.count) + " of " + fmt(rows.length);
+    metrics("progressDurations", [
+      [s.count && s.count < rows.length ? "Average · " + coverage : "Average", s.count ? durationLabel(s.mean) : "—"],
+      ["Median", s.count ? durationLabel(s.median) : "—", "", "metric-good"],
+      ["Middle 50%", s.count > 1 ? span(s.q1, s.q3) : "—"],
+      ["Measured", coverage],
+    ]);
+    return s.count > 1 ? "Measured range · " + span(s.min, s.max) + ". " : "";
+  }
+
+  function progressIssues(issues, epics, tracked) {
+    const cards = byId("progressCards");
+    const mode = !tracked && selectedProject.mode === "worked" ? "in_progress" : selectedProject.mode || "in_progress";
+    const buttons = [];
+    for (const [key, [label]] of Object.entries(progressModes)) {
+      if (!tracked && key === "worked") continue;
+      const subset = issues.filter(r => r[key]);
+      const tasks = subset.filter(r => r.parent).length;
+      const epicCount = epics.filter(r => tracked && key === "in_progress" ? r.tracked_in_progress : r[key]).length;
+      const button = el("button");
+      button.setAttribute("aria-pressed", String(key === mode));
+      const counts = el("strong", fmt(subset.length) + (subset.length === 1 ? " issue " : " issues "));
+      counts.append(el("span", "· " + fmt(epicCount) + (epicCount === 1 ? " epic" : " epics")));
+      button.append(el("span", label), counts, el("small", fmt(tasks) + (tasks === 1 ? " sub-issue" : " sub-issues") +
+        " · " + fmt(subset.length - tasks) + " standalone"));
+      const index = buttons.length;
+      button.onclick = () => {
+        selectedProject.mode = key;
+        selectedProject.parent = undefined;
+        renderProgress();
+        cards.children[index].focus();
+      };
+      buttons.push(button);
+    }
+    cards.replaceChildren(...buttons);
+    let rows = issues.filter(r => r[mode]);
+    const groups = byId("progressGroups");
+    const parents = groupRows(rows, r => r.parent || 0);
+    if (!parents.has(selectedProject.parent)) selectedProject.parent = undefined;
+    groups.replaceChildren();
+    groups.hidden = parents.size < 2;
+    if (!groups.hidden) {
+      const options = [[undefined, "All", rows.length]];
+      for (const [id, children] of parents) {
+        const title = children[0].parent_title?.replace(/^epic:\s*/i, "");
+        options.push([id, id ? "#" + id + (title ? " " + title : "") : "Standalone", children.length]);
+      }
+      if (options.length > 9) {
+        const select = el("select");
+        select.setAttribute("aria-label", "Filter by parent");
+        for (const [id, name, n] of options) {
+          const option = el("option", name + " (" + fmt(n) + ")");
+          option.selected = selectedProject.parent === id;
+          select.append(option);
+        }
+        select.onchange = () => {
+          selectedProject.parent = options[select.selectedIndex][0];
+          renderProgress();
+          groups.children[0].focus();
+        };
+        groups.append(select);
+      } else {
+        for (const [index, [id, name, n]] of options.entries()) {
+          const button = el("button");
+          button.title = name;
+          button.setAttribute("aria-pressed", String(selectedProject.parent === id));
+          button.append(el("span", name), el("b", fmt(n)));
+          button.onclick = () => {
+            selectedProject.parent = id;
+            renderProgress();
+            groups.children[index].focus();
+          };
+          groups.append(button);
+        }
+      }
+    }
+    if (selectedProject.parent !== undefined) rows = parents.get(selectedProject.parent);
+    rows.sort((a, b) => mode === "completed" ? b.completed_at - a.completed_at :
+      mode === "started" ? b.started_at - a.started_at : (a.parent || Infinity) - (b.parent || Infinity) || a.issue - b.issue);
+    return { rows, mode };
+  }
+
+  function progressTable(p, rows, epic, open) {
+    if (!rows.length) return byId("progressRows").replaceChildren(el("small", "No matches for this period."));
+    const link = (n, name) => {
+      const node = issueLink(p.github_repo, n);
+      if (name) node.title = name;
+      return node;
+    };
+    const elapsedTime = r => {
+      const end = r.completed_at || (r.open && p.as_of);
+      return r.started_at > 0 && end >= r.started_at ? end - r.started_at : null;
+    };
+    const max = rows.reduce((v, r) => Math.max(v, r.incomplete ? 0 : elapsedTime(r)), 0);
+    const headers = [epic ? "Epic" : "Issue", epic ? "First task" : "Started",
+      open ? "In progress" : "Completed", "Elapsed time"];
+    summaryTable("progressRows", headers, rows.map(r => {
+      const title = el("div", undefined, "issuePart");
+      if (!epic && r.parent) title.append(link(r.parent, r.parent_title), el("span", " › ", "issueNext"));
+      title.append(link(r.issue, r.title));
+      if (r.title) {
+        const caption = el("small", r.title);
+        caption.title = r.title;
+        title.append(caption);
+      }
+      if (epic) title.append(el("small", fmt(r.done) + " done · " + fmt(r.remaining) + " open · " +
+        fmt(r.dropped) + " dropped" + (r.incomplete ? " · Partial history" : ""), r.incomplete ? "metric-warn" : ""));
+      let end = r.completed_at ? stamp(r.completed_at) : r.in_progress ? "In progress" : r.open ? "Open" : "—";
+      if (open && r.active_issues?.length) {
+        end = el("span", undefined, "progressLinks");
+        for (const number of r.active_issues) end.append(link(number));
+      } else if (open) end = "—";
+      else if (!epic && !r.open && r.reason !== "COMPLETED")
+        end = ({ NOT_PLANNED: "Not planned", DUPLICATE: "Duplicate" })[r.reason] || "Closed";
+      const meter = el("div", undefined, "projectMeter");
+      const seconds = elapsedTime(r);
+      if (seconds != null && !r.incomplete)
+        meter.append(bar([[seconds, r.completed_at ? "var(--green)" : "#c6abed"]], max));
+      meter.append(el("span", seconds == null ? "—" : (r.incomplete ? "≥ " : "") + durationLabel(seconds, r.incomplete),
+        r.incomplete ? "metric-warn" : ""));
+      return [title, r.started_at ? stamp(r.started_at) : "—", end, meter];
+    }));
+  }
+
+  function renderProgress() {
+    const p = report.projects?.progress;
+    if (!report.available || !p || p.project_id !== selectedProject.id) {
+      byId("projectsContent").hidden = true;
+      return notice("Progress unavailable. Check the GitHub sync for this project.");
+    }
+    const { scope = "tracked" } = selectedProject;
+    const tracked = scope === "tracked", open = scope === "open", epic = open || scope === "completed";
+    const info = [];
+    if (!p.complete) info.push("GitHub sync in progress. Counts are partial.");
+    else if (p.partial) info.push("Partial GitHub history. Some activity may be missing.");
+    if (p.since > report.edges[0]) info.push("GitHub coverage since " + stamp(p.since) + ".");
+    if (epic && p.unverified_epics) info.push("Unverified epic completions excluded · " + fmt(p.unverified_epics));
+    if (p.parent_changes) info.push("Some tasks moved after this period. Historical epic totals may be incomplete.");
+    if (tracked && !p.first_activity) info.push("No issues linked to local usage. Select Repository to see GitHub activity.");
+    else if (tracked && p.first_activity > report.edges[0]) info.push("Local activity since " + stamp(p.first_activity) + ".");
+    if (tracked && report.run_dropped) info.push("Some local usage is missing.");
+    if (tracked && !report.enabled) info.push("Local usage recording paused.");
+    notice(info.join(" "));
+    byId("progressChecked").textContent = p.checked_at ? "GitHub checked " + stamp(p.checked_at) : "Awaiting GitHub sync";
+    for (const b of byId("progressScope").children) b.setAttribute("aria-pressed", String(scope === b.value));
+    byId("progressCards").hidden = epic;
+    byId("progressGroups").hidden = epic;
+    let rows, mode, heading, context;
+    if (epic) {
+      mode = scope;
+      rows = p.epics.filter(r => r[scope]).sort((a, b) => open ?
+        Number(b.in_progress) - Number(a.in_progress) || a.issue - b.issue : b.completed_at - a.completed_at);
+      heading = open ? "Open epics" : "Completed epics";
+      context = open ? fmt(rows.filter(r => r.in_progress).length) + " in progress at period end"
+        : "Epic and all its tasks closed · Dropped tasks shown separately";
+    } else {
+      const included = r => !tracked || r.tracked;
+      ({ rows, mode } = progressIssues(p.issues.filter(included), p.epics.filter(included), tracked));
+      [heading, context] = progressModes[mode];
+    }
+    byId("progressHeading").textContent = heading + " · " + fmt(rows.length);
+    byId("progressContext").textContent = context;
+    const showTimes = mode === "completed" && rows.length > 0;
+    byId("progressDurations").hidden = !showTimes;
+    let note = showTimes ? durationMetrics(rows) : "";
+    if (scope === "repo" && (p.dropped || p.unresolved))
+      note += fmt(p.dropped) + " dropped · " + fmt(p.unresolved) + " unknown close reasons excluded. ";
+    note += epic ? "Elapsed since the first task started. ≥ marks a minimum." :
+      "Elapsed since the first move to In progress, including pauses.";
+    byId("progressFootnote").textContent = note;
+    progressTable(p, rows, epic, open);
   }
 
   function metrics(id, entries) {
@@ -2161,7 +2395,8 @@ const usageReport = (() => {
     if (leaving && savedFilters) {
       Object.assign(filters, savedFilters);
       savedFilters = undefined;
-      byId("projectRows").replaceChildren();
+      for (const id of ["projectRows", "progressProjects", "progressRows", "progressGroups"])
+        byId(id).replaceChildren();
       byId("projectName").textContent = "";
     }
     byId("statisticsPanel").removeAttribute("aria-busy");
@@ -2213,10 +2448,12 @@ const usageReport = (() => {
     if (!report) notice("Loading statistics…");
     const timeout = setTimeout(() => read.abort(), 15000);
     try {
+      const query = projects && selectedProject?.progress
+        ? { provider: "claude", progress_project: selectedProject.id } : filters;
       const res = await request(api + "/statistics", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ edges, ...filters, ...(projects && { projects: true }) }),
+        body: JSON.stringify({ edges, ...query, ...(projects && { projects: true }) }),
         signal: read.signal,
       });
       const data = await res.json();
@@ -2336,6 +2573,17 @@ const usageReport = (() => {
     group = value;
     if (report) breakdown();
   });
+  select("projectViews", value => {
+    if (!selectedProject) return;
+    selectedProject.progress = value === "progress";
+    reload();
+  });
+  select("progressScope", value => {
+    if (!selectedProject?.progress) return;
+    selectedProject.scope = value;
+    selectedProject.parent = undefined;
+    if (report) renderProgress();
+  });
   byId("projectGroup").onclick = event => {
     const button = event.target.closest("button");
     if (!selectedProject || !button) return;
@@ -2344,8 +2592,10 @@ const usageReport = (() => {
     if (report) renderProjects();
   };
   byId("projectsBack").onclick = () => {
+    const fromProgress = selectedProject?.progress;
     selectedProject = undefined;
-    if (report) renderProjects();
+    if (fromProgress) reload();
+    else if (report) renderProjects();
     else projectHeading();
     byId("tab-projects").focus();
   };

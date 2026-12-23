@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Refresh issue titles, states and direct parents for explicitly selected GitHub projects."""
+"""Refresh GitHub issue metadata and optional repository progress for selected projects."""
 
 import argparse
 from contextlib import closing
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -21,6 +22,8 @@ DAY = 24 * HOUR
 BATCH = 20
 MAX_BATCHES = 3
 MAX_REPOS = 8
+PROGRESS_BATCH = 25
+SCAN_PAGES = 16
 PART = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,99}")
 
 # Recheck attribution after the network round trip in case history expired.
@@ -77,26 +80,30 @@ def open_history(path):
     return sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=1)
 
 
-def query(gh, repo, issues):
+def graphql(gh, repo, fields, declarations="", variables=None):
     owner, name = repo.split("/")
-    fields = "number title state repository { nameWithOwner }"
-    aliases = "\n".join(
-        f"i{n}: issue(number: {n}) {{ {fields} parent {{ {fields} }} }}" for n in issues
-    )
     request = {
-        "query": "query($owner:String!,$name:String!){repository(owner:$owner,name:$name)"
-                 "{nameWithOwner\n" + aliases + "}}",
-        "variables": {"owner": owner, "name": name},
+        "query": "query($owner:String!,$name:String!" + declarations + "){repository(owner:$owner,name:$name)"
+                 "{nameWithOwner\n" + fields + "}}",
+        "variables": {"owner": owner, "name": name, **(variables or {})},
     }
     result = subprocess.run(
         [gh, "api", "graphql", "--hostname", "github.com", "--input", "-"],
         input=json.dumps(request).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=10, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
+        timeout=20, env={**os.environ, "GH_PROMPT_DISABLED": "1"},
     )
-    return parse_response(json.loads(result.stdout), result.returncode, repo, issues)
+    return json.loads(result.stdout), result.returncode
 
 
-def parse_response(payload, returncode, repo, issues):
+def query(gh, repo, issues):
+    fields = "number title state repository { nameWithOwner }"
+    aliases = "\n".join(
+        f"i{n}: issue(number: {n}) {{ {fields} parent {{ {fields} }} }}" for n in issues
+    )
+    return parse_response(*graphql(gh, repo, aliases), repo, issues)
+
+
+def repository_result(payload, returncode, repo, issues=()):
     errors = payload.get("errors", []) if isinstance(payload, dict) else None
     if not isinstance(errors, list) or (returncode and not errors):
         raise ValueError("No usable response")
@@ -118,8 +125,14 @@ def parse_response(payload, returncode, repo, issues):
     node = data.get("repository") if isinstance(data, dict) else None
     if repo_name(node) != repo:
         raise ValueError("Unexpected repository")
+    return node, failed, missing
+
+
+def parse_response(payload, returncode, repo, issues):
+    node, failed, missing = repository_result(payload, returncode, repo, issues)
     rows = []
-    for alias, number in requested.items():
+    for number in issues:
+        alias = f"i{number}"
         if alias in failed or alias not in node:
             continue
         # A nullable issue field can also be null without a GraphQL error.
@@ -176,15 +189,19 @@ def metadata(node, repo, issue):
     return row
 
 
-def sync(db, gh, repo):
+def parameters(repo):
     now = int(time.time())
     owner, name = repo.split("/")
     # Match projectGitHubRepo, including the host. A local checkout or a
     # different remote can have the same owner and repository name.
     identity = hashlib.sha256(b"quota-repository:v1\0github.com/" + repo.encode()).hexdigest()
-    params = dict(project_id=identity, owner=owner, name=name, checked_at=now,
-                  oldest=(now - 90 * DAY) // 300, latest=now // 300,
-                  open_ttl=HOUR, closed_ttl=2 * DAY, miss_ttl=DAY, limit=BATCH * MAX_BATCHES)
+    return dict(project_id=identity, owner=owner, name=name, checked_at=now,
+                oldest=(now - 90 * DAY) // 300, latest=now // 300,
+                open_ttl=HOUR, closed_ttl=2 * DAY, miss_ttl=DAY, limit=BATCH * MAX_BATCHES)
+
+
+def sync(db, gh, repo):
+    params = parameters(repo)
     due = [row[0] for row in db.execute(DUE, params).fetchall()]
     checked = 0
     for start in range(0, len(due), BATCH):
@@ -198,15 +215,358 @@ def sync(db, gh, repo):
     return checked, len(due) - checked
 
 
+# The optional repository report has its own durable cache. Usage retention
+# expires project_issues, but must not erase a task's original start date.
+PROGRESS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS project_progress (
+    project_id TEXT NOT NULL, issue INTEGER NOT NULL, title TEXT NOT NULL,
+    issue_type TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL, reason TEXT NOT NULL, created_at INTEGER NOT NULL,
+    closed_at INTEGER NOT NULL, parent INTEGER NOT NULL, added_at INTEGER NOT NULL,
+    children INTEGER NOT NULL, events TEXT NOT NULL, checked_at INTEGER NOT NULL,
+    PRIMARY KEY(project_id,issue)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS project_progress_sync (
+    project_id TEXT PRIMARY KEY, repo TEXT NOT NULL, since INTEGER NOT NULL,
+    checked_at INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0,
+    board INTEGER NOT NULL, stage TEXT NOT NULL DEFAULT 'open', cursor TEXT,
+    scan_from INTEGER NOT NULL, scan_started INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS project_progress_queue (
+    project_id TEXT NOT NULL, issue INTEGER NOT NULL, due_at INTEGER NOT NULL,
+    pending INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(project_id,issue)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS progress_due ON project_progress_queue(project_id,due_at,issue);
+"""
+SAVE_PROGRESS = """
+INSERT INTO project_progress(project_id,issue,title,issue_type,state,reason,created_at,closed_at,
+    parent,added_at,children,events,checked_at)
+VALUES(:project_id,:issue,:title,:issue_type,:state,:reason,:created_at,:closed_at,
+    :parent,:added_at,:children,:events,:checked_at)
+ON CONFLICT(project_id,issue) DO UPDATE SET
+    title=excluded.title,issue_type=excluded.issue_type,state=excluded.state,reason=excluded.reason,
+    created_at=excluded.created_at,closed_at=excluded.closed_at,parent=excluded.parent,
+    added_at=excluded.added_at,children=excluded.children,events=excluded.events,
+    checked_at=excluded.checked_at
+WHERE excluded.checked_at>=project_progress.checked_at
+"""
+CHILDREN = """subIssues(first:100) {
+    totalCount pageInfo { hasNextPage endCursor }
+    nodes { number repository { nameWithOwner } }
+}"""
+TIMELINE = """timelineItems(first:50,itemTypes:[
+    PROJECT_V2_ITEM_STATUS_CHANGED_EVENT,CLOSED_EVENT,REOPENED_EVENT,
+    PARENT_ISSUE_ADDED_EVENT,PARENT_ISSUE_REMOVED_EVENT
+]) {
+    pageInfo { hasNextPage endCursor }
+    nodes {
+        __typename
+        ... on ProjectV2ItemStatusChangedEvent {
+            createdAt status
+            project { number owner { ... on Organization { login } ... on User { login } } }
+        }
+        ... on ClosedEvent { createdAt stateReason }
+        ... on ReopenedEvent { createdAt }
+        ... on ParentIssueAddedEvent { createdAt parent { number repository { nameWithOwner } } }
+        ... on ParentIssueRemovedEvent { createdAt }
+    }
+}"""
+DETAIL = """number title state stateReason createdAt closedAt issueType { name } repository { nameWithOwner }
+    parent { number title state repository { nameWithOwner } }
+""" + CHILDREN + TIMELINE
+
+
+def number(value):
+    if type(value) is not int or not 0 < value <= 2147483647:
+        raise ValueError("Invalid issue number")
+    return value
+
+
+def timestamp(value):
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise ValueError("Invalid GitHub date")
+    return int(datetime.fromisoformat(value[:-1] + "+00:00").timestamp())
+
+
+def next_cursor(connection):
+    info = connection["pageInfo"]
+    if info["hasNextPage"] is False:
+        return None
+    if info["hasNextPage"] is not True or not isinstance(info["endCursor"], str) or not info["endCursor"]:
+        raise ValueError("Invalid pagination")
+    return info["endCursor"]
+
+
+def enqueue(db, project, ids, priority):
+    db.executemany("""INSERT INTO project_progress_queue(project_id,issue,due_at) VALUES (?,?,?)
+        ON CONFLICT(project_id,issue) DO UPDATE SET due_at=excluded.due_at
+        WHERE due_at<=0 AND due_at>excluded.due_at""", [(project, i, priority) for i in ids])
+
+
+def discover(db, gh, repo, project, now):
+    # A GitHub cursor and a fixed lower bound survive interrupted backfills.
+    # After the first pass discover new issues hourly with a small overlap.
+    stage, cursor, since, started = db.execute("""SELECT stage,cursor,scan_from,scan_started
+        FROM project_progress_sync WHERE project_id=?""", (project,)).fetchone()
+    if not stage:
+        if now < started + HOUR:
+            return False
+        stage, since, started = "recent", started - 300, now
+    for _ in range(SCAN_PAGES):
+        args, variables = ",$cursor:String", {"cursor": cursor}
+        selection = "states:[OPEN]"
+        if stage == "recent":
+            args += ",$since:DateTime!"
+            variables["since"] = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            selection = "filterBy:{since:$since}"
+        fields = ("issues(first:100,after:$cursor,orderBy:{field:CREATED_AT,direction:DESC}," + selection +
+                  ") {pageInfo {hasNextPage endCursor} nodes {number}}")
+        result = graphql(gh, repo, fields, args, variables)
+        issues = repository_result(*result, repo)[0]["issues"]
+        ids = [number(item["number"]) for item in issues["nodes"]]
+        after = next_cursor(issues)
+        if after and after == cursor:
+            raise ValueError("Repeated issue page")
+        if not after:
+            stage = "recent" if stage == "open" else ""
+        with db:
+            enqueue(db, project, ids, 0)
+            db.execute("""UPDATE project_progress_sync SET stage=?,cursor=?,scan_from=?,scan_started=?
+                WHERE project_id=?""", (stage, after, since, started, project))
+        cursor = after
+        if not stage:
+            break
+    return True
+
+
+def nodes(gh, repo, issue, item, key, selection):
+    connection = item[key]
+    seen = set()
+    while True:
+        if not isinstance(connection["nodes"], list):
+            raise ValueError("Invalid connection")
+        yield from connection["nodes"]
+        cursor = next_cursor(connection)
+        if not cursor:
+            break
+        if cursor in seen or len(seen) >= 100:
+            raise ValueError("Invalid issue pagination")
+        seen.add(cursor)
+        fields = "item:issue(number:$issue) {number " + selection.replace("first:", "after:$cursor,first:") + "}"
+        response = graphql(gh, repo, fields, ",$issue:Int!,$cursor:String!", {"issue": issue, "cursor": cursor})
+        more = repository_result(*response, repo)[0]["item"]
+        if number(more["number"]) != issue:
+            raise ValueError("Unexpected issue")
+        connection = more[key]
+
+
+def progress_details(gh, repo, issue, node, board):
+    row = metadata(node, repo, issue)
+    events, added, related = [], 0, set()
+    boards = set()
+    associations = []
+    parent = row["parent"]
+    external = node["parent"] is not None and not parent
+    if parent:
+        related.add(parent)
+    for event in nodes(gh, repo, issue, node, "timelineItems", TIMELINE):
+        kind = event["__typename"]
+        at = timestamp(event["createdAt"])
+        if kind == "ParentIssueAddedEvent":
+            associations.append((at, False))
+            p = event["parent"]
+            if parent and p and p["number"] == parent and repo_name(p["repository"]) == repo:
+                added = max(added, at)
+        elif kind == "ParentIssueRemovedEvent":
+            associations.append((at, True))
+        elif kind == "ProjectV2ItemStatusChangedEvent":
+            project = event["project"] or {}
+            login = (project.get("owner") or {}).get("login")
+            source = (login.lower(), number(project["number"])) if login else None
+            boards.add(source)
+            if not source or board and source != (repo.split("/")[0], board):
+                continue
+            status = event["status"]
+            if not isinstance(status, str) or len(status) > 512:
+                raise ValueError("Invalid status")
+            events.append(dict(at=at, kind="status", status=status))
+        elif kind == "ClosedEvent":
+            # The issue's current stateReason is not the reason for an
+            # earlier closure when the issue has since reopened.
+            reason = event.get("stateReason")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("Invalid close reason")
+            events.append(dict(at=at, kind="closed", reason=reason or ""))
+        elif kind == "ReopenedEvent":
+            events.append(dict(at=at, kind="reopened"))
+        else:
+            raise ValueError("Unknown event")
+    # The current parent alone cannot reconstruct an earlier hierarchy.
+    # Mark removals and subsequent additions without retaining former parents.
+    moves = {at for index, (at, removed) in enumerate(sorted(associations)) if index or removed}
+    events.extend(dict(at=at, kind="reparented") for at in moves)
+    # Project numbers are scoped to their owner. Without an explicit board
+    # we cannot safely replay independent workflows as one status history.
+    if not board and len(boards) > 1:
+        events = [event for event in events if event["kind"] != "status"]
+    children = node["subIssues"]["totalCount"]
+    seen = set()
+    for child in nodes(gh, repo, issue, node, "subIssues", CHILDREN):
+        origin = repo_name(child["repository"])
+        n = number(child["number"])
+        seen.add((origin, n))
+        if origin == repo:
+            related.add(n)
+        else:
+            external = True
+    # Keep totalCount even for cross-repository children. A partial set of
+    # local children cannot prove that the entire epic is complete.
+    if type(children) is not int or children != len(seen) or issue in related:
+        raise ValueError("Incomplete issue hierarchy")
+    reason = node["stateReason"]
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("Invalid state reason")
+    issue_type = node["issueType"]["name"] if node.get("issueType") is not None else ""
+    if not isinstance(issue_type, str) or len(issue_type) > 512:
+        raise ValueError("Invalid issue type")
+    closed = timestamp(node["closedAt"]) if node["closedAt"] is not None else 0
+    created = timestamp(node["createdAt"])
+    if (row["state"] == "CLOSED") != bool(closed) or (closed and closed < created):
+        raise ValueError("Invalid closing date")
+    events.sort(key=lambda e: e["at"])
+    row.update(issue_type=issue_type, reason=reason or "", created_at=created, closed_at=closed, children=children,
+               added_at=added, events=json.dumps(events, separators=(",", ":")))
+    return row, related, external
+
+
+PROGRESS_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, subprocess.SubprocessError)
+
+
+def refresh_progress(db, gh, repo, params, board, ids):
+    project, now = params["project_id"], params["checked_at"]
+    fields = "\n".join(f"i{n}: issue(number: {n}) {{ {DETAIL} }}" for n in ids)
+    node, failed, missing = repository_result(*graphql(gh, repo, fields), repo, ids)
+    rows, deadlines, related, unavailable = [], [], set(), []
+    errors = 0
+    for issue in ids:
+        alias = f"i{issue}"
+        if alias in missing or (alias not in failed and alias in node and node[alias] is None):
+            deadlines.append((now + DAY, 1, project, issue))
+            unavailable.append((project, issue, now))
+            continue
+        try:
+            if alias in failed:
+                raise ValueError("GitHub issue failed")
+            row, family, external = progress_details(gh, repo, issue, node[alias], board)
+            rows.append({**params, **row})
+            related.update(family)
+            ttl = HOUR if row["state"] == "OPEN" else 2 * DAY
+            deadlines.append((now + ttl, int(external), project, issue))
+        except PROGRESS_ERRORS:
+            # Retry a malformed or partial result later without starving the
+            # rest of the queue or replacing the last good record.
+            errors += 1
+            deadlines.append((now + 600, 1, project, issue))
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM project_progress_sync WHERE project_id=? AND board=?",
+                          (project, board)).fetchone():
+            raise ValueError("Board changed during refresh")
+        db.executemany(SAVE_PROGRESS, rows)
+        # A confirmed loss of access invalidates both displays immediately.
+        # Network failures and field-level errors never reach these statements.
+        if unavailable:
+            db.executemany("""DELETE FROM project_progress
+                WHERE project_id=? AND issue=? AND checked_at<=?""", unavailable)
+            db.executemany("""UPDATE project_issues SET title='',state='',checked_at=?3,state_checked_at=?3,
+                    parent=0,parent_title='',parent_state=''
+                WHERE project_id=?1 AND issue=?2 AND checked_at<=?3""", unavailable)
+            db.executemany("""UPDATE project_issues SET parent=0,parent_title='',parent_state=''
+                WHERE project_id=? AND parent=? AND checked_at<=?""", unavailable)
+        db.executemany("""UPDATE project_progress_queue SET due_at=?,pending=?
+            WHERE project_id=? AND issue=?""", deadlines)
+        enqueue(db, project, related, -1)
+    return len(rows), errors
+
+
+def sync_progress(db, gh, repo, board, batches):
+    params = parameters(repo)
+    project, now = params["project_id"], params["checked_at"]
+    if not db.execute("""SELECT 1 FROM project_usage_5m u WHERE u.project_id=:project_id
+            AND u.owner=:owner AND u.name=:name AND u.provider='claude'
+            AND u.bucket BETWEEN :oldest AND :latest LIMIT 1""", params).fetchone():
+        return 0, 0, 0
+    db.executescript(PROGRESS_SCHEMA)
+    since = now - 90 * DAY
+    with db:
+        db.execute("""INSERT OR IGNORE INTO project_progress_sync
+            (project_id,repo,since,board,scan_from,scan_started) VALUES (?,?,?,?,?,?)""",
+                   (project, repo, since, board, since, now))
+        if db.execute("""UPDATE project_progress_sync SET board=?,complete=0,checked_at=0
+                WHERE project_id=? AND board<>?""", (board, project, board)).rowcount:
+            # Keep issue and closure history but never show status transitions
+            # from the previous board during a multi-run refresh.
+            db.execute("""UPDATE project_progress SET events=(
+                    SELECT json_group_array(json(value)) FROM json_each(events)
+                    WHERE json_extract(value,'$.kind')<>'status')
+                WHERE project_id=?""", (project,))
+            db.execute("UPDATE project_progress_queue SET due_at=0,pending=1 WHERE project_id=?", (project,))
+        # Linked work comes first. New local issue numbers need not wait for
+        # the next repository-wide discovery pass.
+        linked = db.execute(f"SELECT DISTINCT u.issue FROM project_usage_5m u WHERE {ACTIVE}", params)
+        enqueue(db, project, [r[0] for r in linked], -2)
+    checked = failed = 0
+    requested = False
+    try:
+        requested = discover(db, gh, repo, project, now)
+    except PROGRESS_ERRORS:
+        failed += 1
+    for _ in range(batches):
+        ids = [r[0] for r in db.execute("""SELECT issue FROM project_progress_queue
+            WHERE project_id=? AND due_at<=? ORDER BY due_at,issue DESC LIMIT ?""",
+            (project, now, PROGRESS_BATCH))]
+        if not ids:
+            break
+        requested = True
+        try:
+            count, errors = refresh_progress(db, gh, repo, params, board, ids)
+            checked += count
+            failed += errors
+        except PROGRESS_ERRORS:
+            failed += 1
+            break
+    # A full initial scan can still leave stale issues when a later refresh
+    # exhausts its batch budget. Do not mark the repository current until
+    # those deadlines have been served, too.
+    pending = db.execute("""SELECT count(*) FROM project_progress_queue
+        WHERE project_id=? AND (pending=1 OR due_at<=?)""", (project, now)).fetchone()[0]
+    if requested or failed:
+        with db:
+            db.execute("""UPDATE project_progress_sync SET
+                checked_at=CASE WHEN ?=0 THEN ? ELSE checked_at END,
+                complete=stage='' AND ?=0 WHERE project_id=? AND board=?""",
+                (failed, now, pending + failed, project, board))
+    return checked, failed, pending
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, action="append", type=repository, metavar="OWNER/REPO")
     parser.add_argument("--db", type=Path, default=DATABASE)
     parser.add_argument("--gh", default="gh", help="Path to GitHub CLI")
+    parser.add_argument("--progress", action="store_true", help="Cache repository-wide issue progress in SQLite")
+    parser.add_argument("--board", type=int, help="Use this GitHub project number under the repository owner")
+    parser.add_argument("--progress-batches", type=int, help="25-issue detail batches per repository (default 8)")
     args = parser.parse_args()
     repos = list(dict.fromkeys(args.repo))
     if len(repos) > MAX_REPOS:
         parser.error(f"at most {MAX_REPOS} repositories per run")
+    if not args.progress and (args.board is not None or args.progress_batches is not None):
+        parser.error("--board and --progress-batches require --progress")
+    if args.board is not None and not 0 < args.board <= 2147483647:
+        parser.error("--board must be a positive project number")
+    if args.progress_batches is not None and not 1 <= args.progress_batches <= 200:
+        parser.error("--progress-batches must be between 1 and 200")
     checked = failed = 0
     try:
         with closing(open_history(args.db)) as db:
@@ -214,6 +574,10 @@ def main():
                 ok, errors = sync(db, args.gh, repo)
                 checked += ok
                 failed += errors
+                if args.progress:
+                    count, errors, pending = sync_progress(db, args.gh, repo, args.board or 0, args.progress_batches or 8)
+                    print(f"{repo} progress: {count} refreshed, {pending} pending, {errors} errors.")
+                    failed += errors
     except (OSError, sqlite3.Error, ValueError):
         sys.exit("Cannot use private router history. Check permissions and plugin version.")
     print(f"Checked {checked} issues. Failed or skipped {failed}.")

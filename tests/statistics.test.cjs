@@ -240,7 +240,7 @@ test("hourly and daily slots follow local days across both clock changes", () =>
     assert.equal(ui.statisticsEdges("today", march).length, 24);
     assert.equal(ui.statisticsEdges("today", october).length, 26);
     assert.deepEqual(ui.statisticsEdges("yesterday", new Date(2026, 2, 30)), ui.statisticsEdges("today", march));
-    for (const days of [7, 30, 90]) {
+    for (const days of [7, 8, 30, 90]) {
       const edges = ui.statisticsEdges(String(days), october);
       assert.equal(edges.length, days + 1);
       assert.equal(edges.at(-1) - edges[0], days * 86400 + 3600);
@@ -1019,6 +1019,106 @@ function projectDimensions(ui, elements) {
     return button;
   });
 }
+
+test("Progress uses interpolated quartiles across complete, timed closures only", () => {
+  const { ui } = setup();
+  const rows = [0, 100, 200, 300, 500].map(seconds => ({ started_at: 20, completed_at: 20 + seconds }));
+  rows.push({ started_at: 0, completed_at: 50 }, { started_at: 90, completed_at: 10 },
+    { started_at: 5, completed_at: 90000, incomplete: true }, { started_at: 1 });
+  assert.deepEqual({ ...ui.progressDurations(rows) }, {
+    count: 5, min: 0, max: 500, mean: 220, median: 200, q1: 100, q3: 300,
+  });
+  assert.equal(ui.progressDurations(rows.slice(1, 5)).q1, 175);
+  assert.equal(ui.progressDurations(rows.slice(1, 5)).median, 250);
+  assert.equal(ui.progressDurations(rows.slice(5)).count, 0);
+});
+
+test("Progress loads outside local usage, separates tracked and repo dates, and restores usage filters", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const repo = { project_id: "one", project: "example", github_repo: "owner/example" };
+  const finished = { completed: true, reason: "COMPLETED", completed_at: now - 60, started_at: now - 90060 };
+  const progress = {
+    ...repo, complete: true, partial: false, as_of: now, checked_at: now - 60, first_activity: now - 30,
+    dropped: 2, unresolved: 1,
+    issues: [
+      { issue: 1, title: "<b>Feature</b>", parent: 8, parent_title: "Epic", tracked: true, ...finished },
+      { issue: 2, title: "Not tracked", ...finished, started_at: 0 },
+      { issue: 3, title: "Tracked", open: true, tracked: true, in_progress: true, started_at: now - 600 },
+    ],
+    epics: [
+      { issue: 8, title: "Epic", tracked: true, ...finished, done: 1, remaining: 0, dropped: 1, incomplete: true },
+      { issue: 9, title: "Open", open: true, done: 3, remaining: 2, dropped: 0, active_issues: [31, 32],
+        tracked: true, in_progress: true, tracked_in_progress: false },
+    ],
+  };
+  const calls = [];
+  const { ui, elements } = setup(async (_, options) => {
+    const body = JSON.parse(options.body);
+    calls.push(body);
+    const projects = { available: true, rows: [], progress_projects: [repo] };
+    if (body.progress_project) projects.progress = progress;
+    return { ok: true, json: () => ({ available: true, enabled: true, usage: [], projects }) };
+  });
+  const report = vm.runInContext('key = "fixture"; provider = "projects"; usageReport', ui);
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const click = async (control, value) => {
+    const btn = { value, getAttribute() {} };
+    elements[control].onclick({ target: { closest: () => btn } });
+    await settle();
+  };
+  projectDimensions(ui, elements);
+  await report.refresh();
+  elements.statsAccount.onchange({ target: { value: "private" } });
+  await settle();
+  assert.equal(elements.projectsContent.hidden, false);
+  assert.equal(elements.projectUsage.hidden, true);
+  elements.progressProjects.children[1].onclick();
+  await settle();
+  assert.equal(calls.at(-1).progress_project, "one");
+  assert.equal(calls.at(-1).account, undefined);
+  assert.equal(elements.statsFilters.hidden, true);
+  assert.equal(elements.projectViews.hidden, false);
+  assert.match(elements.statsNotice.textContent, /Local activity since/);
+  assert.match(renderedText(elements.progressRows), /#3 Tracked .*In progress 10m/);
+  assert.equal(elements.progressCards.children.length, 4);
+  assert.match(renderedText(elements.progressCards.children[0]), /0 epics/);
+  elements.progressCards.children[3].onclick();
+  assert.match(renderedText(elements.progressRows), /#8 .*#1 <b>Feature<\/b> .*1d/);
+  assert.doesNotMatch(renderedText(elements.progressRows), /Not tracked/);
+  assert.match(renderedText(elements.progressDurations), /Median 1d .*Measured 1 of 1/);
+  const links = elements.progressRows.children[0].children[1].children[0].children[0].children[0].children;
+  assert.equal(links[0].href, "https://github.com/owner/example/issues/8");
+  assert.equal(links[2].href, "https://github.com/owner/example/issues/1");
+  await click("progressScope", "repo");
+  assert.equal(elements.progressCards.children.length, 3);
+  assert.match(renderedText(elements.progressCards.children[0]), /1 epic/);
+  assert.match(renderedText(elements.progressRows), /Not tracked/);
+  assert.match(renderedText(elements.progressDurations), /Average · 1 of 2 1d .*Measured 1 of 2/);
+  assert.match(elements.progressFootnote.textContent, /2 dropped · 1 unknown/);
+  elements.progressGroups.children[1].onclick();
+  assert.doesNotMatch(renderedText(elements.progressRows), /Not tracked/);
+  assert.match(renderedText(elements.progressDurations), /Measured 1 of 1/);
+  await click("progressScope", "open");
+  assert.match(renderedText(elements.progressRows), /3 done · 2 open · 0 dropped .*#31 #32/);
+  await click("progressScope", "completed");
+  assert.match(renderedText(elements.progressRows), /Partial history .*≥ 1d/);
+  assert.match(renderedText(elements.progressDurations), /Measured 0 of 1/);
+  await click("statsRange", "8");
+  assert.equal(calls.at(-1).edges.length, 9);
+  assert.equal(calls.at(-1).progress_project, "one");
+  progress.first_activity = 0;
+  await click("progressScope", "tracked");
+  assert.match(elements.statsNotice.textContent, /No issues linked .* Select Repository/);
+  await click("projectViews", "usage");
+  assert.equal(elements.statsFilters.hidden, false);
+  assert.equal(calls.at(-1).account, "private");
+  assert.equal(calls.at(-1).progress_project, undefined);
+  assert.equal(elements.projectViews.hidden, false);
+  elements.projectsBack.onclick();
+  assert.equal(elements.projectViews.hidden, true);
+  report.close();
+  assert.equal(elements.progressRows.children.length, 0);
+});
 
 test("Projects stays out of the tab order until the plugin reports a configured source", () => {
   const { ui, elements } = setup();
