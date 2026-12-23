@@ -34,6 +34,18 @@ test("unclassified writes use the short rate and Claude's cached write alias add
   assert.equal(estimateUSD({ ...row, cache_creation_1h_tokens: 99 }), 240 / 1e6);
 });
 
+test("Claude 5.6 exact IDs use the verified base rates for all five token categories", () => {
+  for (const [model, rates] of [
+    ["claude-opus-5-6", [4, 20, 0.2, 5, 8]],
+    ["claude-sonnet-5-6", [2, 10, 0.1, 2.5, 4]],
+  ]) {
+    const categories = ["input_tokens", "output_tokens", "cache_read_tokens",
+      "cache_creation_5m_tokens", "cache_creation_1h_tokens"];
+    assert.deepEqual(categories.map(field => estimateUSD({ provider: "claude", model, [field]: 1e6 })), rates);
+    assert.equal(estimateUSD({ provider: "claude", model: model + "-preview", input_tokens: 1e6 }), null);
+  }
+});
+
 test("Codex cache reads and writes are subsets of input, including dated model IDs", () => {
   const row = {
     ...codex, input_tokens: 1e6, output_tokens: 1e6, reasoning_tokens: 100,

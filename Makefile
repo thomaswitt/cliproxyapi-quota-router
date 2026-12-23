@@ -4,6 +4,7 @@ EXT := $(if $(filter darwin,$(GOOS)),dylib,$(if $(filter windows,$(GOOS)),dll,so
 NAME := weekly-quota-router
 VERSION := $(shell sed -n 's/^const pluginVersion = "\(.*\)"/\1/p' router.go)
 OUT ?= dist
+HISTORY_DB ?= $(HOME)/.local/share/cliproxyapi/weekly-quota-router/history.db
 LIB := $(OUT)/$(NAME)-v$(VERSION).$(EXT)
 PACKAGE := $(NAME)-$(GOOS)-$(GOARCH)
 TAR := $(PACKAGE).tar.gz
@@ -30,14 +31,26 @@ override CGO_LDFLAGS := $(CGO_LDFLAGS) $(darwin_min)
 export CGO_CFLAGS CGO_LDFLAGS
 endif
 
-.PHONY: version build package store-package store-checksums test integration
+.PHONY: version build package store-package store-checksums test integration check-prices report-prices
 build:
 	@test -n "$(VERSION)"
 	@$(stage); \
 	CGO_ENABLED=1 go build -trimpath -buildmode=c-shared -o "$$tmp/$(NAME).$(EXT)" .; \
 	mv "$$tmp/$(NAME).$(EXT)" "$(LIB)"
 
-package: build $(ARCHIVE_FILES)
+# Packages remain portable when building without local history or for another OS.
+# Use check-prices explicitly to require complete coverage before tagging.
+check-prices report-prices: export QUOTA_PRICE_HISTORY = $(HISTORY_DB)
+check-prices:
+	go test -count=1 -v -run '^TestObservedClaudePrices$$' .
+
+report-prices:
+	@if [ -f "$$QUOTA_PRICE_HISTORY" ]; then \
+		go test -count=1 -run '^TestObservedClaudePrices$$' . || \
+			echo "Warning: Claude price coverage check failed. Run make check-prices for details." >&2; \
+	fi
+
+package: report-prices build $(ARCHIVE_FILES)
 	@$(stage); \
 	mkdir -p "$$tmp/$(GOOS)/$(GOARCH)"; \
 	cp "$(LIB)" "$$tmp/$(GOOS)/$(GOARCH)/$(NAME).$(EXT)"; \
@@ -45,7 +58,7 @@ package: build $(ARCHIVE_FILES)
 	cd "$$tmp"; $(SHA256) "$(TAR)" > "$(TAR).sha256"; \
 	mv "$(TAR)" "$(TAR).sha256" "$$out/"
 
-store-package: build $(ARCHIVE_FILES)
+store-package: report-prices build $(ARCHIVE_FILES)
 	@$(stage); \
 	cp "$(LIB)" "$$tmp/$(NAME).$(EXT)"; \
 	zip -Xq "$$tmp/$(ZIP)" $(ARCHIVE_FILES); \

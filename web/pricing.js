@@ -1,10 +1,13 @@
 "use strict";
 
-// Base USD per million tokens, 2026-12-15. The columns are input, output,
-// cache read, 5-minute write and 1-hour write. Only exact model IDs qualify.
-// ccusage's pinned LiteLLM data and its rules for missing write rates:
+// Base USD per million tokens, 2026-12-15, plus Claude 5.6 on 2026-12-23.
+// The columns are input, output, cache read, 5-minute write and 1-hour write.
+// Only exact model IDs qualify. We use ccusage's pinned LiteLLM data and
+// its rules for missing write rates.
 // https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/flake.lock
 // https://github.com/ccusage/ccusage/blob/61271ec678b31137d112d03581962e820a2017fb/docs/guide/cost-modes.md
+// Opus and Sonnet 5.6 use the LiteLLM snapshot ed11688350f75e7f41d202258d98fcd80349946b
+// pinned by https://github.com/ccusage/ccusage/blob/604665151c24143c16f0905899d3428fd97ddd6a/flake.lock
 // Keep this table valid JSON. The offline 5h calibration reads the same
 // embedded rows as Statistics, without a second copy of the price list.
 const claudePrices = [
@@ -12,10 +15,10 @@ const claudePrices = [
   ["claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125, 0.2],
   ["claude-sonnet-4-5 claude-sonnet-4-5-20250929 claude-sonnet-4-6", 3, 15, 0.3, 3.75, 6],
   ["claude-sonnet-5", 2, 10, 0.2, 2.5, 4],
-  ["claude-sonnet-5-5", 2, 10, 0.1, 2.5, 4],
+  ["claude-sonnet-5-5 claude-sonnet-5-6", 2, 10, 0.1, 2.5, 4],
   ["claude-opus-4-5 claude-opus-4-5-20251101 claude-opus-4-6 claude-opus-4-6-20260205", 5, 25, 0.5, 6.25, 10],
   ["claude-opus-4-7 claude-opus-4-7-20260416 claude-opus-4-8 claude-opus-5", 5, 25, 0.5, 6.25, 10],
-  ["claude-opus-5-5", 4, 20, 0.2, 5, 8],
+  ["claude-opus-5-5 claude-opus-5-6", 4, 20, 0.2, 5, 8],
   ["claude-fable-5", 10, 50, 1, 12.5, 20],
   ["claude-fable-5-1", 10, 50, 0.25, 12.5, 20],
   ["claude-fable-5-2", 8, 40, 0.2, 10, 16]
