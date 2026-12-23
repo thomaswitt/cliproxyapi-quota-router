@@ -202,7 +202,7 @@ func (p *pacingReport) readWarnings(ctx context.Context, tx *sql.Tx, q statistic
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT model,bucket,
   max(detail IN ('succeeded','succeeded_after_gate')),max(detail IN ('weekly_reserve_429','weekly_exhausted_429')),
-  max(detail IN ('pacing_429','other_429')),max(detail='unknown')
+  max(detail IN ('pacing_429','five_hour_429','other_429')),max(detail='unknown')
   FROM routing_5m WHERE bucket>=?1 AND bucket<?2 AND provider='claude' AND kind='request_outcome' AND events>0 AND (?3='' OR model=?3)
   GROUP BY model,bucket`, lo, hi, q.Model)
 	if err != nil {

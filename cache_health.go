@@ -81,15 +81,28 @@ func cacheEvidence(e *usageEvent, ttl string, completed int64) cacheContext {
 	return c
 }
 
-// Only writeVisit establishes a positive gap against a committed, successful
-// start. A Claude cached total alone cannot distinguish reads from writes.
-func (g *usageGroup) recordCacheHealth(e usageEvent) {
+// A Claude cached total alone cannot distinguish reads from writes.
+func cacheWriteSize(e usageEvent) string {
 	t := e.Totals
 	write := max(t.CacheCreation, t.ExtraWrite)
 	if e.visitGap <= 0 || t.Success == 0 || max(t.Input, t.CacheRead, write) == 0 ||
 		(t.Cached > 0 && t.CacheRead == 0 && write == 0) {
+		return ""
+	}
+	// Compare without summing the input counters, which can overflow.
+	if write > 0 && write-t.Input >= t.CacheRead {
+		return "large"
+	}
+	return "small"
+}
+
+func (g *usageGroup) recordCacheHealth(e usageEvent) {
+	size := cacheWriteSize(e)
+	if size == "" {
 		return
 	}
+	t := e.Totals
+	write := max(t.CacheCreation, t.ExtraWrite)
 	i := 0
 	if t.Switches > 0 {
 		i += 2
@@ -112,8 +125,7 @@ func (g *usageGroup) recordCacheHealth(e usageEvent) {
 	c.Eligible++
 	c.ShortTokens += min(t.CacheCreation5m, math.MaxInt64-c.ShortTokens)
 	c.LongTokens += min(t.CacheCreation1h, math.MaxInt64-c.LongTokens)
-	// Compare without summing the input counters, which can overflow.
-	if write > 0 && write-t.Input >= t.CacheRead {
+	if size == "large" {
 		r.Large++
 		r.LargeTokens += min(write, math.MaxInt64-r.LargeTokens)
 		c.Large++

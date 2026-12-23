@@ -197,18 +197,21 @@ func (r *router) eligibleBinding(p bindingPoint, candidates []affinityCandidate,
 		}
 		r.recoverQuotaState(a, now)
 		row := r.forecastRowLocked(a, now)
+		missing := row.Gate == "unknown"
+		if missing {
+			// Check every independent blocker before considering the hint.
+			row.Gate = ""
+		}
 		if !row.canStart(now) {
-			if row.Gate == "unknown" {
-				// Defer only when the missing reading is the sole blocker.
-				// The hint keeps its original expiry and grants no admission.
-				row.Gate = ""
-				if row.canStart(now) {
-					r.restoreEvent(now, p, "missing_quota")
-					return affinityReply{}
-				}
-			}
 			reason = "blocked"
 			break
+		}
+		// A native restore lookup has a short host deadline. Suggest only
+		// the saved candidate, then verify its reserve in intercept_after
+		// where one request-scoped wait is shared across all candidates.
+		if missing && (p.Native == nil || !r.awaitingStartupReading(c.ID, now)) {
+			r.restoreEvent(now, p, "missing_quota")
+			return affinityReply{}
 		}
 		// Concurrent cold picks must see the same hint until the selected
 		// binding is confirmed. The host resolves competing writes.

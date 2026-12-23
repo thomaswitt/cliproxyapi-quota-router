@@ -10,6 +10,7 @@ function setup(fetch) {
     const node = {
       children: [], style: { setProperty(k, v) { this[k] = v; } },
       classList: { add(name) { node.className = [node.className, name].filter(Boolean).join(" "); } },
+      focus() {},
       setAttribute(k, v) { this[k] = v; },
       removeAttribute(k) { delete this[k]; },
       append(...nodes) { this.children.push(...nodes); },
@@ -348,12 +349,14 @@ test("model and account totals preserve raw totals, cache categories and pricing
   assert.equal(sum.write, 30);
   assert.equal(sum.attempts, 4);
   assert.equal(sum.priced, 2);
+  assert.equal(sum.pricedTokens, 230);
   assert.equal(sum.unknown, 1);
   assert.equal(sum.missing, 1);
   assert.equal(sum.switchWrites, 30);
   assert.equal(sum.cost, (80 + 100 + 16 + 30 + 32) / 1e6 + (160 + 200 + 32 + 60 + 80) / 1e6);
   const mixed = ui.usageTotals([{ ...base, success: 2, total_tokens: 120, unitemized: 1 }]);
   assert.equal(mixed.priced, 1);
+  assert.equal(mixed.pricedTokens, 115);
   assert.equal(mixed.missing, 1);
   assert.equal(mixed.total, 120);
 });
@@ -1190,15 +1193,18 @@ test("Projects shares Claude filters, hides private dimensions per repository an
   assert.equal(path.children[2].children[1].textContent, cached.github_title);
   assert.equal(path.children[2].children[1].title, cached.github_title);
   const checkedAt = Math.floor(Date.now() / 1000);
+  assert.equal(elements.issueLegend.hidden, true);
   for (const row of rows.slice(0, 2)) Object.assign(row, {
-    github_state: "CLOSED", github_parent_state: "OPEN", github_checked_at: checkedAt,
+    github_state: "CLOSED", github_parent_state: "OPEN", github_checked_at: checkedAt - 3600, github_parent_checked_at: checkedAt,
   });
   await report.refresh();
   assert.match(renderedText(elements.projectRows), /#1002 New epic › #1042 Task <b>title<\/b> Epic task 2 230/);
   const issueLink = index => elements.projectRows.children[0].children[1].children[0].children[0].children[0].children[index].children[0];
   assert.equal(issueLink(0)["data-state"], "OPEN");
+  assert.equal(elements.issueLegend.hidden, false);
+  assert.equal(issueLink(0).title, "Open · GitHub checked " + ui.date(checkedAt * 1000) + "\n" + cached.github_parent_title);
   assert.equal(issueLink(2)["data-state"], "CLOSED");
-  assert.equal(issueLink(2).title, "Closed · GitHub checked " + ui.date(checkedAt * 1000) + "\n" + cached.github_title);
+  assert.equal(issueLink(2).title, "Closed · GitHub checked " + ui.date((checkedAt - 3600) * 1000) + "\n" + cached.github_title);
   assert.match(issueLink(2)["aria-label"], /#1042 Closed/);
   rows[0].github_state = "OPEN";
   await report.refresh();
@@ -1248,6 +1254,7 @@ test("Projects separates missing measurement from zero usage and exposes partial
   rows.push({ ...base, project_id: "private", project: "<script>", model: "unpriced" });
   await report.refresh();
   assert.match(renderedText(elements.projectRows), /<script> 1 115 .*Not measured .*Total 2 230 .*\*/);
+  assert.match(renderedText(elements.projectRows), /Tokens priced .*<script> 1 115 50% 0% — .*Total 2 230 100% 50%/);
   assert.match(elements.projectPricing.textContent, /1 of 2 attempts priced .*Partial/);
   rows.length = 0;
   await report.refresh();
@@ -1362,6 +1369,73 @@ test("usage, cache and routing views keep their own denominators and clear old s
   await report.refresh();
   for (const name of ["statsAttempts", "statsRoutingSummary", "statsTotals", "statsCacheSummary", "statsUsage"])
     assert.equal(elements[name].hidden, true);
+});
+
+test("Routing separates completed requests, actual switches and checks from repeated host flags", async () => {
+  const data = {
+    enabled: true, available: true, usage: [{ ...base, success: 288, failed: 5, continuations: 251, session_switches: 20 }],
+    quota: [], timing: [],
+    routing: [
+      ["request_outcome", "succeeded", 275], ["request_outcome", "succeeded_after_gate", 13, "B"],
+      ["request_outcome", "canceled", 1], ["request_outcome", "unknown", 2],
+      ["quota_recovery", "quota_unknown_503", 2, "B", "A"],
+      ["switch", "unknown", 10, "B", "A"], ["switch", "unknown", 10, "A", "B"],
+      ["switch_cache", "legacy", 10, "B", "A", 10], ["switch_cache", "large", 1, "A", "B"],
+      ["switch_cache", "small", 8, "A", "B"], ["failover", "bound", 64],
+      ["five_hour_check", "absent", 1], ["five_hour_headers", "missing", 275],
+      ["five_hour_headers", "partial", 1], ["startup_wait", "verified", 1],
+    ].map(([kind, detail, events, account = "A", previous = "", large]) => ({ kind, detail, events, provider: "claude", account, previous, large })),
+  };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(renderedText(elements.statsResultHead), /Succeeded 288 13 after a quota block Failed 0 .*Canceled 1 .*Account switches 20 251 session follow-ups/);
+  assert.match(elements.statsResultNote.textContent, /2 results unknown/);
+  assert.match(renderedText(elements.statsRecoveries), /A Quota unknown B 2 Unknown Not recorded B 11/);
+  assert.match(renderedText(elements.statsSwitchRows), /A → B 10 10 of 10 B → A 10 1 of 9 measured/);
+  assert.match(renderedText(elements.statsFiveSourceRows), /A Quota check 0 1 0 .*A Request 0 0 275 1/);
+  assert.match(renderedText(elements.statsRouteRows), /Quota check after restart Quota confirmed/);
+  assert.doesNotMatch(renderedText(elements.statsRouteRows), /Backup succeeded|64|switch cache|quota recovery|five hour/);
+  const start = Math.floor(Date.now() / 300000) * 300 - 900;
+  data.host_started = start + 294;
+  data.restart_windows = [
+    { start, routing: data.routing, switches: 20, continuations: 251 },
+    { start: start + 300, routing: [{ kind: "request_outcome", detail: "succeeded", events: 196 }], switches: 0, continuations: 172 },
+  ];
+  await report.refresh();
+  assert.equal(elements.statsRestart.hidden, false);
+  elements.statsRestartPeriods.children[1].onclick();
+  assert.match(elements.statsResultNote.textContent, /Includes time before restart/);
+  elements.statsRestartPeriods.children[2].onclick();
+  assert.match(renderedText(elements.statsResultHead), /Succeeded 196 Failed 0/);
+  assert.equal(elements.statsRecoveries.hidden, true);
+  assert.equal(elements.statsSwitchRows.hidden, true);
+  assert.match(elements.statsSwitchNote.textContent, /No switches in 172/);
+  elements.statsRestartPeriods.children[0].onclick();
+  assert.match(renderedText(elements.statsResultHead), /Succeeded 288/);
+  data.restart_windows = [];
+  data.routing = [{ kind: "failover", detail: "bound", events: 64 }];
+  data.usage = [{ ...base, session_switches: 0, continuations: 172 }];
+  await report.refresh();
+  assert.equal(elements.statsResults.hidden, true);
+  assert.equal(elements.statsRestart.hidden, true);
+  assert.equal(elements.statsFiveSources.hidden, true);
+  assert.equal(elements.statsRouting.hidden, true);
+  assert.equal(elements.statsSwitchRows.hidden, true);
+  assert.match(elements.statsSwitchNote.textContent, /No switches in 172/);
+});
+
+test("Usage identifies unpriced models and clears the warning after repricing", async () => {
+  const data = { enabled: true, available: true, quota: [], timing: [], usage: [base, { ...base, model: "new-model" }] };
+  const { ui, elements } = setup(async () => ({ ok: true, json: () => data }));
+  const report = vm.runInContext('key = "fixture"; provider = "statistics"; usageReport', ui);
+  await report.refresh();
+  assert.match(renderedText(elements.statsPriceCoverage), /50% of tokens unpriced · No price for new-model/);
+  assert.match(renderedText(elements.statsCompactRows), /new-model .*0% No price/);
+  data.usage[1].model = "claude-opus-5-6";
+  await report.refresh();
+  assert.equal(elements.statsPriceCoverage.children.length, 0);
+  assert.match(renderedText(elements.statsUsageHead), /100% of tokens priced/);
 });
 
 test("Plans keeps the weekly budget separate from pooled 5h sizing and withholds options for stale accounts", async () => {

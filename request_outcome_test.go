@@ -61,8 +61,15 @@ func TestRequestOutcomesFollowTerminalCallback(t *testing.T) {
 			}
 		}
 		last := r.inventory[tc.path[len(tc.path)-1]]
-		var count int64
+		var count, recoveries int64
 		for key, n := range h.routing {
+			if key.kind == "quota_recovery" {
+				recoveries += n
+				if key.previous != accountKey(r.inventory["reserve"]) || key.account != accountKey(last) ||
+					key.detail != "weekly_reserve_429" || key.model != "opus" {
+					t.Fatalf("%+v: wrong first denial %+v", tc, key)
+				}
+			}
 			if key.kind != "request_outcome" {
 				continue
 			}
@@ -71,8 +78,32 @@ func TestRequestOutcomesFollowTerminalCallback(t *testing.T) {
 			}
 			count += n
 		}
+		if recoveries > 1 || (recoveries == 1) != (tc.want == "succeeded_after_gate") {
+			t.Fatalf("%+v: got %d recoveries", tc, recoveries)
+		}
 		if count != 1 || len(h.requests) != 0 {
 			t.Fatalf("%+v: got %d terminal records, %d still pending", tc, count, len(h.requests))
+		}
+	}
+}
+
+func TestQuotaRecoveryResolvesFirstDenialAfterInventory(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		now := time.Now()
+		r := testUsageRouter(filepath.Join(t.TempDir(), "history.db"), now)
+		r.observeRequest("request", "first", "opus", now).rejection = "quota_unknown_503"
+		r.observeRequest("request", "next", "opus", now)
+		r.recordRequestOutcome("request", "succeeded", 200, now)
+		r.inventory["next"] = account{ID: "next", Provider: "claude"}
+		want := ""
+		if present {
+			r.inventory["first"] = account{ID: "first", Provider: "claude"}
+			want = accountKey(r.inventory["first"])
+		}
+		r.resolveRequests(r.inventory, now)
+		k := routingKey{usageKey{historyBucket(now), "claude", accountKey(r.inventory["next"]), "opus"}, want, "quota_recovery", "quota_unknown_503"}
+		if r.trends.usage.routing[k] != 1 {
+			t.Fatalf("present=%v: wrong recovery %+v", present, r.trends.usage.routing)
 		}
 	}
 }

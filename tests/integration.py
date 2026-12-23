@@ -390,14 +390,14 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
     auth = folder / "auth"
     auth.mkdir()
 
-    def add_accounts(names):
+    def add_accounts(names, *, team_rank=1):
         for name in names:
             (auth / (name + ".json")).write_text(
                 json.dumps(
                     {
                         "type": "codex" if name == "engineering" else "claude",
                         "email": name + "@example.invalid",
-                        "priority": 10 if name == "personal" else 1,
+                        "priority": {"personal": 10, "team": team_rank}.get(name, 1),
                         "access_token": "fixture-" + name,
                         **({"proxy_url": "direct"} if name != "engineering" else {}),
                         "account_id": name,
@@ -902,7 +902,8 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
             switches(auto_refresh=True, history_enabled=True)
             assert Provider.quota_entered.wait(10)
             with concurrent.futures.ThreadPoolExecutor(15) as pool:
-                results = [pool.submit(message) for _ in range(15)]
+                sessions = [f"fixture-startup-{i}" for i in range(15)]
+                results = [pool.submit(message, claude_session=s) for s in sessions]
                 try:
                     done, _ = concurrent.futures.wait(
                         results, timeout=2, return_when=concurrent.futures.FIRST_COMPLETED
@@ -995,6 +996,53 @@ def run(source, folder, serve, pacing=False, claude=False, projects=False):
                 print("PASS: scoped reserve access, session isolation and revocation.", flush=True)
 
             stop(p)
+            if official:
+                # Restart with a higher-priority alternative. Send returning
+                # sessions as soon as the host registers the model.
+                add_accounts(["team"], team_rank=15)
+                restart = json.loads(json.dumps(cfg))
+                restart["plugins"]["configs"][PLUGIN].update(
+                    auto_refresh=True, accounts={"personal.json": {"limit": 25}},
+                )
+                config.write_text(json.dumps(restart))
+                Provider.hits.clear()
+                Provider.quota_entered.clear()
+                Provider.quota_release.clear()
+                p = start()
+                eventually(lambda: MODEL.encode() in api("/v1/models", token=client)[0])
+                with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                    results = [pool.submit(message, claude_session=s) for s in sessions[:8]]
+                    try:
+                        assert Provider.quota_entered.wait(10)
+                        done, _ = concurrent.futures.wait(
+                            results, timeout=1, return_when=concurrent.futures.FIRST_COMPLETED
+                        )
+                        assert not done and not Provider.hits, (
+                            "premature fallback", Provider.hits, [f.exception() for f in done]
+                        )
+                    finally:
+                        Provider.quota_release.set()
+                    for result in results:
+                        assert b"personal" in result.result()
+                assert Provider.hits == ["personal"] * 8
+                eventually(lambda: overview()["binding_restores"].get("claude") == 8)
+                assert b"team" in message(claude_session="fixture-new-after-cold-start")
+                stop(p)
+                # Even with a healthy alternative, an unresolved startup
+                # check must produce a retryable 503 for the whole request.
+                Provider.quota_denials["personal"] = 503
+                Provider.hits.clear()
+                p = start()
+                try:
+                    eventually(lambda: "503" in status()["personal.json"].get("error", ""))
+                    assert_quota_refusal(503, "weekly_quota_unknown", claude_session=sessions[8])
+                    assert b"team" in message(claude_session="fixture-new-during-outage")
+                    assert Provider.hits == ["team"]
+                finally:
+                    del Provider.quota_denials["personal"]
+                stop(p)
+                (auth / "team.json").unlink()
+                print("PASS: restart preserves eight sessions and returns HTTP 503 without fallback.", flush=True)
             (auth / "personal.json").unlink()
             Provider.hits.clear()
             Provider.quota_reads.clear()

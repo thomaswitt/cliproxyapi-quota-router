@@ -68,7 +68,7 @@ function usageTotals(usage) {
   const sum = {
     attempts: 0, failed: 0, total: 0, input: 0, output: 0, read: 0, write: 0,
     short: 0, long: 0, reasoning: 0, switches: 0, continuations: 0, switchWrites: 0,
-    missing: 0, cost: 0, priced: 0, unknown: 0, tracked: 0, shortReported: 0, longReported: 0,
+    missing: 0, cost: 0, priced: 0, pricedTokens: 0, unknown: 0, tracked: 0, shortReported: 0, longReported: 0,
   };
   for (const row of usage) {
     const attempts = row.success + row.failed;
@@ -96,6 +96,8 @@ function usageTotals(usage) {
     else {
       sum.cost += cost;
       sum.priced += attempts - missing;
+      // A five-minute row can include requests with only a token total.
+      sum.pricedTokens += Math.min(row.total_tokens, tokens.input + tokens.output + tokens.read + tokens.write);
     }
   }
   return sum;
@@ -217,6 +219,8 @@ const usageReport = (() => {
   const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
   const amount = (cost) => cost > 0 && cost < 0.01 ? "<$0.01" : usd.format(cost);
   const estimated = (sum) => sum.priced ? amount(sum.cost) + (sum.unknown || sum.missing ? "*" : "") : "—";
+  const pricedShare = sum => observedShare(sum.pricedTokens, sum.total);
+  const coverageLabel = sum => sum.total ? pricedShare(sum) + " of tokens priced" : "No token counts";
   const title = (d) => localDay(new Date(d * 1000));
   const stamp = (d) => date(d * 1000);
   const fmt = (n) => number.format(n);
@@ -283,11 +287,12 @@ const usageReport = (() => {
       const link = repo ? issueLink(repo, number) : el("span", "#" + number);
       if (repo && title) {
         link.title = title;
-        const state = first.github_checked_at && first[stateField];
+        const checkedAt = stateField === "github_parent_state" ? first.github_parent_checked_at || first.github_checked_at : first.github_checked_at;
+        const state = checkedAt && first[stateField];
         if ((state === "OPEN" || state === "CLOSED") && rows.every(r => r[stateField] === state)) {
           link.setAttribute("data-state", state);
           const status = state === "CLOSED" ? "Closed" : "Open";
-          link.title = status + " · GitHub checked " + stamp(first.github_checked_at) + "\n" + title;
+          link.title = status + " · GitHub checked " + stamp(checkedAt) + "\n" + title;
           link.setAttribute("aria-label", "#" + number + " " + status + " · " + title);
         } else link.setAttribute("aria-label", "#" + number + " " + title);
       }
@@ -314,11 +319,13 @@ const usageReport = (() => {
     const table = el("table");
     const header = table.createTHead().insertRow();
     const issue = projectBy === "issue";
+    byId("issueLegend").hidden = !issue || !rows.some(r => r.github_checked_at &&
+      [r.github_state, r.github_parent_state].some(state => state === "OPEN" || state === "CLOSED"));
     const showGroup = issue && rows.some(r => r.group);
     if (issue) table.classList.add("issueTable");
     const labels = [projectLabels[projectBy]];
     if (showGroup) labels.push("Worker group");
-    labels.push("Attempts", "Tokens", "Token share", "Est. API cost");
+    labels.push("Attempts", "Tokens", "Token share", "Tokens priced", "Est. API cost");
     header.append(...labels.map(name => el("th", name)));
     const groups = groupRows(rows, r => r[projectBy] || "");
     const entries = Array.from(groups, ([id, values]) => ({
@@ -362,7 +369,9 @@ const usageReport = (() => {
       }
       meter.append(el("span", observedShare(totals.total, sum.total)));
       shareCell.append(meter);
-      tr.append(el("td", fmt(totals.attempts)), tokens, shareCell, el("td", estimated(totals)));
+      const coverage = el("td", pricedShare(totals), totals.pricedTokens < totals.total ? "metric-warn" : "");
+      coverage.title = fmt(totals.pricedTokens) + " of " + fmt(totals.total) + " tokens priced";
+      tr.append(el("td", fmt(totals.attempts)), tokens, shareCell, coverage, el("td", estimated(totals)));
     }
     entries.forEach((entry, i) => line(body, entry, i));
     line(foot, { name: "Total", totals: sum });
@@ -423,7 +432,7 @@ const usageReport = (() => {
     const attributed = rows.reduce((tokens, r) => tokens + (isProject(r.project_id) ? r.total_tokens : 0), 0);
     metrics("projectTotals", [
       ["Tokens", compact.format(sum.total)], ["Provider attempts", fmt(sum.attempts)],
-      ["Est. API cost", estimated(sum)],
+      ["Est. API cost", estimated(sum), coverageLabel(sum)],
       project ? ["Input from cache", share(sum)] :
         ["Tokens linked to projects", observedShare(attributed, sum.total), "", attributed ? "metric-good" : ""],
     ]);
@@ -497,6 +506,7 @@ const usageReport = (() => {
   const errors = {
     weekly_reserve_429: "blocked by the weekly reserve",
     weekly_exhausted_429: "blocked because weekly quota ran out",
+    five_hour_429: "blocked by the 5-hour limit",
     quota_unknown_503: "blocked because quota could not be checked",
     pacing_429: "asked to retry when a model becomes available (429)",
     other_429: "hit another rate limit (429)", other_503: "failed because the service was unavailable (503)",
@@ -523,8 +533,7 @@ const usageReport = (() => {
     period.textContent = note;
     list.replaceChildren();
     if (!records.length) return;
-    const counts = Object.create(null);
-    for (const r of records) counts[r.detail] = (counts[r.detail] || 0) + r.events;
+    const counts = completedCounts(records);
     const totals = outcomeTotals(counts);
     const info = el("div"), numbers = el("dl");
     const headline = el("h4", undefined, totals.failed ? "metric-bad" : "");
@@ -626,8 +635,24 @@ const usageReport = (() => {
   function totals(sum) {
     metrics("statsUsageHead", [
       ["Tokens incl. cache", compact.format(sum.total)], ["New input", compact.format(sum.input)],
-      ["Output", compact.format(sum.output)], ["Est. cost at API rates", estimated(sum)],
+      ["Output", compact.format(sum.output)], ["Est. cost at API rates", estimated(sum), coverageLabel(sum)],
     ]);
+    const coverage = byId("statsPriceCoverage");
+    coverage.replaceChildren();
+    if (sum.pricedTokens < sum.total || sum.missing || sum.unknown) {
+      const notes = [];
+      if (sum.unknown) {
+        const models = Array.from(groupRows(report.usage, r => r.model))
+          .filter(([, rows]) => usageTotals(rows).unknown).map(([name]) => modelLabel(name));
+        notes.push("No price for " + models.join(", "));
+      }
+      if (sum.missing) notes.push(fmt(sum.missing) + " attempts without itemized token counts");
+      if (sum.total > sum.pricedTokens) {
+        coverage.append(bar([[sum.pricedTokens, "var(--green)"], [sum.total - sum.pricedTokens, "var(--amber)"]], sum.total));
+        notes.unshift(observedShare(sum.total - sum.pricedTokens, sum.total) + " of tokens unpriced");
+      }
+      coverage.append(el("small", notes.join(" · ")));
+    }
     byId("statsPriced").textContent = fmt(sum.priced) + " of " + fmt(sum.attempts) + " attempts with a cost estimate" +
       (sum.priced < sum.attempts ? " · * Partial estimates" : "");
     const summary = byId("statsTotals");
@@ -649,7 +674,7 @@ const usageReport = (() => {
       : title(start) + " – " + title(end - 1)) : "";
     heading.append(el("b", "Usage"), el("span", duration));
     summary.append(heading);
-    const notes = ["USD at base API rates from ccusage (2026-12-15). Subscription fees and request-specific pricing are excluded."];
+    const notes = ["USD at base API rates from ccusage, including Opus and Sonnet 5.6. Subscription fees and request-specific pricing are excluded."];
     if (sum.unknown) notes.push(fmt(sum.unknown) + " attempts without a matching price.");
     if (sum.missing) notes.push(fmt(sum.missing) + " attempts without itemized token counts.");
     if (sum.priced && (sum.unknown || sum.missing)) notes.unshift("* Partial estimates.");
@@ -762,9 +787,10 @@ const usageReport = (() => {
     byId("statsTable").replaceChildren(table);
     byId("statsBreakdownTitle").textContent = "By " + labels[group].toLowerCase();
     summaryTable("statsCompactRows",
-      [labels[group], "Token share", "New input", "Output", "Cache write", "Cache read", "Est. cost at API rates"],
+      [labels[group], "Token share", "New input", "Output", "Cache write", "Cache read", "Tokens priced", "Est. cost at API rates"],
       sorted.map(([name, v]) => [group === "model" ? modelTag(name) : name, observedShare(v.total, sum.total),
-        compact.format(v.input), compact.format(v.output), compact.format(v.write), compact.format(v.read), estimated(v)]));
+        compact.format(v.input), compact.format(v.output), compact.format(v.write), compact.format(v.read), pricedShare(v),
+        v.unknown && !v.priced ? "No price" : estimated(v)]));
   }
 
   function details({ sum, timing }) {
@@ -1063,6 +1089,22 @@ const usageReport = (() => {
   }
 
   const recoveryKinds = ["quota_wait", "retry_success", "five_hour_reading", "reserve_reading"];
+  const readingSources = { five_hour_check: "Quota check", five_hour_headers: "Request" };
+
+  function readingHistory(records) {
+    const readings = records.filter(r => Object.hasOwn(readingSources, r.kind));
+    byId("statsFiveSources").hidden = !readings.length;
+    if (!readings.length) return;
+    const groups = groupRows(readings, r => JSON.stringify([r.account, r.kind]));
+    const rows = Array.from(groups.values(), values => {
+      const { account, kind } = values[0];
+      const count = key => fmt(values.reduce((sum, r) => sum + (r.detail === key ? r.events : 0), 0));
+      return [account, readingSources[kind], ...["measured", "absent", "missing", "partial", "invalid", "stale", "rejected", "failed"].map(count)];
+    });
+    summaryTable("statsFiveSourceRows",
+      ["Account", "Source", "Current", "No window", "Omitted", "Incomplete", "Invalid", "Outdated", "Limit hit", "Failed"],
+      rows.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1])));
+  }
 
   function fiveHourChecks(records) {
     const checks = records.filter(r => r.kind === "five_hour_reading" && r.account);
@@ -1132,7 +1174,8 @@ const usageReport = (() => {
     switch: ["Account switch", beforeSwitch],
     failure: ["Provider attempt failed", { authentication: "Access denied", cancelled: "Canceled", rate_limit: "Rate limit",
       policy_refusal: "Claude declined the request", other_client: "Other client error", server: "Server error", timeout: "Timeout", unknown: "Unknown error" }],
-    failover: ["Backup succeeded", { bound: "New account assigned", temporary: "Temporary switch", unknown: "Assignment unknown" }],
+    startup_wait: ["Quota check after restart", { verified: "Quota confirmed", interrupted: "Wait interrupted",
+      retry: "Asked client to retry", blocked: "Limit confirmed" }],
     reserve_access: ["Reserve access", { "15m": "15 minutes", session: "Single session", week: "Until weekly reset", until: "Until configured time" }],
   };
   function routingLabels(kind, detail) {
@@ -1273,8 +1316,126 @@ const usageReport = (() => {
     summaryTable("statsResumeDetailRows", ["Interval", "Account", "Previous lifetime", "Requests", "Large writes", "Tokens read", "Tokens written"], details);
   }
 
+  function completedCounts(records) {
+    const counts = Object.create(null);
+    for (const r of records) {
+      if (r.kind === "request_outcome") counts[r.detail] = (counts[r.detail] || 0) + r.events;
+    }
+    return counts;
+  }
+
+  let selectedWindow = 0;
+  function routingPeriods() {
+    const windows = report.restart_windows || [];
+    byId("statsRestart").hidden = !windows.length;
+    const control = byId("statsRestartPeriods");
+    const active = windows.find(w => w.start === selectedWindow);
+    selectedWindow = active?.start || 0;
+    control.replaceChildren();
+    if (windows.length) {
+      byId("statsRestartTime").textContent = "Proxy restarted " + date(report.host_started * 1000, true) + " · Requests & switches";
+      for (const [index, start] of [0, ...windows.map(w => w.start)].entries()) {
+        const label = start ? stamp(start).slice(11) + "–" + stamp(start + 300).slice(11) : "Selected dates";
+        const button = el("button", label);
+        button.setAttribute("aria-pressed", String(start === selectedWindow));
+        button.onclick = () => {
+          selectedWindow = start;
+          routingPeriods();
+          control.children[index].focus();
+        };
+        control.append(button);
+      }
+    }
+    const records = (active || report).routing || [];
+    const sum = active || report.sum;
+    switchHistory(records, sum);
+    const totals = outcomeTotals(completedCounts(records));
+    const waits = records.filter(r => r.kind === "startup_wait");
+    byId("statsResults").hidden = !totals.total && !waits.length;
+    if (byId("statsResults").hidden) return;
+    const startup = byId("statsStartupWaits");
+    startup.hidden = !waits.length;
+    startup.textContent = Object.entries(routingEvents.startup_wait[1]).flatMap(([key, label]) => {
+      const n = waits.reduce((sum, r) => sum + (r.detail === key ? r.events : 0), 0);
+      return n ? [label + " · " + fmt(n)] : [];
+    }).join(" / ");
+    const notes = [];
+    if (active) {
+      if (active.start < report.host_started) notes.push("Includes time before restart");
+      if (statisticsCoverage([active.start, active.start + 300], report.coverage || [], Math.floor(Date.now() / 1000))[0] !== "full")
+        notes.push("Partial recording");
+    } else notes.push(byId("statsRequestNote").textContent);
+    routingResults(totals, notes.join(" · "), sum, records);
+  }
+
+  function routingResults(totals, note, sum, records) {
+    const { succeeded, failed, canceled, unknown, recovered } = totals;
+    const { switches, continuations } = sum;
+    byId("statsResultNote").textContent = [unknown ? fmt(unknown) + " results unknown" : "", note].filter(Boolean).join(" · ");
+    metrics("statsResultHead", [
+      ["Succeeded", totals.total ? fmt(succeeded) : "—", recovered ? fmt(recovered) + " after a quota block" : "", succeeded ? "metric-good" : ""],
+      ["Failed", totals.total ? fmt(failed) : "—", "After all attempts", failed ? "metric-bad" : ""],
+      ["Canceled", totals.total ? fmt(canceled) : "—", "Counted separately"],
+      ["Account switches", continuations ? fmt(switches) : "—", fmt(continuations) + " session follow-ups", switches ? "metric-warn" : ""],
+    ]);
+
+    // Historical recoveries identify the serving account only. Never infer
+    // which account was skipped from a nearby switch or a quota reading.
+    const list = byId("statsRecoveries");
+    list.hidden = !recovered;
+    list.replaceChildren();
+    if (!recovered) return;
+    const reasons = { quota_unknown_503: "Quota unknown", weekly_exhausted_429: "Weekly limit",
+      weekly_reserve_429: "Weekly reserve", five_hour_429: "5-hour limit" };
+    const rows = [];
+    for (const [account, events] of groupRows(records, r => r.account)) {
+      let missing = completedCounts(events).succeeded_after_gate || 0;
+      const causes = groupRows(events.filter(r => r.kind === "quota_recovery"), r => JSON.stringify([r.previous, r.detail]));
+      for (const group of causes.values()) {
+        const n = group.reduce((sum, r) => sum + r.events, 0);
+        const { previous, detail } = group[0];
+        rows.push([previous || "Unknown", reasons[detail] || "Unknown", account, fmt(n)]);
+        missing -= n;
+      }
+      if (missing > 0) rows.push(["Unknown", "Not recorded", account, fmt(missing)]);
+    }
+    summaryTable("statsRecoveries", ["First account skipped", "Reason", "Served by", "Succeeded"], rows);
+  }
+
+  function switchHistory(records, sum) {
+    const switches = records.filter(r => r.kind === "switch" || r.kind === "switch_cache");
+    const pairs = groupRows(switches, r => JSON.stringify([r.provider, r.previous, r.account]));
+    const rows = [];
+    for (const events of pairs.values()) {
+      const { previous, account } = events[0];
+      let count = 0, measured = 0, large = 0;
+      for (const r of events) {
+        if (r.kind === "switch") count += r.events;
+        else {
+          measured += r.events;
+          large += r.detail === "large" ? r.events : r.large || 0;
+        }
+      }
+      if (count) rows.push({ previous, account, count, measured, large });
+    }
+    byId("statsSwitches").hidden = !sum.continuations && !rows.length;
+    const list = byId("statsSwitchRows");
+    list.replaceChildren();
+    list.hidden = !rows.length;
+    byId("statsSwitchNote").textContent = !rows.length
+      ? sum.switches ? "Account pairs unavailable for this period" : "No switches in " + fmt(sum.continuations) + " session follow-ups"
+      : "Between successful requests in the same session";
+    if (!rows.length) return;
+    summaryTable("statsSwitchRows", ["Previous account → Next account", "Switches", "Rewrote ≥50% of input to cache"],
+      rows.sort((a, b) => b.count - a.count).map(({ previous, account, count, measured, large }) =>
+        [previous + " → " + account, fmt(count), measured ? fmt(large) + " of " + fmt(measured) + (measured < count ? " measured" : "") : "—"]));
+  }
+
   function routing({ routing, routing_since, outcome_coverage, edges }) {
-    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !["reset_comparison", "reset_excluded", "request_outcome", "pacing_hint"].includes(r.kind));
+    routingPeriods();
+    readingHistory(routing || []);
+    routing = routing?.filter(r => !recoveryKinds.includes(r.kind) && !Object.hasOwn(readingSources, r.kind) &&
+      !["reset_comparison", "reset_excluded", "request_outcome", "pacing_hint", "failover", "switch_cache", "quota_recovery"].includes(r.kind));
     byId("statsRouting").hidden = !routing?.length;
     byId("statsRoutingSummary").hidden = true;
     if (!routing?.length) return;
@@ -1964,6 +2125,7 @@ const usageReport = (() => {
     planLifetime(report, live);
     planValue(report, live);
     byId("statsNoRouting").hidden = !!usage.length || !byId("statsRoutingSummary").hidden ||
+      !byId("statsResults").hidden || !byId("statsSwitches").hidden || !byId("statsFiveSources").hidden ||
       !byId("statsPacing").hidden || !byId("statsFiveChecks").hidden || !byId("statsRetries").hidden ||
       !byId("statsWarnings").hidden || !byId("statsRefusals").hidden;
     byId("statsNoPlans").hidden = !!byId("statsCapacity").children.length || !byId("statsMeasured").hidden || !byId("statsValue").hidden;

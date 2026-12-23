@@ -26,6 +26,31 @@ func quotaHeader(headers http.Header, name string) string {
 	return value
 }
 
+// Partial traffic headers explain missing measurements, but have no effect on
+// the stored window. A failed request with no headers had no response to inspect.
+func (u usageRecord) fiveHourHeaders(w quotaWindows) string {
+	if nonQuotaFailure(u) {
+		return "failed"
+	}
+	if detail := w.fiveHourResult(nil); detail != "" {
+		return detail
+	}
+	if u.Failed && len(u.ResponseHeaders) == 0 {
+		return "failed"
+	}
+	const prefix = unified + "5h-"
+	detail := "missing"
+	for name := range u.ResponseHeaders {
+		if strings.EqualFold(name, prefix+"utilization") || strings.EqualFold(name, prefix+"reset") || strings.EqualFold(name, prefix+"status") {
+			if quotaHeader(u.ResponseHeaders, name) == "" {
+				return "invalid"
+			}
+			detail = "partial"
+		}
+	}
+	return detail
+}
+
 func responseQuotaWindows(provider string, headers http.Header, requestedAt, now time.Time) quotaWindows {
 	if len(headers) == 0 {
 		return quotaWindows{}
@@ -44,7 +69,7 @@ func responseQuotaWindows(provider string, headers http.Header, requestedAt, now
 	case "claude":
 		const weekly = "anthropic-ratelimit-unified-7d-"
 		windows.Weekly = headerWindow(quotaHeader(headers, weekly+"utilization"), quotaHeader(headers, weekly+"reset"), true, week, at, now)
-		const session = "anthropic-ratelimit-unified-5h-"
+		const session = unified + "5h-"
 		rejected := strings.EqualFold(quotaHeader(headers, session+"status"), "rejected")
 		windows.readSessionHeaders(quotaHeader(headers, session+"utilization"), quotaHeader(headers, session+"reset"), true, rejected, at, now)
 	case "codex":

@@ -13,6 +13,7 @@ type usageEvent struct {
 	completedAt                               int64
 	resume                                    resumeSample
 	retryAfter                                string
+	fiveHourHeaders                           string
 	Visit                                     *visitSample
 	visitGap                                  time.Duration
 	cacheContext                              cacheContext

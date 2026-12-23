@@ -132,7 +132,6 @@ type hit struct {
 }
 type attempt struct {
 	afterWait             bool
-	failover              string
 	ID, Model, chartModel string
 	binding               bindingPoint
 }
@@ -247,12 +246,22 @@ func (r *router) run(ctx context.Context) {
 	var checks sync.WaitGroup
 	defer checks.Wait()
 	r.scanInventory()
+	// Give the host one early rescan after it has loaded its auth files.
+	var retry <-chan time.Time
+	r.mu.RLock()
+	if !r.inventoryReady && r.quotaStartup(time.Now()) {
+		retry = time.After(500 * time.Millisecond)
+	}
+	r.mu.RUnlock()
 	for {
 		r.startRefreshes(ctx, &checks)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			r.scanInventory()
+		case <-retry:
+			retry = nil
 			r.scanInventory()
 		case <-r.wake:
 		}
@@ -352,17 +361,24 @@ func (r *router) scanInventory() {
 	inventory := map[string]account{}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.inventoryReady = true
-	r.inventoryError = ""
-	if modelErr != nil {
-		r.inventoryError = "Unable to load models"
-	}
 	for _, a := range list.Files {
 		if r.providerHistory[a.Provider] == nil || a.ID == "" || a.Source != "file" || a.AccountType == "api_key" {
 			continue
 		}
 		a.Models = models[a.ID]
 		inventory[a.ID] = a
+	}
+	// The first list can succeed before the host has registered any OAuth
+	// files. That snapshot must not invalidate saved assignments or turn a
+	// pending quota check into a credential veto.
+	if !r.inventoryReady && len(r.inventory) == 0 && len(inventory) == 0 && r.quotaStartup(now) &&
+		(len(r.restore.points) > 0 || len(r.config.Accounts) > 0) {
+		return
+	}
+	r.inventoryReady = true
+	r.inventoryError = ""
+	if modelErr != nil {
+		r.inventoryError = "Unable to load models"
 	}
 	r.replaceInventory(inventory, now)
 	r.observePacingInventoryLocked(list.Files, models, now)
@@ -504,6 +520,11 @@ func (r *router) record(ctx context.Context, id, source string, windows *quotaWi
 	r.readings[id] = o
 	r.notifyQuotaWaiters()
 	if a, ok := r.inventory[id]; ok {
+		if a.Provider == "claude" {
+			if detail := windows.fiveHourResult(err); detail != "" {
+				r.routeEvent(now, a.Provider, accountKey(a), "", "", "five_hour_check", detail)
+			}
+		}
 		r.noteQuotaState(a, o, now)
 	}
 }
@@ -747,20 +768,48 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 	}
 	arrived := now
 	gate, override, grant := r.admission(id, meta, now)
+	startup := r.config.Accounts[id].Limit != nil && r.quotaStartup(now)
 	if gate == "unknown" {
+		startup = r.awaitingStartupReading(id, now)
 		var abort bool
 		now, abort = r.awaitQuota(requestID, id, meta, now)
-		if abort {
-			return observed.quotaRejection("unknown", false, 5)
+		if !abort {
+			gate, override, grant = r.admission(id, meta, now)
 		}
-		gate, override, grant = r.admission(id, meta, now)
+		if startup && !meta.Count {
+			a := r.inventory[id]
+			detail := "verified"
+			switch {
+			case abort:
+				detail = "interrupted"
+			case gate == "unknown":
+				detail = "retry"
+			case gate != "" || confirmedFiveHour(r.readings[id].FiveHour, now):
+				detail = "blocked"
+			}
+			r.routeEvent(now, a.Provider, accountKey(a), model, "", "startup_wait", detail)
+		}
+		if gate == "unknown" {
+			// A temporary startup failure must not make the host silently
+			// continue the same session on another account.
+			delay := 5
+			if !abort {
+				r.setAttempt(requestID, attempt{}, now)
+				delay = r.retrySeconds(id, now)
+			}
+			reply := observed.quotaRejection(gate, false, delay)
+			if startup {
+				reply["TerminateScope"] = "request"
+			}
+			return reply
+		}
+	}
+	// The check can finish between native lookup and admission, or during
+	// the wait itself. A weekly balance alone cannot clear a five-hour block.
+	if startup && gate == "" && confirmedFiveHour(r.readings[id].FiveHour, now) {
+		gate = "five_hour_limit"
 	}
 	policy := r.config.Accounts[id]
-	if gate == "unknown" {
-		// Missing information is not a release or a committed rebind.
-		r.setAttempt(requestID, attempt{}, now)
-		return observed.quotaRejection(gate, false, r.retrySeconds(id, now))
-	}
 	point := r.bindingForAttempt(meta, id, now)
 	if previous := r.active[requestID]; previous.ID != id && !point.At.IsZero() && previous.binding.Key == point.Key {
 		// The host has moved to another bound candidate. A later successful
@@ -774,16 +823,6 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 			r.routeEvent(now, a.Provider, accountKey(a), model, "", "reserve_access", grant.Mode)
 		}
 		next := attempt{ID: id, Model: model, binding: point, afterWait: now.After(arrived)}
-		if meta.Failover {
-			next.failover = "unknown"
-			if meta.Bound != nil {
-				if *meta.Bound {
-					next.failover = "bound"
-				} else {
-					next.failover = "temporary"
-				}
-			}
-		}
 		r.setAttempt(requestID, next, now)
 		return struct{}{}
 	}
@@ -792,17 +831,22 @@ func (r *router) interceptWithBinding(requestID, id, model string, meta bindingM
 	return observed.quotaRejection(gate, override || (policy.Limit != nil && *policy.Limit == 100), 0)
 }
 
-func (o *requestObservation) quotaRejection(gate string, exhausted bool, retrySeconds int) any {
+func (o *requestObservation) quotaRejection(gate string, exhausted bool, retrySeconds int) map[string]any {
 	headers := http.Header{"Content-Type": {"application/json"}}
 	status := http.StatusTooManyRequests
 	msg := "This connection has reached its weekly reserve."
 	detail := "weekly_reserve_429"
+	kind := "weekly_quota_" + gate
 	if gate == "unknown" {
 		status = http.StatusServiceUnavailable
 		headers.Set("Retry-After", fmt.Sprint(retrySeconds))
 		headers.Set("X-Should-Retry", "true")
 		msg = "The proxy has no current weekly quota reading for this connection. Retry shortly."
 		detail = "quota_unknown_503"
+	} else if gate == "five_hour_limit" {
+		kind = gate
+		msg = "This connection has reached its five-hour limit."
+		detail = "five_hour_429"
 	} else if exhausted {
 		msg = "This connection has exhausted its weekly quota."
 		detail = "weekly_exhausted_429"
@@ -810,7 +854,7 @@ func (o *requestObservation) quotaRejection(gate string, exhausted bool, retrySe
 	if o != nil {
 		o.rejection = detail
 	}
-	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": "weekly_quota_" + gate, "message": msg}})
+	body, _ := json.Marshal(map[string]any{"type": "error", "error": map[string]string{"type": kind, "message": msg}})
 	return map[string]any{"Terminate": true, "TerminateScope": "credential", "StatusCode": status, "ResponseBody": body, "ResponseHeaders": headers}
 }
 func (r *router) overview(now time.Time) any {
@@ -1102,9 +1146,6 @@ func (r *router) handle(method string, raw []byte) (any, error) {
 			now := time.Now()
 			acct := r.inventory[a.ID]
 			r.recordReturn(a.binding, acct.Provider, now)
-			if a.failover != "" {
-				r.routeEvent(now, acct.Provider, accountKey(acct), a.Model, "", "failover", a.failover)
-			}
 			r.saveBinding(a.binding, true)
 			r.countRestore(a.binding, now)
 		} else if req.Outcome == "rejected" || req.Outcome == "failed" && (req.StatusCode == 401 || req.StatusCode == 403 || req.StatusCode == 429) {

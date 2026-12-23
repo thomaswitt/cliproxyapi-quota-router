@@ -582,7 +582,7 @@ test("5h data expires at five minutes, including explicit no-window checks and t
   assert.equal(cells(atTTL - 1)[2].textContent, "Not reported");
   assert.equal(ui.currentOutlook(pool, [a], atTTL - 1), pool.short_term);
   assert.equal(cells(atTTL)[1].textContent, "5h unknown");
-  assert.equal(cells(atTTL)[2].textContent, "Last check 5m ago");
+  assert.equal(cells(atTTL)[2].textContent, "No window 5m ago");
   assert.equal(ui.currentOutlook(pool, [a], atTTL), undefined);
   delete a.five_hour_absent_at;
   a.five_hour = { at, reset, used: 16 };
@@ -715,7 +715,11 @@ test("5h forecast marks uncertainty, identifies stale accounts and distinguishes
   const possible = render({ unknown: 1, missing_keys: ["member"], possible_gaps: [gap], rate: 42 });
   assert.equal(possible.children[1].children[0].textContent, "No 5h estimate");
   assert.ok(!possible.children.some(c => c.className?.includes("lane")));
-  assert.match(possible.children.at(-1).textContent, /team · 5h check 8m ago/);
+  assert.match(possible.children.at(-1).textContent, /team · Last 5h reading 8m ago/);
+  team.five_hour_null_at = new Date(now - 6 * 60_000).toISOString();
+  const updated = render({ unknown: 1, missing_keys: ["member"], possible_gaps: [gap], rate: 42 });
+  assert.match(updated.children.at(-1).textContent, /team · No 5h window reported 6m ago/);
+  assert.equal(updated.children[1].children[0].textContent, "No 5h estimate");
   const known = render({ rate: 42, options: { gaps: [gap], gap_free_factor: .85, reduce_until: reset } });
   assert.match(known.children.at(-1).textContent, /Reduce usage by 15% until/);
   assert.match(render({ rate: 0 }).children[2].textContent, /No recent 5h usage trend/);
@@ -737,13 +741,19 @@ test("active accounts with weekly percentages but no 5h trend show service and a
   const card = render();
   assert.equal(card.children[1].children[0].textContent, "Serving now");
   assert.equal(card.children[1].children[1].textContent, "worker@same.test, second.test");
-  assert.match(card.children[2].textContent, /No current 5h usage readings/);
+  assert.equal(card.children[2].textContent, "No 5-hour window reported · Oldest check 1h 6m ago");
   assert.equal(card.children[3].textContent, "team@same.test · 5h limit until " + ui.timeOfDay(reset));
   assert.doesNotMatch(card.className, /atRisk|interrupted/);
   assert.equal(ui.connectionCells(ui.routeOrder([accounts[0]], now)[0], now)[2].textContent, "Not reported");
-  assert.equal(ui.connectionCells(ui.routeOrder([accounts[1]], now)[0], now)[2].textContent, "Last check 1h 6m ago");
+  assert.equal(ui.connectionCells(ui.routeOrder([accounts[1]], now)[0], now)[2].textContent, "No window 1h 6m ago");
   outlook.blocks = {};
-  assert.match(render().children[3].textContent, /second.test · 5h check 1h 6m ago .*third.test · no 5h reading/);
+  assert.match(render().children[3].textContent, /second.test · No 5h window reported 1h 6m ago .*third.test · no 5h reading/);
+  accounts[0].active = {};
+  const staleOnly = ui.shortForecastCard("claude", {}, accounts, now);
+  assert.equal(staleOnly.children[2].textContent, "No 5-hour window reported · Checked 1h 6m ago");
+  assert.ok(!staleOnly.children.some(c => c.className?.includes("lane")));
+  accounts[1].five_hour_missing_at = at;
+  assert.match(render().children[2].textContent, /No current 5h usage readings/);
 });
 
 test("a missing spare only shades the unproven part of the five-hour forecast", () => {
@@ -943,7 +953,7 @@ test("an older in-week reading stays routable and is presented as historical unt
   assert.match(details.children[1].textContent, /^Measured .* · automatic$/);
   const session = ui.quotaWindow(row, "five_hour", later, 60);
   assert.equal(session.className, "quotaWindow five_hour");
-  assert.equal(session.children[0].children[1].textContent, "No window reported");
+  assert.equal(session.children[0].children[1].textContent, "No 5h window reported");
   assert.match(session.children[1].textContent, /^Last checked \d{4}-\d{2}-\d{2} \d\d:\d\d$/);
   row.gate = "unknown";
   assert.equal(ui.quotaWindow(row, "weekly", Date.parse(reset), 60).children[0].children[1].textContent, "No update since reset");

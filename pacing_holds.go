@@ -160,11 +160,10 @@ func providerRetryAt(value string, at time.Time) time.Time {
 
 // Order each model by request start. The Date of an earlier successful stream
 // can be later than a rejection already received for that same window.
-func (r *router) observePacingUsageLocked(a account, u usageRecord, now time.Time) quotaWindows {
+func (r *router) observePacingUsageLocked(a account, u usageRecord, w quotaWindows, now time.Time) quotaWindows {
 	if a.Provider == "claude" && nonQuotaFailure(u) {
 		return quotaWindows{}
 	}
-	w := responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now)
 	if a.Provider != "claude" {
 		return w
 	}

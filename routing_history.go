@@ -25,6 +25,46 @@ type routingKey struct {
 	previous, kind, detail string
 }
 
+type restartWindow struct {
+	Start         int64            `json:"start"`
+	Switches      int64            `json:"switches"`
+	Continuations int64            `json:"continuations"`
+	Routing       []map[string]any `json:"routing"`
+}
+
+// Keep the bucket containing the restart separate from the next two. It
+// can also contain traffic from the previous host process. A plugin reload
+// alone must never establish a new host start time.
+func (s *statisticsReport) readRestartWindows(ctx context.Context, tx *sql.Tx, labels map[string]string, q statisticsQuery, hostStart, now time.Time, filter string, args []any) error {
+	s.HostStarted = hostStart.Unix()
+	first := historyBucket(hostStart) * 300
+	for start := first; start <= first+600 && start < now.Unix() && start < q.Edges[len(q.Edges)-1]; start += 300 {
+		var part statisticsReport
+		if err := part.readRouting(ctx, tx, labels, []int64{start, start + 300}); err != nil {
+			return err
+		}
+		w := restartWindow{Start: start}
+		for _, row := range part.Routing {
+			switch row["kind"] {
+			case "request_outcome", "switch", "switch_cache", "quota_recovery", "startup_wait":
+				if q.matchesRoute(row) {
+					w.Routing = append(w.Routing, row)
+				}
+			}
+		}
+		if len(w.Routing) == 0 {
+			continue
+		}
+		err := tx.QueryRowContext(ctx, `SELECT coalesce(sum(session_switches),0),coalesce(sum(continuations),0)
+			FROM usage_5m WHERE bucket=?`+filter, append([]any{start / 300}, args...)...).Scan(&w.Switches, &w.Continuations)
+		if err != nil {
+			return err
+		}
+		s.RestartWindows = append(s.RestartWindows, w)
+	}
+	return nil
+}
+
 func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels map[string]string, edges []int64) error {
 	var exists bool
 	if err := tx.QueryRowContext(ctx, "SELECT count(*)=3 FROM sqlite_schema WHERE name IN ('routing_5m','routing_runs','usage_runs')").Scan(&exists); err != nil || !exists {
@@ -53,10 +93,22 @@ func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels m
 		}
 	}
 	rows, err := statisticsRows(ctx, tx, labels, `SELECT provider,account,model,previous,kind,detail,sum(events) AS events
- FROM routing_5m WHERE bucket>=? AND bucket<? GROUP BY provider,account,model,previous,kind,detail
+ FROM routing_5m WHERE bucket>=? AND bucket<? AND kind!='failover' GROUP BY provider,account,model,previous,kind,detail
  ORDER BY kind,events DESC,provider,account,model,previous,detail`, edges, false)
 	if err != nil {
 		return err
+	}
+	// Older versions counted a sticky host flag on every later success. Only
+	// recorded transitions between successful visits establish a switch.
+	if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='cache_health_5m')").Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		legacy, err := statisticsRows(ctx, tx, labels, legacySwitchCacheSQL, edges, false)
+		if err != nil {
+			return err
+		}
+		rows = append(rows, legacy...)
 	}
 	for _, row := range rows {
 		for _, field := range []string{"account", "previous"} {
@@ -68,6 +120,21 @@ func (s *statisticsReport) readRouting(ctx context.Context, tx *sql.Tx, labels m
 	s.Routing = rows
 	return nil
 }
+
+// Historical cache counts lack a source account. Attribute them only when
+// the whole five-minute group has a single source and no newer per-pair data.
+const legacySwitchCacheSQL = `
+WITH pairs AS (
+ SELECT bucket,provider,account,model,min(previous) AS previous
+ FROM routing_5m WHERE bucket>=? AND bucket<? AND provider='claude'
+   AND kind IN ('switch','switch_cache')
+ GROUP BY bucket,provider,account,model
+ HAVING min(previous)=max(previous) AND min(previous)<>'' AND sum(kind='switch_cache')=0
+)
+SELECT provider,account,model,previous,'switch_cache' AS kind,'legacy' AS detail,
+ sum(eligible) AS events,sum(large) AS large
+ FROM pairs JOIN cache_health_5m USING(bucket,provider,account,model)
+ WHERE switched=1 GROUP BY provider,account,model,previous`
 
 func failureClass(code int) string {
 	switch code {
@@ -118,6 +185,11 @@ func writeRoute(tx *sql.Tx, k routingKey, n int64) error {
 
 // Usage-derived events share the attempt's deduplication and commit boundary.
 func writeAttemptEvents(tx *sql.Tx, k usageKey, e usageEvent) error {
+	if k.provider == "claude" && e.fiveHourHeaders != "" {
+		if err := writeRoute(tx, routingKey{k, "", "five_hour_headers", e.fiveHourHeaders}, 1); err != nil {
+			return err
+		}
+	}
 	if e.retryAfter != "" && e.Totals.Success > 0 {
 		if err := writeRoute(tx, routingKey{k, "", "retry_success", e.retryAfter}, 1); err != nil {
 			return err
@@ -132,6 +204,11 @@ func writeAttemptEvents(tx *sql.Tx, k usageKey, e usageEvent) error {
 		}
 	}
 	if e.Totals.Switches > 0 {
+		if size := cacheWriteSize(e); k.provider == "claude" && size != "" {
+			if err := writeRoute(tx, routingKey{k, e.PreviousAccount, "switch_cache", size}, 1); err != nil {
+				return err
+			}
+		}
 		if e.SwitchReason == "" {
 			e.SwitchReason = "unknown"
 		}

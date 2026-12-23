@@ -227,7 +227,11 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	a, monitored := r.inventory[u.AuthID]
+	var received quotaWindows
 	enqueue := func(a account, event usageEvent) {
+		if r.config.saveBindings() && (a.Provider == "claude" || a.Provider == "") {
+			event.fiveHourHeaders = u.fiveHourHeaders(received)
+		}
 		if r.config.projectsEnabled() && (a.Provider == "claude" || a.Provider == "") {
 			event.projectRoot = projectRoot(u.SessionID)
 			event.projectDir = r.config.ProjectRegistryDir
@@ -236,11 +240,13 @@ func (r *router) recordUsage(u usageRecord, now time.Time) {
 	}
 	if !monitored {
 		if u.Generate && !r.inventoryReady {
+			received = responseQuotaWindows("claude", u.ResponseHeaders, u.RequestedAt, now)
 			enqueue(account{ID: u.AuthID}, u.historicalEvent(at, r.trends.resumedAt))
 		}
 		return
 	}
-	if windows := r.observePacingUsageLocked(a, u, now); windows.Weekly != nil || windows.FiveHour != nil ||
+	received = responseQuotaWindows(a.Provider, u.ResponseHeaders, u.RequestedAt, now)
+	if windows := r.observePacingUsageLocked(a, u, received, now); windows.Weekly != nil || windows.FiveHour != nil ||
 		!windows.FiveHourInvalidAt.IsZero() || !windows.FiveHourStaleAt.IsZero() {
 		o := r.readings[u.AuthID]
 		// Traffic and the quota endpoint can round differently. A reserve

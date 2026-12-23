@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -241,6 +243,147 @@ func TestWaitForQuotaAtStartup(t *testing.T) {
 			t.Fatalf("startup request got %v after %v", got, time.Since(start))
 		}
 	})
+}
+
+func TestNativeStartupWait(t *testing.T) {
+	for _, outcome := range []string{"verified", "timeout", "check_error", "blocked", "cancelled"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := waitingRouter("a")
+				r.config.NativeRestore = true
+				r.config.HistoryEnabled, r.config.HistoryPath = true, "fixture"
+				a := r.inventory["a"]
+				r.inventoryReady, r.starting = false, true
+				r.inventoryError = "Unable to load connections"
+				start := time.Now()
+				result := make(chan any, 1)
+				go func() { result <- r.intercept("req", "a", "opus", start) }()
+				waiting := func() bool {
+					synctest.Wait()
+					r.mu.RLock()
+					defer r.mu.RUnlock()
+					return r.waiting == 1
+				}
+				if !waiting() {
+					t.Fatal("a failed startup inventory scan allowed fallback")
+				}
+				time.Sleep(5 * time.Second)
+				r.mu.Lock()
+				r.inventoryReady, r.starting = true, false
+				r.inventoryError = ""
+				r.notifyQuotaWaiters()
+				r.mu.Unlock()
+				if !waiting() {
+					t.Fatal("wait ended before the quota check")
+				}
+				detail := "retry"
+				wantTime := 5 * time.Second
+				switch outcome {
+				case "timeout":
+					wantTime = quotaWaitLimit
+				case "cancelled":
+					detail = "interrupted"
+					r.handle("request.complete", []byte(`{"RequestID":"req","Outcome":"cancelled"}`))
+				case "check_error":
+					r.record(t.Context(), "a", "automatic", nil, quotaUnreachable, time.Now())
+				case "verified", "blocked":
+					detail = outcome
+					balance := &sample{12, start.Add(week), time.Now()}
+					if outcome == "blocked" {
+						balance.Used = 80
+					}
+					r.record(t.Context(), "a", "automatic", &quotaWindows{Weekly: balance}, nil, time.Now())
+				}
+				reply := <-result
+				if elapsed := time.Since(start); elapsed != wantTime || r.waiting != 0 {
+					t.Fatalf("waited %v, want %v", elapsed, wantTime)
+				}
+				key := usageKey{historyBucket(time.Now()), a.Provider, accountKey(a), "opus"}
+				if r.trends.usage.routing[routingKey{key, "", "startup_wait", detail}] != 1 {
+					t.Fatalf("missing startup diagnosis %s", detail)
+				}
+				if outcome == "verified" {
+					if reply != (struct{}{}) || r.active["req"].ID != a.ID {
+						t.Fatalf("eligible request denied: %v", reply)
+					}
+					return
+				}
+				reject := reply.(map[string]any)
+				if len(r.active) != 0 {
+					t.Fatal("unverified account admitted")
+				}
+				if outcome == "blocked" {
+					if reject["TerminateScope"] != "credential" || reject["StatusCode"] != 429 {
+						t.Fatalf("confirmed block no longer allows failover: %v", reject)
+					}
+				} else if reject["TerminateScope"] != "request" || reject["StatusCode"] != 503 ||
+					reject["ResponseHeaders"].(http.Header).Get("Retry-After") == "" {
+					t.Fatalf("unresolved startup must prevent fallback and request a retry: %v", reject)
+				}
+			})
+		})
+	}
+}
+
+func TestFiveHourBlockDuringStartupWait(t *testing.T) {
+	for _, mode := range []string{"full", "rejected", "reset", "warm"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := waitingRouter("a")
+				r.config.NativeRestore = true
+				r.config.HistoryEnabled, r.config.HistoryPath = true, "fixture"
+				if mode == "warm" {
+					r.startedAt = time.Now().Add(-startupQuotaWindow)
+				}
+				go func() {
+					time.Sleep(time.Second)
+					now := time.Now()
+					h := &sessionSample{At: now, Used: ptr(100), Reset: now.Add(time.Hour)}
+					if mode == "rejected" {
+						h.Used, h.Rejected = nil, true
+					} else if mode == "reset" {
+						h.Reset = now
+					}
+					r.record(t.Context(), "a", "automatic", &quotaWindows{
+						Weekly: &sample{12, now.Add(week), now}, FiveHour: h,
+					}, nil, now)
+				}()
+				reply := r.intercept("req", "a", "opus", time.Now())
+				if mode == "warm" || mode == "reset" {
+					if reply != (struct{}{}) {
+						t.Fatalf("unexpected block: %v", reply)
+					}
+					return
+				}
+				res, ok := reply.(map[string]any)
+				if !ok || res["StatusCode"] != 429 || res["TerminateScope"] != "credential" || len(r.active) != 0 {
+					t.Fatalf("five-hour block must allow normal fallback: %v", reply)
+				}
+				var body struct {
+					Error struct{ Type, Message string }
+				}
+				if err := json.Unmarshal(res["ResponseBody"].([]byte), &body); err != nil ||
+					body.Error.Type != "five_hour_limit" || body.Error.Message != "This connection has reached its five-hour limit." {
+					t.Fatalf("misleading quota error: %+v", body)
+				}
+				observed := r.trends.usage.requests[sha256.Sum256([]byte("req"))]
+				key := usageKey{historyBucket(time.Now()), "claude", accountKey(r.inventory["a"]), "opus"}
+				if observed == nil || observed.rejection != "five_hour_429" ||
+					r.trends.usage.routing[routingKey{key, "", "startup_wait", "blocked"}] != 1 {
+					t.Fatal("five-hour block missing from startup diagnostics")
+				}
+				if got := observed.detail("rejected", http.StatusTooManyRequests); got != "five_hour_429" {
+					t.Fatalf("misclassified terminal rejection: %s", got)
+				}
+				// The same reading can arrive before another provisional
+				// selection reaches its final admission callback.
+				next, ok := r.intercept("next", "a", "opus", time.Now()).(map[string]any)
+				if !ok || next["StatusCode"] != 429 || next["TerminateScope"] != "credential" {
+					t.Fatalf("concurrent selection ignored the confirmed block: %v", next)
+				}
+			})
+		})
+	}
 }
 
 func TestWaitAfterWeeklyReset(t *testing.T) {

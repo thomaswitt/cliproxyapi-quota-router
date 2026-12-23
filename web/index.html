@@ -269,6 +269,11 @@
                   <button value="issue" aria-pressed="false">GitHub issue</button>
                 </div>
               </div>
+              <div id="issueLegend" hidden>
+                <span class="issueLink" data-state="OPEN">Open</span>
+                <span class="issueLink" data-state="CLOSED">Closed</span>
+                <small>Closed issues stay in usage history.</small>
+              </div>
               <div class="statsScroll" id="projectRows"></div>
               <small id="projectPricing"></small>
             </section>
@@ -293,6 +298,7 @@
                     </div>
                   </div>
                   <div id="statsUsageHead" class="statsKPI"></div>
+                  <div id="statsPriceCoverage"></div>
                   <small id="statsChartUnit"></small>
                   <div id="statsPlot" class="statsPlot"></div>
                   <div id="statsLegend" class="statsLegend"></div>
@@ -327,6 +333,20 @@
               </section>
             </div>
             <div id="view-routing" hidden>
+              <div id="statsRestart" class="statsHeading" hidden>
+                <span id="statsRestartTime"></span>
+                <div id="statsRestartPeriods" class="segments" role="group" aria-label="Period for completed requests and switches"></div>
+              </div>
+              <section id="statsResults" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Completed requests</h3><span id="statsResultNote"></span></div>
+                <div id="statsResultHead" class="statsKPI"></div>
+                <small id="statsStartupWaits" hidden></small>
+                <div id="statsRecoveries" class="statsScroll"></div>
+              </section>
+              <section id="statsSwitches" class="statsChart" hidden>
+                <div class="statsHeading"><h3>Account switches</h3><span id="statsSwitchNote"></span></div>
+                <div id="statsSwitchRows" class="statsScroll"></div>
+              </section>
               <section id="statsRefusals" class="statsChart" hidden>
                 <h3>Requests Claude declined</h3>
                 <div id="statsRefusalRows" class="statsScroll refusalRows"></div>
@@ -362,6 +382,10 @@
               <section id="statsFiveChecks" class="statsChart" hidden>
                 <div class="statsHeading"><h3>5-hour quota checks</h3><span>Before each account attempt</span></div>
                 <div id="statsFiveCheckRows" class="statsScroll"></div>
+              </section>
+              <section id="statsFiveSources" class="statsChart" hidden>
+                <h3>5-hour readings from Claude</h3>
+                <div id="statsFiveSourceRows" class="statsScroll"></div>
               </section>
               <small id="statsNoRouting" hidden>No routing history for these filters.</small>
             </div>

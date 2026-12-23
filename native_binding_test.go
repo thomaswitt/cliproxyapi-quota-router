@@ -113,6 +113,51 @@ func TestNativeBindingLookupAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestNativeStartupSuggestionRequiresOnlyMissingQuota(t *testing.T) {
+	for _, mode := range []string{"pending", "no inventory", "disabled", "removed", "paused", "blocked", "five-hour", "manual", "warm", "revoked"} {
+		t.Run(mode, func(t *testing.T) {
+			r := waitingRouter("a")
+			r.config.NativeRestore, r.config.ClaudeRouting = true, true
+			r.config.HistoryEnabled, r.config.HistoryPath = true, "fixture"
+			now := time.Now()
+			req := nativeLookup{Key: "sbr1:" + selectorDigest, HostStart: now, TTL: time.Hour,
+				Candidates: []affinityCandidate{{ID: "a", Provider: "claude"}}}
+			k, _ := opaqueDigest(req.Key, "sbr1:")
+			p := bindingPoint{Key: k, Account: accountKey(r.inventory["a"]), At: now.Add(-time.Minute),
+				Native: &nativeDetails{ExpiresNS: now.Add(time.Minute).UnixNano()}}
+			r.restore.points = map[[32]byte]bindingPoint{k: p}
+			switch mode {
+			case "no inventory":
+				r.inventoryReady = false
+				delete(r.inventory, "a")
+			case "disabled":
+				r.inventory["a"] = account{ID: "a", Provider: "claude", Disabled: true}
+			case "removed":
+				delete(r.inventory, "a")
+			case "paused":
+				r.readings["a"] = observation{AuthPausedAt: now.Add(-time.Minute)}
+			case "blocked":
+				r.readings["a"] = observation{WeeklyBlockedUntil: now.Add(time.Hour)}
+			case "five-hour":
+				r.readings["a"] = observation{FiveHour: &sessionSample{Rejected: true, Reset: now.Add(time.Hour)}}
+			case "manual":
+				r.config.AutoRefresh = false
+			case "warm":
+				r.startedAt = now.Add(-startupQuotaWindow)
+			case "revoked":
+				req.Candidates = []affinityCandidate{{ID: "b", Provider: "claude"}}
+			}
+			want := mode == "pending" || mode == "no inventory"
+			if got := r.lookupNative(req, now); got.Handled != want || (want && got.AuthID != "a") {
+				t.Fatalf("unexpected startup suggestion %+v", got)
+			}
+			if len(r.active) != 0 || r.waiting != 0 || len(r.budgets) != 0 {
+				t.Fatal("lookup itself waited or admitted traffic")
+			}
+		})
+	}
+}
+
 func TestNativeBindingReleaseAcrossFlushes(t *testing.T) {
 	r := nativeTestRouter(t, "")
 	path := r.config.HistoryPath

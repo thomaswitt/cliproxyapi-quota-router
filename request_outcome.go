@@ -10,10 +10,11 @@ import (
 // the last monitored candidate even after the gate removes it from r.active.
 // Consume the digest once on the host's asynchronous terminal callback.
 type requestObservation struct {
-	at                       time.Time
-	provider, account, model string
-	denied                   bool
-	rejection, final         string
+	at                         time.Time
+	provider, account, model   string
+	firstDenial, deniedAccount string
+	unresolvedDenial           bool
+	rejection, final           string
 }
 
 func (r *router) observeRequest(requestID, id, model string, at time.Time) *requestObservation {
@@ -42,8 +43,16 @@ func (r *router) observeRequest(requestID, id, model string, at time.Time) *requ
 	if !modelName.MatchString(model) {
 		model = otherModels
 	}
-	next := &requestObservation{at: at, provider: a.Provider, account: accountKey(a), model: model,
-		denied: previous != nil && (previous.denied || previous.rejection != "")}
+	next := &requestObservation{at: at, provider: a.Provider, account: accountKey(a), model: model}
+	// A later candidate can also be rejected. Attribute the recovery once,
+	// to the first veto on this request, never to a session's history flag.
+	if previous != nil {
+		next.firstDenial, next.deniedAccount, next.unresolvedDenial = previous.firstDenial, previous.deniedAccount, previous.unresolvedDenial
+		if next.firstDenial == "" && previous.rejection != "" {
+			next.firstDenial, next.deniedAccount = previous.rejection, previous.account
+			next.unresolvedDenial = previous.provider == ""
+		}
+	}
 	h.requests[key] = next
 	return next
 }
@@ -53,7 +62,7 @@ func (r *router) observeRequest(requestID, id, model string, at time.Time) *requ
 func (o *requestObservation) detail(outcome string, code int) string {
 	switch outcome {
 	case "succeeded":
-		if o.denied {
+		if o.firstDenial != "" {
 			return "succeeded_after_gate"
 		}
 		return "succeeded"
@@ -62,7 +71,7 @@ func (o *requestObservation) detail(outcome string, code int) string {
 	case "failed", "rejected":
 		switch code {
 		case http.StatusTooManyRequests:
-			if outcome == "rejected" && (o.rejection == "weekly_reserve_429" || o.rejection == "weekly_exhausted_429") {
+			if outcome == "rejected" && (o.rejection == "weekly_reserve_429" || o.rejection == "weekly_exhausted_429" || o.rejection == "five_hour_429") {
 				return o.rejection
 			}
 			return "other_429"
@@ -117,6 +126,12 @@ func (r *router) finishRequest(key [32]byte, o *requestObservation) {
 		delete(r.trends.usage.retryPending, key)
 	}
 	r.routeEvent(o.at, o.provider, o.account, o.model, "", "request_outcome", o.final)
+	if o.final == "succeeded_after_gate" {
+		if o.unresolvedDenial {
+			o.deniedAccount = ""
+		}
+		r.routeEvent(o.at, o.provider, o.account, o.model, o.deniedAccount, "quota_recovery", o.firstDenial)
+	}
 }
 
 // The first inventory can arrive during a wait or after a terminal 503.
@@ -138,11 +153,21 @@ func (r *router) resolveRequests(inventory map[string]account, now time.Time) {
 			delete(r.trends.usage.requests, key)
 			continue
 		}
-		if o.provider != "" || inventory == nil {
+		if inventory == nil || o.provider != "" && !o.unresolvedDenial {
 			continue
 		}
 		if byKey == nil {
 			byKey = inventoryByDigest(inventory)
+		}
+		if o.unresolvedDenial {
+			a, ok := byKey[o.deniedAccount]
+			o.deniedAccount, o.unresolvedDenial = "", false
+			if ok && (a.Provider == "claude" || a.Provider == "codex") {
+				o.deniedAccount = accountKey(a)
+			}
+		}
+		if o.provider != "" {
+			continue
 		}
 		a, ok := byKey[o.account]
 		if !ok || (a.Provider != "claude" && a.Provider != "codex") {

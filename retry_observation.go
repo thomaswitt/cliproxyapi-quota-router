@@ -181,7 +181,7 @@ func (r *router) finishRetryLocked(id [32]byte, model, detail string, now time.T
 	switch detail {
 	case "pacing_429":
 		e.status, e.wait = "429", o.wait
-	case "weekly_reserve_429", "weekly_exhausted_429", "other_429":
+	case "weekly_reserve_429", "weekly_exhausted_429", "five_hour_429", "other_429":
 		e.status = "429"
 	case "succeeded", "succeeded_after_gate":
 		e.status = "succeeded"

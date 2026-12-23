@@ -21,6 +21,7 @@ const sampleTTL = 5 * time.Minute
 
 var noWindow = errors.New("No weekly quota window")
 var invalidQuota = errors.New("Invalid quota reading")
+var incompleteFiveHour = fmt.Errorf("Incomplete five-hour window: %w", invalidQuota)
 var expiredFiveHour = errors.New("Expired five-hour quota window")
 var quotaUnreachable = errors.New("Quota service is unreachable")
 
@@ -83,6 +84,34 @@ type quotaWindows struct {
 	FiveHourInvalidAt time.Time
 	FiveHourMissingAt time.Time
 	FiveHourStaleAt   time.Time
+	fiveHourIssue     string // Diagnostics only, never merged into an observation.
+}
+
+// Count the received window before merging it with a previous reading. A
+// weekly failure can accompany a perfectly usable five-hour measurement.
+func (w *quotaWindows) fiveHourResult(err error) string {
+	if w == nil {
+		w = &quotaWindows{}
+	}
+	switch {
+	case w.fiveHourIssue != "":
+		return w.fiveHourIssue
+	case w.FiveHour != nil && w.FiveHour.Rejected:
+		return "rejected"
+	case w.FiveHour != nil:
+		return "measured"
+	case !w.FiveHourAbsentAt.IsZero():
+		return "absent"
+	case !w.FiveHourMissingAt.IsZero():
+		return "missing"
+	case !w.FiveHourStaleAt.IsZero():
+		return "stale"
+	case !w.FiveHourInvalidAt.IsZero() || errors.Is(err, invalidQuota):
+		return "invalid"
+	case err != nil:
+		return "failed"
+	}
+	return ""
 }
 
 func parseQuota(provider string, raw []byte, now time.Time) (*quotaWindows, error) {
@@ -131,10 +160,15 @@ func parseQuota(provider string, raw []byte, now time.Time) (*quotaWindows, erro
 	switch {
 	case errors.Is(sessionErr, invalidQuota):
 		windows.FiveHourInvalidAt = now.UTC()
+		if errors.Is(sessionErr, incompleteFiveHour) {
+			windows.fiveHourIssue = "partial"
+		}
 	case errors.Is(sessionErr, expiredFiveHour):
 		windows.FiveHourStaleAt = now.UTC()
 	case omitted && weeklyErr == nil:
 		windows.FiveHourMissingAt = now.UTC()
+	case omitted:
+		windows.fiveHourIssue = "missing"
 	case !omitted && errors.Is(sessionErr, noWindow):
 		windows.FiveHourAbsentAt = now.UTC()
 	}
@@ -151,6 +185,9 @@ func claudeQuotaWindow(raw json.RawMessage, length time.Duration, now time.Time)
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return nil, invalidQuota
+	}
+	if length == fiveHours && (w.Used == nil) != w.Reset.IsZero() {
+		return nil, incompleteFiveHour
 	}
 	return manualWindow(w.Used, w.Reset, length, now)
 }

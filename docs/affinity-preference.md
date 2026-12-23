@@ -62,7 +62,10 @@ database for historical statistics and future restores.
    the host's start time unchanged.
 3. **Confirm.** The plugin checks current candidates, limits and reserves.
    A missing quota reading alone preserves the original expiry and grants
-   no access. The host makes the final choice and falls back to normal
+   no access. During the first 30 seconds with automatic checks enabled,
+   the plugin may suggest an otherwise eligible saved account while its
+   first reading is pending. The [request waits for verification](../TECHNICAL-BACKGROUND.md#missing-readings-and-recovery).
+   The host makes the final choice and falls back to normal
    selection on a miss. **Restored** counts the host's `restored` event
    before inference. A lookup alone never increments the count.
 4. **Release.** `session_binding.restore.release` invalidates saved assignments

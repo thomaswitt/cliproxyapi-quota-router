@@ -162,6 +162,8 @@ type statisticsReport struct {
 	OutageScores     []outageScore     `json:"outage_scores"`
 	AdaptiveScores   []adaptiveScore   `json:"adaptive_scores"`
 	Routing          []map[string]any  `json:"routing"`
+	HostStarted      int64             `json:"host_started,omitempty"`
+	RestartWindows   []restartWindow   `json:"restart_windows,omitempty"`
 	RoutingSince     int64             `json:"routing_since"`
 	RequestSince     int64             `json:"request_outcome_since"`
 	RequestPartial   bool              `json:"request_outcome_partial"`
@@ -417,10 +419,13 @@ func (s *statisticsReport) filter(q statisticsQuery, labels, providers map[strin
 	s.PlanLifetimes = slices.DeleteFunc(s.PlanLifetimes, func(r planLifetime) bool {
 		return q.Account != "" && q.Account != r.Account || q.Provider != "" && q.Provider != r.Provider
 	})
-	s.Routing = slices.DeleteFunc(s.Routing, func(r map[string]any) bool {
-		return q.Provider != "" && q.Provider != r["provider"] || q.Account != "" && q.Account != r["account"] || q.Model != "" && q.Model != r["model"]
-	})
+	s.Routing = slices.DeleteFunc(s.Routing, func(r map[string]any) bool { return !q.matchesRoute(r) })
 	return where, args, nil
+}
+
+func (q statisticsQuery) matchesRoute(r map[string]any) bool {
+	return (q.Provider == "" || q.Provider == r["provider"]) && (q.Account == "" || q.Account == r["account"]) &&
+		(q.Model == "" || q.Model == r["model"])
 }
 
 // At most 90 days of counts. The browser maps UTC buckets to local hours
@@ -452,6 +457,7 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	edges := q.Edges
 	r.mu.RLock()
 	cfg := r.config
+	hostStart := r.restore.hostStart
 	worker := r.pacing.status(now)
 	if cfg.NativeRestore {
 		// The official host supplies its own boundary on the first callback.
@@ -565,6 +571,12 @@ func (r *router) statistics(body []byte, now time.Time) (any, error) {
 	}
 	if err := report.readCoverage(ctx, tx, edges); err != nil {
 		return nil, err
+	}
+	if cfg.NativeRestore && !legacy && report.Projects == nil && !hostStart.IsZero() &&
+		hostStart.Unix() >= edges[0] && hostStart.Unix() < edges[len(edges)-1] {
+		if err := report.readRestartWindows(ctx, tx, labels, q, hostStart, now, filter, args); err != nil {
+			return nil, err
+		}
 	}
 	report.Usage, err = statisticsRows(ctx, tx, labels, statisticsUsageSQL(legacy, filter), edges, true, args...)
 	if err != nil {

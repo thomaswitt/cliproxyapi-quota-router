@@ -330,6 +330,8 @@ function displayRoutes(accounts, now, settings, selected = "all") {
 
 function modelStyle(name) {
   if (!name) return { order: 1, color: "#acb4b1" };
+  if (name === "claude-opus-5-6") return { order: 2, color: "#829bff" };
+  if (name === "claude-sonnet-5-6") return { order: 0, color: "#56cfda" };
   let hash = 0;
   for (const char of name) hash = (Math.imul(hash, 31) + char.charCodeAt(0)) >>> 0;
   const sonnet = /\bsonnet\b/i.test(name);
@@ -607,19 +609,20 @@ function fiveHourCheck(a, now) {
   const absent = Date.parse(a.five_hour_absent_at);
   if (freshReading(w, now) && (Number.isFinite(w.used) || w.rejected))
     return { known: true, measured: true };
-  if (!w && absent <= now && now < absent + 5 * minute)
-    return { known: true, at: absent, text: "Not reported", detail: "No window reported" };
+  const noWindow = { text: "No window", detail: "No 5h window reported", noWindow: true };
   let last = { text: "No reading", detail: "No quota data yet" };
-  for (const [at, text, detail, stale] of [
-    [Date.parse(w?.at), "Last reading", Date.parse(w?.reset) > now ? "Last 5h reading" : "No update since reset", true],
-    [absent, "Last check", "No window reported", true],
-    [Date.parse(a.five_hour_null_at), "Not reported", "No window reported", true],
-    [Date.parse(a.five_hour_invalid_at), "Invalid reading", "Invalid 5-hour reading"],
-    [Date.parse(a.five_hour_missing_at), "No reading", "5-hour limit missing from quota check"],
-    [Date.parse(a.five_hour_stale_at), "Stale at check", "Outdated 5-hour reading", true],
+  for (const [at, result] of [
+    [Date.parse(w?.at), { text: "Last reading", detail: Date.parse(w?.reset) > now ? "Last 5h reading" : "No update since reset", stale: true }],
+    [absent, noWindow],
+    [Date.parse(a.five_hour_null_at), noWindow],
+    [Date.parse(a.five_hour_invalid_at), { text: "Invalid reading", detail: "Invalid 5-hour reading" }],
+    [Date.parse(a.five_hour_missing_at), { text: "No reading", detail: "5-hour limit missing from quota check" }],
+    [Date.parse(a.five_hour_stale_at), { text: "Stale at check", detail: "Outdated 5-hour reading", stale: true }],
   ]) {
-    if (at <= now && at > (last.at ?? 0)) last = { at, text, detail, stale };
+    if (at <= now && at > (last.at ?? 0)) last = { at, ...result };
   }
+  if (!w && absent <= now && now < absent + 5 * minute)
+    return { known: true, at: absent, text: "Not reported", detail: "No window reported", noWindow: last.noWindow };
   return last;
 }
 
@@ -1223,8 +1226,7 @@ function missingReadingText(accounts, now) {
     const label = connectionLabel(a);
     if (a.gate === "unknown") return label + " · weekly quota needs checking";
     if (!check.at || check.known) return label + " · no 5h reading";
-    const reason = check.stale ? "5h check" : check.detail;
-    return label + " · " + reason + " " + readingAge(check.at, now);
+    return label + " · " + check.detail + " " + readingAge(check.at, now);
   }).join(" / ");
 }
 
@@ -1234,8 +1236,12 @@ function currentServiceCard(card, active, missing, holds, now, outlook) {
   const main = el("div", undefined, "forecastMetric");
   const names = active.map(connectionLabel).join(", ");
   main.append(el("strong", active.length ? "Serving now" : "No 5h estimate"), el("span", names));
-  const noReadings = active.length && active.every(a => !freshReading(a.five_hour, now));
-  const reason = !outlook ? "Waiting for updated quota readings" :
+  const checks = active.map(a => fiveHourCheck(a, now));
+  const noWindows = checks.length && checks.every(check => check.noWindow);
+  const noReadings = checks.length && checks.every(check => !check.measured);
+  const reason = noWindows ? "No 5-hour window reported · " + (checks.length > 1 ? "Oldest check " : "Checked ") +
+    readingAge(Math.min(...checks.map(check => check.at)), now) :
+    !outlook ? "Waiting for updated quota readings" :
     noReadings ? "No current 5h usage readings for active accounts" :
     !outlook.rate ? "No recent 5h usage trend" : "More 5h readings needed";
   card.append(main, el("small", reason));

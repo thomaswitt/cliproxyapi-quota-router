@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -67,6 +68,85 @@ func TestDecisionHistoryCorrelatesEitherOrderAndDeduplicates(t *testing.T) {
 		t.Fatal("paused event recorded")
 	}
 }
+func TestSwitchCacheByPairAcrossUpgrade(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.db")
+	s := testHistoryStore(t, path)
+	now := time.Now().Truncate(5 * time.Minute).Add(time.Minute)
+	r := testUsageRouter(path, now)
+	dest := accountKey(r.inventory["example.json"])
+	bucket := historyBucket(now)
+	r.config.NativeRestore = true
+	r.restore.hostStart = time.Unix((bucket-2)*300+294, 0)
+	tx, err := s.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for i := range 3 {
+		k := usageKey{bucket - int64(i), "claude", dest, "opus"}
+		if _, err := tx.Exec("INSERT INTO cache_health_5m VALUES(?,?,?,?,1,0,2,1,100,100)", k.bucket, k.provider, k.account, k.model); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			for _, write := range []int64{0, 100} {
+				e := usageEvent{PreviousAccount: "first", visitGap: time.Minute,
+					Totals: usageTotals{Success: 1, Switches: 1, Input: 100, CacheCreation: write}}
+				if err := writeAttemptEvents(tx, k, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			continue
+		}
+		// Only the first legacy bucket has a unique previous account.
+		for _, from := range []string{"first", "second"}[:i] {
+			if err := writeRoute(tx, routingKey{k, from, "switch", "unknown"}, int64(3-i)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeRoute(tx, routingKey{k, "", "failover", "bound"}, 64); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := r.statistics(statisticsRequest((bucket-2)*300, (bucket+1)*300), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var measured, large, switches int64
+	report := out.(statisticsReport)
+	rows := report.Routing
+	if report.HostStarted != r.restore.hostStart.Unix() || len(report.RestartWindows) != 3 ||
+		report.RestartWindows[0].Start != (bucket-2)*300 || report.RestartWindows[2].Start != bucket*300 {
+		t.Fatalf("wrong restart comparison: %+v", report.RestartWindows)
+	}
+	filtered, err := r.statistics(fmt.Appendf(nil, `{"edges":[%d,%d],"provider":"codex"}`, (bucket-2)*300, (bucket+1)*300), now)
+	if err != nil || len(filtered.(statisticsReport).RestartWindows) != 0 {
+		t.Fatalf("restart comparison leaked another provider: %v", err)
+	}
+	for _, row := range rows {
+		n := row["events"].(int64)
+		switch row["kind"] {
+		case "switch":
+			switches += n
+		case "switch_cache":
+			measured += n
+			switch row["detail"] {
+			case "large":
+				large += n
+			case "legacy":
+				large += row["large"].(int64)
+			}
+		case "failover":
+			t.Fatal("legacy host flags must not masquerade as switches")
+		}
+	}
+	if measured != 4 || large != 2 || switches != 6 {
+		t.Fatalf("ambiguous or double-counted cache data: %+v", rows)
+	}
+}
+
 func TestOutcomeCoverageAcrossHostUpgrade(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.db")
 	s := testHistoryStore(t, path)

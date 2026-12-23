@@ -9,6 +9,22 @@ import (
 
 const quotaWaitLimit = 10 * time.Second
 
+// Limit the restart exception to the first inventory and quota checks. This
+// is a window for selecting a policy, not an additional wait budget.
+const startupQuotaWindow = 30 * time.Second
+
+func (r *router) quotaStartup(now time.Time) bool {
+	return r.config.NativeRestore && r.config.Enabled && r.config.AutoRefresh &&
+		!now.Before(r.startedAt) && now.Before(r.startedAt.Add(startupQuotaWindow))
+}
+
+func (r *router) awaitingStartupReading(id string, now time.Time) bool {
+	a, known := r.inventory[id]
+	o := r.readings[id]
+	return r.quotaStartup(now) && (known || !r.inventoryReady) && !a.Disabled && o.Current == nil &&
+		!o.authPaused() && o.LastCheckSuccess.Before(r.startedAt)
+}
+
 func (o *observation) authPaused() bool {
 	return !o.AuthPausedAt.IsZero()
 }
@@ -158,7 +174,9 @@ func (r *router) quotaPending(id string, now time.Time) bool {
 		return false
 	}
 	if !r.inventoryReady || r.hostProxy == nil {
-		return r.starting && r.config.AutoRefresh && r.inventoryError == ""
+		// During boot the first host.auth.list may race host initialization.
+		// The next scan still shares the request's original deadline.
+		return (r.starting && r.config.AutoRefresh && r.inventoryError == "") || r.awaitingStartupReading(id, now)
 	}
 	a, ok := r.inventory[id]
 	if !ok || a.Disabled {
