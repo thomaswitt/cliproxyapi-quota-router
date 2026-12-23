@@ -209,3 +209,57 @@ func TestProgressEpicWaitsForChildren(t *testing.T) {
 		t.Fatal("the last task was dropped after its parent closed", got)
 	}
 }
+
+func TestProgressEpicStartBounds(t *testing.T) {
+	const known, end = 100, 200
+	for _, tc := range []struct {
+		name                               string
+		created, added, started, wantBound int64
+	}{
+		{"missing status", 30, 40, 0, 40},
+		{"missing link", 30, 0, 50, 50},
+		{"only creation known", 30, 0, 0, 30},
+		{"task predates epic", 10, 0, 0, 20},
+		{"task joined later", 30, known + 1, 0, 0},
+		{"joined after closure", 30, 160, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			early := &progressItem{progressIssue: progressIssue{StartedAt: tc.started, CompletedAt: 150},
+				created: tc.created, added: tc.added}
+			dated := &progressItem{progressIssue: progressIssue{StartedAt: known, CompletedAt: known + 10}, added: known - 60}
+			parent := &progressItem{progressIssue: progressIssue{Reason: "COMPLETED", CompletedAt: end},
+				created: 20, expected: 2, linked: 2, children: []*progressItem{early, dated}}
+			e := parent.aggregate(known + 1)
+			if !e.Completed || e.CompletedAt != end || e.Done != 2 || e.Started || e.StartedAt != known ||
+				e.EarliestStart != tc.wantBound || e.Incomplete != (tc.wantBound > 0) {
+				t.Fatalf("unexpected start bounds %+v", e)
+			}
+		})
+	}
+}
+
+func TestProgressEpicNestedStartBounds(t *testing.T) {
+	unknown := &progressItem{progressIssue: progressIssue{CompletedAt: 150}, created: 70, added: 90}
+	dropped := &progressItem{progressIssue: progressIssue{Reason: "NOT_PLANNED"}, created: 30, added: 35, closed: 80}
+	nested := &progressItem{progressIssue: progressIssue{CompletedAt: 160}, issueType: "Epic", created: 20,
+		added: 100, expected: 2, linked: 2, children: []*progressItem{unknown, dropped}}
+	dated := &progressItem{progressIssue: progressIssue{StartedAt: 110, CompletedAt: 140}, added: 50}
+	parent := &progressItem{progressIssue: progressIssue{Reason: "COMPLETED", CompletedAt: 200},
+		created: 10, expected: 2, linked: 2, children: []*progressItem{nested, dated}}
+	e := parent.aggregate(1)
+	if !e.Incomplete || e.EarliestStart != 100 || e.StartedAt != 110 || e.Done != 2 {
+		t.Fatal("the nested epic must respect its own membership date", e)
+	}
+	if n := nested.rollup; !n.Incomplete || n.EarliestStart != 0 || n.StartedAt != 0 || n.Dropped != 1 {
+		t.Fatal("no confirmed start must not create a duration", n)
+	}
+	parent.linked, parent.rollup = 1, nil
+	if e := parent.aggregate(1); e.Completed || e.EarliestStart != 0 {
+		t.Fatal("an unresolved completion cannot have duration bounds", e)
+	}
+	parent.linked, parent.rollup = 2, nil
+	nested.Reason, nested.CompletedAt, nested.closed, nested.rollup = "NOT_PLANNED", 0, 160, nil
+	if e := parent.aggregate(1); !e.Completed || e.Incomplete || e.EarliestStart != 0 || e.Dropped != 1 {
+		t.Fatal("a dropped branch cannot change the measured start", e)
+	}
+}

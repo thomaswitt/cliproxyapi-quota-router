@@ -216,9 +216,13 @@ function planEquivalents(samples, plans = []) {
 
 // Duration spans the full task, even when its start precedes the selected dates.
 function progressDurations(rows) {
-  const times = rows.filter(r => !r.incomplete && r.started_at > 0 && r.completed_at >= r.started_at)
-    .map(r => r.completed_at - r.started_at).sort((a, b) => a - b);
+  return durationDistribution(rows.filter(r => !r.incomplete && r.started_at > 0 && r.completed_at >= r.started_at)
+    .map(r => r.completed_at - r.started_at));
+}
+
+function durationDistribution(times) {
   if (!times.length) return { count: 0 };
+  times.sort((a, b) => a - b);
   function percentile(p) {
     const index = p * (times.length - 1), left = Math.floor(index);
     return times[left] + (times[Math.ceil(index)] - times[left]) * (index - left);
@@ -227,6 +231,27 @@ function progressDurations(rows) {
     count: times.length, mean: times.reduce((a, b) => a + b, 0) / times.length,
     min: times[0], q1: percentile(.25), median: percentile(.5), q3: percentile(.75), max: times.at(-1),
   };
+}
+
+function epicDurationBounds(row) {
+  const { started_at: start, completed_at: end, earliest_start: earliest } = row;
+  if (!(start > 0 && end >= start)) return null;
+  if (!row.incomplete) return [end - start, end - start];
+  if (!(earliest > 0 && earliest <= start)) return null;
+  return [end - start, end - earliest];
+}
+
+// Order statistics and both averages are monotone in each duration. Compute the
+// two ends independently, since the ordering of epics can change between them.
+function epicDurations(rows) {
+  const timed = rows.filter(r => r.bounds);
+  const done = timed.reduce((n, r) => n + r.done, 0);
+  const ends = [0, 1].map(i => {
+    const stats = durationDistribution(timed.map(r => r.bounds[i]));
+    if (done) stats.weighted = timed.reduce((n, r) => n + r.done * r.bounds[i], 0) / done;
+    return stats;
+  });
+  return { count: timed.length, done, ends };
 }
 
 const usageReport = (() => {
@@ -513,6 +538,66 @@ const usageReport = (() => {
     return s.count > 1 ? "Measured range · " + span(s.min, s.max) + ". " : "";
   }
 
+  function epicTime([low, high]) {
+    if (low == null) return "—";
+    const approx = low < high ? "≈ " : "";
+    if (low < 86400) {
+      const a = durationLabel(low), b = durationLabel(high);
+      return a === b ? approx + a : a + " – " + b;
+    }
+    const days = seconds => (seconds / 86400).toFixed(1);
+    const a = days(low), b = days(high);
+    return a === b ? approx + a + (a === "1.0" ? " day" : " days") : a + " – " + b + " days";
+  }
+
+  function filterEpicStarts(rows) {
+    const all = rows.map(r => ({ ...r, bounds: epicDurationBounds(r) }));
+    const known = all.filter(r => r.bounds && !r.incomplete);
+    const exact = !!selectedProject.knownStarts;
+    byId("epicStarts").hidden = !exact && (!known.length || known.length === all.length);
+    byId("allEpics").textContent = all.length === 1 ? "All epics (1)" : "All " + fmt(all.length) + " epics";
+    byId("knownEpics").textContent = fmt(known.length) + " with known starts";
+    byId("allEpics").setAttribute("aria-pressed", String(!exact));
+    byId("knownEpics").setAttribute("aria-pressed", String(exact));
+    return exact ? known : all;
+  }
+
+  function epicMetrics(rows) {
+    const { count, done, ends } = epicDurations(rows);
+    const field = key => epicTime(ends.map(s => s[key]));
+    const largest = rows.find(r => r.bounds && r.done);
+    const share = largest && observedShare(largest.done, done);
+    const ranges = rows.filter(r => r.bounds && r.incomplete).length;
+    const coverage = ranges ? fmt(count - ranges) + " exact · " + fmt(ranges) + (ranges === 1 ? " range" : " ranges")
+      : "Measured " + fmt(count) + " of " + fmt(rows.length);
+    metrics("progressDurations", [
+      ["Median per epic", field("median"), coverage, "metric-good"],
+      ["Average per epic", field("mean"), "Each epic counts once"],
+      ["Average weighted by sub-issues", field("weighted"),
+        largest ? "#" + largest.issue + " accounts for " + share + " of the weight" : "No eligible sub-issues", "epicWeighted"],
+    ]);
+    const groups = [
+      ["Small", "1–3", 1, 3], ["Medium", "4–10", 4, 10],
+      ["Large", "11–20", 11, 20], ["XL", "21+", 21, Infinity],
+    ];
+    byId("epicSizes").hidden = !rows.some(r => r.done);
+    summaryTable("epicSizeRows", ["Size", "Sub-issues done", "Epics timed", "Average", "Median"],
+      groups.map(([name, label, min, max]) => {
+        const group = rows.filter(r => r.done >= min && r.done <= max);
+        const s = epicDurations(group);
+        return [name, label, fmt(s.count) + " of " + fmt(group.length),
+          epicTime(s.ends.map(t => t.mean)), epicTime(s.ends.map(t => t.median))];
+      }));
+    return { count, done, ends, ranges };
+  }
+
+  function epicWeight(value, total, color) {
+    const meter = el("div", undefined, "projectMeter");
+    if (total && value != null) meter.append(bar([[value, color]], total));
+    meter.append(el("span", value != null ? observedShare(value, total) : "—"));
+    return meter;
+  }
+
   function progressIssues(issues, epics, tracked) {
     const cards = byId("progressCards");
     const mode = !tracked && selectedProject.mode === "worked" ? "in_progress" : selectedProject.mode || "in_progress";
@@ -585,7 +670,8 @@ const usageReport = (() => {
     return { rows, mode };
   }
 
-  function progressTable(p, rows, epic, open) {
+  function progressTable(p, rows, epic, open, weights) {
+    byId("progressRows").setAttribute("data-weights", String(!!weights));
     if (!rows.length) return byId("progressRows").replaceChildren(el("small", "No matches for this period."));
     const link = (n, name) => {
       const node = issueLink(p.github_repo, n);
@@ -597,8 +683,9 @@ const usageReport = (() => {
       return r.started_at > 0 && end >= r.started_at ? end - r.started_at : null;
     };
     const max = rows.reduce((v, r) => Math.max(v, r.incomplete ? 0 : elapsedTime(r)), 0);
-    const headers = [epic ? "Epic" : "Issue", epic ? "First task" : "Started",
-      open ? "In progress" : "Completed", "Elapsed time"];
+    const headers = weights
+      ? ["Epic", "First recorded start", "Completed", "Epic duration", "Equal weight", "By sub-issues"]
+      : [epic ? "Epic" : "Issue", epic ? "First task" : "Started", open ? "In progress" : "Completed", "Elapsed time"];
     summaryTable("progressRows", headers, rows.map(r => {
       const title = el("div", undefined, "issuePart");
       if (!epic && r.parent) title.append(link(r.parent, r.parent_title), el("span", " › ", "issueNext"));
@@ -608,8 +695,22 @@ const usageReport = (() => {
         caption.title = r.title;
         title.append(caption);
       }
-      if (epic) title.append(el("small", fmt(r.done) + " done · " + fmt(r.remaining) + " open · " +
-        fmt(r.dropped) + " dropped" + (r.incomplete ? " · Partial history" : ""), r.incomplete ? "metric-warn" : ""));
+      if (epic) {
+        const parts = [fmt(r.done) + " done"];
+        if (open || r.remaining) parts.push(fmt(r.remaining) + " open");
+        if (open || r.dropped) parts.push(fmt(r.dropped) + " dropped");
+        if (r.incomplete) parts.push("Partial history");
+        title.append(el("small", parts.join(" · ")));
+      }
+      if (weights) {
+        const duration = r.bounds ? epicTime(r.bounds) : r.started_at > 0 && r.started_at <= r.completed_at ?
+          "≥ " + durationLabel(r.completed_at - r.started_at, true) : "—";
+        const time = el("span", duration, r.incomplete ? "metric-warn" : "");
+        if (r.bounds && r.incomplete) time.title = "Earliest possible start · " + stamp(r.earliest_start);
+        return [title, r.started_at ? stamp(r.started_at) : "—", stamp(r.completed_at), time,
+          epicWeight(r.bounds && 1, weights.count, "var(--green)"),
+          epicWeight(r.bounds && r.done, weights.done, "#c6abed")];
+      }
       let end = r.completed_at ? stamp(r.completed_at) : r.in_progress ? "In progress" : r.open ? "Open" : "—";
       if (open && r.active_issues?.length) {
         end = el("span", undefined, "progressLinks");
@@ -654,7 +755,8 @@ const usageReport = (() => {
     if (epic) {
       mode = scope;
       rows = p.epics.filter(r => r[scope]).sort((a, b) => open ?
-        Number(b.in_progress) - Number(a.in_progress) || a.issue - b.issue : b.completed_at - a.completed_at);
+        Number(b.in_progress) - Number(a.in_progress) || a.issue - b.issue :
+        b.done - a.done || b.completed_at - a.completed_at);
       heading = open ? "Open epics" : "Completed epics";
       context = open ? fmt(rows.filter(r => r.in_progress).length) + " in progress at period end"
         : "Epic and all its tasks closed · Dropped tasks shown separately";
@@ -663,17 +765,35 @@ const usageReport = (() => {
       ({ rows, mode } = progressIssues(p.issues.filter(included), p.epics.filter(included), tracked));
       [heading, context] = progressModes[mode];
     }
+    const showTimes = mode === "completed" && rows.length > 0;
+    byId("progressTiming").hidden = !showTimes;
+    byId("progressTimingTitle").textContent = epic ? "Epic completion time" : "Issue completion time";
+    byId("progressDurations").setAttribute("data-epics", String(epic));
+    byId("epicSizes").hidden = byId("epicStarts").hidden = true;
+    let weights, note = "";
+    if (showTimes && epic) {
+      rows = filterEpicStarts(rows);
+      weights = epicMetrics(rows);
+      const done = rows.reduce((n, r) => n + r.done, 0);
+      context = rows.length ? fmt(done) + (done === 1 ? " completed sub-issue" : " completed sub-issues") :
+        "Choose All epics to include incomplete histories.";
+      if (weights.ranges) note += "A sub-issue may have started before the first recorded start. ";
+      if (weights.count < rows.length) note += fmt(rows.length - weights.count) + " excluded from timing. ";
+      if (weights.count > 1) {
+        const field = key => epicTime(weights.ends.map(s => s[key]));
+        note += "Middle 50% · " + field("q1") + " to " + field("q3") +
+          " · Shortest " + field("min") + " · Longest " + field("max") + ". ";
+      }
+    } else if (showTimes) note = durationMetrics(rows);
+    byId("progressDurations").hidden = !rows.length;
     byId("progressHeading").textContent = heading + " · " + fmt(rows.length);
     byId("progressContext").textContent = context;
-    const showTimes = mode === "completed" && rows.length > 0;
-    byId("progressDurations").hidden = !showTimes;
-    let note = showTimes ? durationMetrics(rows) : "";
     if (scope === "repo" && (p.dropped || p.unresolved))
       note += fmt(p.dropped) + " dropped · " + fmt(p.unresolved) + " unknown close reasons excluded. ";
-    note += epic ? "Elapsed since the first task started. ≥ marks a minimum." :
-      "Elapsed since the first move to In progress, including pauses.";
+    if (open) note += "Elapsed since the first task started. ≥ marks a minimum.";
+    if (!epic) note += "Elapsed since the first move to In progress, including pauses.";
     byId("progressFootnote").textContent = note;
-    progressTable(p, rows, epic, open);
+    progressTable(p, rows, epic, open, weights);
   }
 
   function metrics(id, entries) {
@@ -2395,7 +2515,7 @@ const usageReport = (() => {
     if (leaving && savedFilters) {
       Object.assign(filters, savedFilters);
       savedFilters = undefined;
-      for (const id of ["projectRows", "progressProjects", "progressRows", "progressGroups"])
+      for (const id of ["projectRows", "progressProjects", "progressRows", "progressGroups", "epicSizeRows", "progressDurations"])
         byId(id).replaceChildren();
       byId("projectName").textContent = "";
     }
@@ -2582,6 +2702,11 @@ const usageReport = (() => {
     if (!selectedProject?.progress) return;
     selectedProject.scope = value;
     selectedProject.parent = undefined;
+    if (report) renderProgress();
+  });
+  select("epicStarts", value => {
+    if (selectedProject?.scope !== "completed") return;
+    selectedProject.knownStarts = value === "known";
     if (report) renderProgress();
   });
   byId("projectGroup").onclick = event => {

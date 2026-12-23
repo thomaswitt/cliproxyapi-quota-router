@@ -271,7 +271,16 @@
                 <small id="progressChecked"></small>
               </div>
               <div id="progressCards" role="group" aria-label="Issue activity"></div>
-              <div id="progressDurations" class="statsKPI statsChart" hidden></div>
+              <div id="progressTiming" hidden>
+                <div class="statsHeading">
+                  <h3 id="progressTimingTitle"></h3>
+                  <div class="segments" role="group" aria-label="Epic start dates" id="epicStarts" hidden>
+                    <button value="all" aria-pressed="true" id="allEpics">All epics</button>
+                    <button value="known" aria-pressed="false" id="knownEpics">Known starts</button>
+                  </div>
+                </div>
+                <div id="progressDurations" class="statsKPI statsChart" aria-live="polite"></div>
+              </div>
               <section class="statsChart">
                 <div class="statsHeading">
                   <h3 id="progressHeading"></h3>
@@ -280,6 +289,13 @@
                 <div id="progressGroups" role="group" aria-label="Filter by parent"></div>
                 <div id="progressRows" class="statsScroll"></div>
                 <small id="progressFootnote"></small>
+              </section>
+              <section id="epicSizes" class="statsChart" hidden>
+                <div class="statsHeading">
+                  <h3>Completion time by epic size</h3>
+                  <small>Size counts completed sub-issues</small>
+                </div>
+                <div id="epicSizeRows" class="statsScroll"></div>
               </section>
             </div>
             <div class="statsChart statsKPI" id="projectTotals"></div>

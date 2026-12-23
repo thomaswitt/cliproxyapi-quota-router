@@ -1037,6 +1037,66 @@ test("Progress uses interpolated quartiles across complete, timed closures only"
   assert.equal(ui.progressDurations(rows.slice(5)).count, 0);
 });
 
+test("Epic time bounds use independently sorted medians and only completed sub-issue weights", () => {
+  const { ui } = setup();
+  const row = { completed_at: 300, started_at: 200, done: 2, dropped: 20 };
+  const missing = { ...row, incomplete: true };
+  assert.equal(ui.epicDurationBounds(missing), null);
+  assert.equal(ui.epicDurationBounds({ ...missing, earliest_start: 220 }), null);
+  assert.equal(ui.epicDurationBounds({ ...missing, started_at: 0, earliest_start: 50 }), null);
+  assert.equal(ui.epicDurationBounds({ ...row, started_at: 301 }), null);
+  const timed = [{ ...missing, earliest_start: 50 }, { ...row, started_at: 150, done: 3 },
+    { ...row, started_at: 100, done: 5 }, { ...missing, done: 45 }]
+    .map(r => ({ ...r, bounds: ui.epicDurationBounds(r) }));
+  const { count, done, ends } = ui.epicDurations(timed);
+  assert.equal(count, 3);
+  assert.equal(done, 10);
+  assert.deepEqual([...ends].map(x => [x.median, x.mean, x.weighted]), [[150, 150, 165], [200, 200, 195]]);
+  assert.equal(ui.epicDurations([{ bounds: [90, 90], done: 0 }]).ends[0].weighted, undefined);
+  assert.equal(ui.epicDurations([]).count, 0);
+});
+
+test("Completed epics show size and timing, preserving known-only selection on date changes", async () => {
+  const day = 86400, end = 110 * day;
+  const epic = (issue, done, days) => ({ issue, done, dropped: 1, remaining: 0,
+    title: "Work " + issue, completed_at: end, started_at: end - days * day, completed: true });
+  const partial = { ...epic(1, 21, 60), earliest_start: end - 80 * day, incomplete: true };
+  const progress = { project_id: "one", github_repo: "owner/repo", complete: true, issues: [],
+    epics: [partial, epic(2, 3, 2), epic(3, 4, 4), epic(4, 10, 6), epic(5, 11, 8), epic(6, 20, 10)] };
+  const { ui, elements } = setup(async () => ({
+    ok: true, json: () => ({ available: true, enabled: true, usage: [],
+      projects: { available: true, rows: [], progress_projects: [progress], progress } }),
+  }));
+  const report = vm.runInContext('key = "fixture"; provider = "projects"; selectedProject = {id:"one",progress:true,scope:"completed"}; usageReport', ui);
+  const click = async (id, value) => {
+    elements[id].onclick({ target: { closest: () => ({ value, getAttribute() {} }) } });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await report.refresh();
+  assert.equal(elements.progressTimingTitle.textContent, "Epic completion time");
+  assert.match(renderedText(elements.progressDurations), /Median per epic 7.0 days 5 exact · 1 range/);
+  assert.match(renderedText(elements.progressDurations), /Average per epic 15.0 – 18.3 days/);
+  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days 16.67% 30.43%/);
+  assert.match(renderedText(elements.epicSizeRows), /Small 1–3 1 of 1 .*Medium 4–10 2 of 2 5.0 days .*Large 11–20 2 of 2 .*XL 21\+ 1 of 1/);
+  await click("epicStarts", "known");
+  assert.match(renderedText(elements.progressDurations), /Average per epic 6.0 days/);
+  assert.match(renderedText(elements.progressRows), /20% 41.67%/);
+  assert.doesNotMatch(renderedText(elements.progressRows), /Partial history/);
+  assert.match(renderedText(elements.epicSizeRows), /XL 21\+ 0 of 0 — —/);
+  progress.epics = [partial];
+  await click("statsRange", "week");
+  assert.equal(elements.epicStarts.hidden, false);
+  assert.equal(elements.knownEpics["aria-pressed"], "true");
+  assert.equal(elements.progressDurations.hidden, true);
+  assert.match(renderedText(elements.progressRows), /No matches/);
+  await click("epicStarts", "all");
+  assert.equal(elements.progressDurations.hidden, false);
+  assert.match(renderedText(elements.progressRows), /60.0 – 80.0 days 100% 100%/);
+  await click("progressScope", "open");
+  assert.equal(elements.progressTiming.hidden, true);
+  assert.equal(elements.epicSizes.hidden, true);
+});
+
 test("Progress loads outside local usage, separates tracked and repo dates, and restores usage filters", async () => {
   const now = Math.floor(Date.now() / 1000);
   const repo = { project_id: "one", project: "example", github_repo: "owner/example" };
@@ -1087,6 +1147,7 @@ test("Progress loads outside local usage, separates tracked and repo dates, and 
   assert.equal(elements.progressCards.children.length, 4);
   assert.match(renderedText(elements.progressCards.children[0]), /0 epics/);
   elements.progressCards.children[3].onclick();
+  assert.equal(elements.progressTimingTitle.textContent, "Issue completion time");
   assert.match(renderedText(elements.progressRows), /#8 .*#1 <b>Feature<\/b> .*1d/);
   assert.doesNotMatch(renderedText(elements.progressRows), /Not tracked/);
   assert.match(renderedText(elements.progressDurations), /Median 1d .*Measured 1 of 1/);

@@ -50,6 +50,7 @@ type progressIssue struct {
 
 type progressEpic struct {
 	progressIssue
+	EarliestStart     int64   `json:"earliest_start,omitempty"`
 	TrackedInProgress bool    `json:"tracked_in_progress"`
 	Done              int     `json:"done"`
 	Remaining         int     `json:"remaining"`
@@ -112,6 +113,7 @@ type progressItem struct {
 	expected, linked       int
 	children               []*progressItem
 	rollup                 *progressEpic
+	possibleStart          int64
 }
 
 // The issue's current stateReason describes the latest closure only.
@@ -273,8 +275,12 @@ func (i *progressItem) aggregate(first int64) *progressEpic {
 	}
 	e := &progressEpic{progressIssue: i.progressIssue, ActiveIssues: []int64{}, Total: len(i.children)}
 	i.rollup = e
+	i.possibleStart = 0
 	if i.isEpic() {
 		e.StartedAt = 0
+	} else if i.CompletedAt > 0 && i.StartedAt == 0 {
+		// An ordinary task may itself have started before its first follow-up.
+		i.possibleStart = i.created
 	}
 	e.Incomplete = i.expected != i.linked
 	e.TrackedInProgress = i.Tracked && i.InProgress
@@ -285,7 +291,7 @@ func (i *progressItem) aggregate(first int64) *progressEpic {
 			nested := c.aggregate(first)
 			item = nested.progressIssue
 			active = nested.TrackedInProgress
-			e.Incomplete = e.Incomplete || nested.Incomplete
+			e.Incomplete = e.Incomplete || (nested.Open && nested.Incomplete)
 		}
 		// Nested epics have their own activity. Only roll up ordinary tasks
 		// to avoid double-counting the same work in the tracked overview.
@@ -311,13 +317,24 @@ func (i *progressItem) aggregate(first int64) *progressEpic {
 			e.Incomplete = true
 			e.Remaining++
 		}
-		if item.StartedAt == 0 || c.added == 0 {
-			// A missing addition date cannot establish how long this task
-			// belonged to the epic. Other dated tasks still give a lower bound.
-			e.Incomplete = e.Incomplete || item.CompletedAt != 0 || item.StartedAt != 0
+		// Unknown starts can extend the measured duration only as far back as
+		// both issues existed and the task could have belonged to this parent.
+		joined := max(i.created, c.created, c.added)
+		if item.CompletedAt > 0 && joined > item.CompletedAt {
 			continue
 		}
-		s := max(item.StartedAt, c.added, i.created)
+		undated := item.StartedAt == 0 || c.added == 0
+		if c.possibleStart > 0 || (undated && (item.CompletedAt > 0 || item.StartedAt > 0)) {
+			possible := max(joined, cmp.Or(c.possibleStart, item.StartedAt))
+			if i.possibleStart == 0 || possible < i.possibleStart {
+				i.possibleStart = possible
+			}
+			e.Incomplete = e.Incomplete || possible == 0
+		}
+		if undated {
+			continue
+		}
+		s := max(item.StartedAt, joined)
 		if item.CompletedAt > 0 && s > item.CompletedAt {
 			continue
 		}
@@ -330,6 +347,15 @@ func (i *progressItem) aggregate(first int64) *progressEpic {
 	e.Open = i.Open || (i.Reason == "COMPLETED" && e.Remaining > 0)
 	if e.Open || i.CompletedAt == 0 || i.expected != i.linked {
 		e.CompletedAt = 0
+	}
+	if e.StartedAt > 0 && i.possibleStart >= e.StartedAt {
+		i.possibleStart = 0
+	}
+	if i.possibleStart > 0 {
+		e.Incomplete = true
+		if e.CompletedAt > 0 && e.StartedAt > 0 {
+			e.EarliestStart = i.possibleStart
+		}
 	}
 	e.Completed = e.CompletedAt >= first && e.CompletedAt != 0
 	slices.Sort(e.ActiveIssues)

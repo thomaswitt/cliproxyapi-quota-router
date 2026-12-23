@@ -197,7 +197,11 @@ Choose **Projects → your repository → Progress**. The dates follow the brows
 
 GitHub's **Epic** issue type identifies epics. For untyped issues, a title starting with `EPIC:` or a top-level issue with children also qualifies. Epic timing starts with the first task in progress while it belongs to the epic and ends when the epic and its last task have closed. Counts show direct children. Nested tasks can delay completion. The dashboard warns when later changes to parent links could affect historical totals.
 
-Elapsed time includes nights and pauses. The duration summary uses completed work with known starts. It shows the average, median, middle 50%, shortest and longest durations, and the number measured. A minimum duration marked **≥** is excluded. Select **Usage → GitHub issue** to inspect API cost estimates for the selected period.
+Elapsed time includes nights and pauses. **Issue completion time** uses completed issues with known starts. It shows the average, median, middle 50%, shortest and longest durations, and the number measured. Select **Usage → GitHub issue** to inspect API cost estimates for the selected period.
+
+**Epic completion time** compares the median and mean across epics with a second mean weighted by completed direct sub-issues. An epic with ten completed tasks has twice the weight of an epic with five. The result is still the duration of a whole epic. Dropped tasks carry no weight. The size table groups epics by the same count and gives each timed epic equal weight within its group.
+
+When a task has no recorded start but could have begun before the first recorded task, **All epics** shows a range. The short end uses the first confirmed task start. The long end uses the earliest possible start based on creation and parent links. A task added later cannot move a confirmed start backwards. Choose **with known starts** to exclude uncertain epics. A blank duration or a minimum marked **≥** stays out of the calculations.
 
 Removing `--progress` from the schedule stops refreshes. The progress cache persists separately from the 90-day usage data and remains visible until removed. To remove it for a repository, stop its scheduled sync, back up the database, and run these statements on the private history database with the correct lowercase repository name.
 

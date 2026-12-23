@@ -191,6 +191,16 @@ a.issueLink:hover, a.issueLink:focus-visible { text-decoration: underline; }
 #progressCards [aria-pressed=true] strong { color: var(--green); }
 #progressCards strong span { font-size: .73em; white-space: nowrap; letter-spacing: normal; }
 #progressDurations strong { font-size: clamp(16px, 1.7vw, 22px); }
+#progressTiming { margin-top: 20px; }
+#projectsContent #progressDurations { margin-top: 10px; }
+#progressDurations[data-epics=true] { grid-template-columns: 1fr 1.05fr 1.25fr; }
+#progressDurations[data-epics=true] strong { font-size: clamp(20px, 2.2vw, 28px); }
+#progressDurations small { display: block; margin-top: 4px; }
+.epicWeighted { color: #c6abed; }
+#progressRows[data-weights=true] .projectMeter { gap: 7px; }
+#progressRows[data-weights=true] .projectMeter span { min-width: 52px; }
+#epicSizeRows { margin-bottom: 0; }
+#epicSizeRows tbody tr:last-child > * { border-bottom: 0; }
 #progressGroups { margin: 14px 0; }
 #progressGroups select { max-width: 100%; font-size: 13px; }
 #progressGroups button {
@@ -216,6 +226,10 @@ a.issueLink:hover, a.issueLink:focus-visible { text-decoration: underline; }
 @media (min-width: 821px) {
   #progressRows tbody th { width: 43%; }
   #progressRows td:last-child { width: 23%; }
+  #progressRows[data-weights=true] tbody th { width: 32%; }
+  #progressRows[data-weights=true] td:nth-last-child(-n+2) { width: 16%; }
+  #progressRows[data-weights=true] thead th { white-space: normal; }
+  #progressRows[data-weights=true] td:nth-child(4) { font-weight: 600; }
 }
 .refusalRows th { overflow-wrap: anywhere; }
 .refusalRows .issueLink { margin-left: 8px; color: var(--green); }
@@ -279,7 +293,10 @@ dialog.statsDialog {
   #progressCards { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   #progressCards button { padding: 10px; }
   #progressRows .progressLinks { justify-content: flex-start; }
-  #projectsContent #progressRows td:last-child { grid-column: 1 / -1; }
+  #projectsContent #progressRows[data-weights=false] td:last-child,
+  #projectsContent #progressRows[data-weights=true] td:nth-child(4) { grid-column: 1 / -1; }
+  #progressDurations[data-epics=true] { grid-template-columns: 1fr; gap: 10px; }
+  #progressDurations[data-epics=true] > div + div { border: 0; padding: 10px 0 0; border-top: 1px solid var(--line); }
   #projectsContent .statsChart { padding: 14px; }
   #projectsContent .statsStack, #projectsContent .statsStack tfoot { display: block; }
   #projectsContent .statsStack :is(tbody, tfoot) tr {
