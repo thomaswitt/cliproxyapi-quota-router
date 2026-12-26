@@ -208,12 +208,27 @@ a {
 .reviewNotice strong { margin-right: 10px; }
 .reviewNotice b { color: var(--ink); font-size: 14px; }
 .reviewNotice small { display: block; margin-top: 2px; font-size: 13px; }
-.reviewNotice a { color: inherit; font-size: 14px; font-weight: 650; text-decoration: none; }
-.reviewNotice a:hover { text-decoration: underline; }
+.noticeLink { color: inherit; font-size: 14px; font-weight: 650; text-decoration: none; }
+.noticeLink:hover { text-decoration: underline; }
+.signIn {
+  display: inline-block;
+  padding: 5px 11px;
+  border-radius: 8px;
+  background: var(--amber);
+  color: var(--bg);
+  font-size: 13px;
+  font-weight: 650;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.signIn:hover { background: var(--ink); }
+.routing .signIn { margin-left: 10px; }
+.activeConnection .signIn { grid-column: 1 / -1; justify-self: start; margin: 5px 0 0; }
 @media (max-width: 760px) {
   .reviewNotice { flex-wrap: wrap; align-items: flex-start; gap: 7px 10px; }
+  .reviewNotice p { flex-basis: calc(100% - 35px); }
   .reviewNotice strong { display: block; }
-  .reviewNotice a { margin-left: 35px; flex-basis: 100%; }
+  .noticeLink { margin-left: 35px; }
 }
 #forecastCards {
   display: grid;

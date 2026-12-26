@@ -697,6 +697,14 @@ function quotaWarning(a, now) {
   return a.error;
 }
 
+function signInLink(name) {
+  const link = el("a", "Sign in ↗", "signIn");
+  link.href = "/management.html#/oauth";
+  link.target = "_top";
+  link.setAttribute("aria-label", "Sign in via OAuth for " + name);
+  return link;
+}
+
 // Only the host's confirmed hold warrants an appeal link. A failed quota
 // check can also mean expired credentials, and a refusal is request-specific.
 function claudeNotice(a, now) {
@@ -709,13 +717,14 @@ function claudeNotice(a, now) {
     detail: "Sign in with this account to request a review" + previous,
     action: "Review on Claude.ai", href: "https://claude.ai/restricted",
   };
+  const accessActions = { action: "Open Claude", href: "https://claude.ai/", signIn: true };
   if (!a.disabled && a.auto_refresh_paused) {
     const denied = Date.parse(a.auth_paused_at);
     const reason = denied <= now ? "Quota check denied at " + shortTime(denied, now) : "Repeated quota checks denied";
     return {
       title: quotaPauseLabel(),
       detail: reason + previous + ". Sign in again or open this account and refresh its quota.",
-      action: "Open Claude", href: "https://claude.ai/",
+      ...accessActions,
     };
   }
   const failed = Date.parse(a.last_check_error);
@@ -723,7 +732,7 @@ function claudeNotice(a, now) {
       (!a.last_check_success || failed > Date.parse(a.last_check_success))) return {
     title: "Check Claude access",
     detail: "Quota check denied at " + shortTime(failed, now) + previous + ". Check your email and sign in.",
-    action: "Open Claude", href: "https://claude.ai/",
+    ...accessActions,
   };
   if (flagged) return {
     title: "Claude declined a request",
@@ -747,12 +756,13 @@ function drawClaudeNotices(accounts, now) {
     const row = el("div", undefined, notice.restricted ? "reviewNotice restricted" : "reviewNotice");
     const message = el("p");
     message.append(el("strong", notice.title), el("b", notice.account), el("small", notice.detail));
-    const link = el("a", notice.action + " ↗");
+    const link = el("a", notice.action + " ↗", "noticeLink");
     link.href = notice.href;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.setAttribute("aria-label", notice.action + " for " + notice.account);
     row.append(message, link);
+    if (notice.signIn) row.append(signInLink(notice.account));
     return row;
   }));
 }
@@ -1887,6 +1897,7 @@ function cardHeader({ account: a, state, light, upNext, blocked, count, quotaCla
   if (blocked && count)
     routing.append(el("small", blocked + " for new requests", quotaClass || "warn"));
   if (limits.length) routing.append(el("small", modelLimitText(limits), "warn"));
+  if (a.requiresSignIn && !a.disabled && !a.accountRestricted) routing.append(signInLink(label(a)));
   identity.append(routing);
   return identity;
 }
@@ -2191,7 +2202,8 @@ function drawConnections(routes, badges, plans, now) {
 function drawConnection(route, preferred, plan, now) {
   const a = route.account;
   const content = byId("accountContent");
-  const focused = [...content.querySelectorAll("button, .routeBadge")].indexOf(document.activeElement);
+  const selector = document.activeElement?.tagName === "A" ? "a" : "button, .routeBadge";
+  const focused = [...content.querySelectorAll(selector)].indexOf(document.activeElement);
   const row = el("article", undefined, "row" + (route.count ? " activeConnection" : ""));
   const windows = el("div", undefined, "quotaPair");
   const horizon = snapshot.forecast?.horizon_minutes;
@@ -2229,7 +2241,7 @@ function drawConnection(route, preferred, plan, now) {
   if (a.usage) row.append(usageDetails(a.usage, a));
   content.replaceChildren(row);
   if (focused >= 0)
-    content.querySelectorAll("button, .routeBadge")[focused]?.focus({ preventScroll: true });
+    content.querySelectorAll(selector)[focused]?.focus({ preventScroll: true });
 }
 
 function workerWait(data, selected, now) {

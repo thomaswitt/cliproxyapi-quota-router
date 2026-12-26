@@ -171,6 +171,41 @@ function connection(id, priority, fields = {}) {
   return { ...account, id, priority, active: {}, policy: {}, ...fields };
 }
 
+test("the connection dialog links to OAuth Login when the host requires sign-in", () => {
+  const signIn = fields => {
+    const row = connection("work", 1, { email: "work@example.test", ...fields });
+    const header = ui.cardHeader(ui.routeOrder([row], now)[0], null, now);
+    return header.children.flatMap(node => node.children).find(node => node.href);
+  };
+  for (const provider of ["claude", "codex"]) {
+    const link = signIn({ provider, requiresSignIn: true, error: "Quota service returned HTTP 429" });
+    assert.equal(link.href, "/management.html#/oauth");
+    assert.equal(link.target, "_top");
+    assert.equal(link["aria-label"], "Sign in via OAuth for work@example.test");
+  }
+  assert.equal(signIn({ error: "Quota service returned HTTP 429" }), undefined);
+  assert.equal(signIn({ requiresSignIn: true, disabled: true }), undefined);
+});
+
+test("Claude access notices offer OAuth Login alongside Claude, unlike reviews and feedback", () => {
+  const { ui, elements } = createDashboard();
+  const notices = [
+    connection("paused", 1, { auto_refresh_paused: true, auth_paused_at: at }),
+    connection("denied", 1, { last_check_error_class: "authentication", last_check_error: at }),
+    connection("hold", 1, { accountRestricted: true, disabled: true, requiresSignIn: true }),
+    connection("refusal", 1, { last_refusal_at: at }),
+  ];
+  ui.drawClaudeNotices(notices, now);
+  const [paused, denied, hold, refusal] = elements.claudeNotices.children;
+  for (const row of [paused, denied]) {
+    assert.equal(row.children[1].href, "https://claude.ai/");
+    assert.equal(row.children[2].href, "/management.html#/oauth");
+    assert.equal(row.children[2].target, "_top");
+  }
+  assert.equal(hold.children.length, 2);
+  assert.equal(refusal.children.length, 2);
+});
+
 test("only disabled Claude credentials with an explicit host hold show the review link", async () => {
   const accounts = ["hold", "restart", "manual", "active", "unknown", "codex"].map(id =>
     connection(id, 1, { provider: id === "codex" ? "codex" : "claude", sample: { used: 100, reset, at } }));
