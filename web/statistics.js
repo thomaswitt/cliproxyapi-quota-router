@@ -845,11 +845,6 @@ const usageReport = (() => {
     byId(id).replaceChildren(table);
   }
 
-  function modelLabel(name) {
-    return name.replace(/^claude-(opus|sonnet|haiku)-(\d+)-(\d+)$/i,
-      (_, family, major, minor) => family[0].toUpperCase() + family.slice(1) + " " + major + "." + minor);
-  }
-
   function modelTag(name) {
     const tag = el("span", modelLabel(name), "statsKey");
     tag.style.setProperty("--model-color", modelStyle(name).color);

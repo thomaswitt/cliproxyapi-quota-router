@@ -669,6 +669,106 @@ test("warnings name the active account while missing backup readings keep the po
   assert.equal(render().children[1].children[0].textContent, "Serving now");
 });
 
+test("Claude model labels distinguish versions from dates in both naming schemes", () => {
+  for (const [id, label] of [
+    ["claude-3-5-haiku-20241022", "Haiku 3.5 · 2024-10-22"],
+    ["claude-3-7-sonnet-20250219", "Sonnet 3.7 · 2025-02-19"],
+    ["claude-opus-4-20250514", "Opus 4 · 2025-05-14"],
+    ["claude-sonnet-4-20250514", "Sonnet 4 · 2025-05-14"],
+    ["claude-opus-4-1-20250805", "Opus 4.1 · 2025-08-05"],
+    ["claude-haiku-4-5-20251001", "Haiku 4.5 · 2025-10-01"],
+    ["claude-opus-5", "Opus 5"],
+    ["claude-opus-5-5", "Opus 5.5"],
+    ["claude-sonnet-5-6", "Sonnet 5.6"],
+    ["claude-opus-5-6-custom", "claude-opus-5-6-custom"],
+    ["gpt-5-20250807", "gpt-5-20250807"],
+  ]) assert.equal(ui.modelLabel(id), label);
+});
+
+test("routing preview keeps exact model IDs and the tab selection while grouping dated releases last", () => {
+  const dated = "claude-opus-4-20250514", opus = "claude-opus-5-5", latest = "claude-opus-5-6";
+  const routes = [{ account: connection("a", 1, {
+    models: ["claude-3-7-sonnet-20250219", dated, opus, latest], active: { [latest]: 1 },
+  }) }];
+  const choose = select => ui.chooseModel(select, routes, routes[0].account.models);
+  const select = element();
+  select.dataset.savedModel = opus;
+  assert.equal(choose(select), opus);
+  const [first, second, group] = select.children;
+  assert.deepEqual([first.value, second.value], [opus, latest]);
+  assert.equal(group.label, "Dated releases");
+  assert.equal(group.children[0].textContent, "Opus 4 · 2025-05-14");
+  assert.equal(group.children[0].value, dated);
+  assert.equal(group.children[1].textContent, "Sonnet 3.7 · 2025-02-19");
+  select.value = dated;
+  routes[0].account.models.push("claude-sonnet-5");
+  assert.equal(choose(select), dated);
+  assert.equal(choose(element()), latest);
+  routes[0].account.active = {};
+  assert.equal(choose(element()), opus);
+  routes[0].account.models = [dated, "claude-3-7-sonnet-20250219"];
+  assert.equal(choose(element()), dated);
+});
+
+test("a shared session order hides the picker and keeps the ranking independent of saved selections", () => {
+  const { ui, elements } = createDashboard();
+  vm.runInContext("snapshot.settings = { routing_supported: true, claude_routing: true }", ui);
+  const accounts = [
+    connection("a", 1, { forecast: { rank: 2 } }),
+    connection("b", 2, { models: ["sonnet", "opus"], forecast: { rank: 1 } }),
+    connection("off", 3, { disabled: true, models: ["old"] }),
+    connection("login", 4, { requiresSignIn: true, models: ["other"] }),
+  ];
+  const refresh = () => {
+    const routes = ui.routeOrder(accounts, now);
+    ui.drawSessionOrder(routes, "claude", now);
+    return routes.find(r => r.account.id === "b");
+  };
+  ui.document.getElementById("claudeModel").dataset.savedModel = "sonnet";
+  const first = refresh();
+  assert.equal(elements.claudeModel.hidden, true);
+  assert.equal(elements.claudeOrderLabel.textContent, "Claude · New session order");
+  assert.deepEqual(elements.claudeChoices.children.map(c => c.dataset.choice), ["b", "a"]);
+  assert.equal(first.state, "Choice for new sessions · #1");
+  vm.runInContext('provider = "claude"', ui);
+  accounts[1].models = ["opus"];
+  refresh();
+  assert.equal(elements.claudeModel.hidden, false);
+  assert.equal(elements.claudeOrderLabel.textContent, "Claude routing preview");
+  assert.equal(elements.claudeModel.value, "sonnet");
+  assert.deepEqual(elements.claudeChoices.children.map(c => c.dataset.choice), ["a"]);
+  accounts[1].models = models;
+  refresh();
+  assert.equal(elements.claudeModel.hidden, true);
+  assert.equal(elements.claudeOrderLabel.textContent, "New session order");
+  assert.deepEqual(elements.claudeChoices.children.map(c => c.dataset.choice), ["b", "a"]);
+});
+
+test("the Codex picker follows effective model retry times, including expiry and overlapping limits", () => {
+  const { ui, elements } = createDashboard();
+  vm.runInContext("snapshot.settings = { routing_supported: true, codex_routing: true }", ui);
+  const a = connection("a", 1, { provider: "codex", models: ["x", "y"], forecast: { rank: 1 } });
+  const refresh = (at = now) => {
+    ui.drawSessionOrder(ui.routeOrder([a], at), "codex", at);
+    return elements.codexModel.hidden;
+  };
+  const later = new Date(Date.parse(reset) + 60_000).toISOString();
+  a.cooldowns = [{ scope: "model", model_key: "x", retry_at: reset }];
+  assert.equal(refresh(), false);
+  assert.equal(elements.codexOrderLabel.textContent, "Codex routing preview");
+  assert.equal(refresh(Date.parse(reset)), true);
+  a.cooldowns.push({ scope: "model", model_key: "y", retry_at: reset });
+  assert.equal(refresh(), true);
+  assert.equal(elements.codexChoices.children[0], "Earliest retries");
+  a.cooldowns[1].retry_at = later;
+  assert.equal(refresh(), false);
+  a.cooldowns.push({ scope: "credential", retry_at: later });
+  assert.equal(refresh(), true);
+  a.models = ["x"];
+  a.cooldowns = [{ scope: "model", model_key: "x", retry_at: reset }];
+  assert.equal(refresh(), true);
+});
+
 test("new sessions follow the selected model's eligible forecast ranks independently of active requests", () => {
   const { ui, elements } = createDashboard();
   const settings = { routing_supported: true, claude_routing: true };

@@ -108,7 +108,7 @@ The **Preferred** badge marks the forecast's recommendation for new sessions. **
 
 Routing uses a short-term estimate for each account. It needs at least three five-minute buckets covering ten minutes or more, an increase in usage, and a reading less than five minutes old. It uses changes in the provider's reported utilization over the last 24 hours, with a one-hour half-life. A reset, a decrease in utilization, or a gap of at least an hour starts a new trend. This estimate does not set the weekly cutoff in the dashboard.
 
-**New sessions.** The preview and the advisor use the same order. The host determines which accounts support the requested model.
+**New sessions.** The preview and the advisor use the same order. The host determines which accounts support the requested model. When all models share the same accounts and retry times, **New session order** shows a single ranking. If model support or cooldowns change the ranking or retry times, the dashboard shows a model picker. It changes only the preview. Your client chooses the model for each request.
 
 1. All applicable windows have at least 60 minutes left or reset first. Higher priority wins.
 2. At least one window is unknown and none is short. Higher priority wins.

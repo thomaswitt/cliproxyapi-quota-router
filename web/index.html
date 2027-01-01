@@ -71,14 +71,14 @@
           </div>
           <section id="quotaTimeline" aria-label="Connection availability" hidden>
             <div class="sessionOrder" id="claudeOrder" hidden>
-              <label>New Claude sessions
-                <select id="claudeModel" aria-label="Claude model for new sessions"></select>
+              <label><span id="claudeOrderLabel"></span>
+                <select id="claudeModel" title="Preview the account order for a new session. Your client chooses the model." hidden></select>
               </label>
               <div id="claudeChoices" class="sessionChoices"></div>
             </div>
             <div class="sessionOrder" id="codexOrder" hidden>
-              <label>New Codex sessions
-                <select id="codexModel" aria-label="Codex model for new sessions"></select>
+              <label><span id="codexOrderLabel"></span>
+                <select id="codexModel" title="Preview the account order for a new session. Your client chooses the model." hidden></select>
               </label>
               <div id="codexChoices" class="sessionChoices"></div>
             </div>

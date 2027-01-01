@@ -120,9 +120,19 @@ function mergedCooldowns(native, holds, now) {
   return result;
 }
 
+function modelDisplay(name) {
+  // Claude 3 IDs put the version before the family.
+  const normalized = name.replace(/^claude-(\d+(?:-\d+)?)-(opus|sonnet|haiku)\b/i, "claude-$2-$1");
+  const parts = normalized.match(/^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-(\d{4})(\d{2})(\d{2}))?$/i);
+  if (!parts) return { label: name };
+  const [, family, major, minor, year, month, day] = parts;
+  const version = family[0].toUpperCase() + family.slice(1) + " " + major + (minor ? "." + minor : "");
+  const date = year && [year, month, day].join("-");
+  return { label: date ? version + " · " + date : version, date };
+}
+
 function modelLabel(name) {
-  return name.replace(/^claude-(opus|sonnet|haiku)-(\d+)(?:-(\d+))?$/i,
-    (_, model, major, minor) => model[0].toUpperCase() + model.slice(1) + " " + major + (minor ? "." + minor : ""));
+  return modelDisplay(name).label;
 }
 
 // A model can be rejected while both measured windows still have quota.
@@ -2024,17 +2034,18 @@ function connectionCells(route, now) {
   return [identity, status, short, week, time];
 }
 
-// A provider-wide preference is only meaningful among accounts that the
-// host lists for the selected model. Existing bindings keep their accounts.
-function sessionOrder(routes, model, now) {
+// An empty model means all supported models share one order and retry schedule.
+function sessionOrder(members, model, now) {
   const eligible = [], retries = [];
   let unknown = false;
-  for (const route of routes) {
+  for (const route of members) {
     const a = route.account;
-    if (!poolMember(a) || a.requiresSignIn) continue;
-    if (!a.models?.length && !route.blocked) unknown = true;
-    if (!a.models?.includes(model)) continue;
-    const cooldown = activeCooldowns(a, now).filter(c => c.scope === "model" && c.model_key === model);
+    if (!a.models?.length) {
+      if (!route.blocked) unknown = true;
+      continue;
+    }
+    if (model && !a.models.includes(model)) continue;
+    const cooldown = model ? activeCooldowns(a, now).filter(c => c.scope === "model" && c.model_key === model) : [];
     const retry = Math.max(route.availableAt || 0, ...cooldown.map(c => Date.parse(c.retry_at)));
     if (Number.isFinite(retry) && retry > now) retries.push({ account: a, retry });
     else if (route.blocked || staleEstimate(a) || !(a.forecast?.rank > 0)) unknown = true;
@@ -2045,17 +2056,38 @@ function sessionOrder(routes, model, now) {
   return { eligible: unknown ? [] : eligible, retries, unknown };
 }
 
-function chooseModel(select, routes) {
-  const models = [...new Set(routes.flatMap(r => r.account.models || []))].sort();
+function needsModelPicker(routes, models, now) {
+  return models.length > 1 && routes.some(({ account, availableAt }) => {
+    const supported = new Set(account.models);
+    if (!supported.size) return false;
+    if (supported.size !== models.length) return true;
+    // availability() already includes account limits and the first retry if all models are held.
+    return activeCooldowns(account, now).some(c =>
+      c.scope === "model" && supported.has(c.model_key) && Date.parse(c.retry_at) > availableAt);
+  });
+}
+
+function chooseModel(select, routes, models) {
   const names = models.join("\n");
   if (select.dataset.models !== names) {
     const previous = select.value || select.dataset.savedModel;
     delete select.dataset.savedModel;
-    select.replaceChildren(...models.map(m => {
-      const option = el("option", modelLabel(m));
+    const options = [], dated = [];
+    for (const m of models) {
+      const { label, date } = modelDisplay(m);
+      const option = el("option", label);
       option.value = m;
-      return option;
-    }));
+      if (date) dated.push({ date, option });
+      else options.push(option);
+    }
+    select.replaceChildren(...options);
+    if (dated.length) {
+      const group = el("optgroup");
+      group.label = "Dated releases";
+      dated.sort((a, b) => b.date.localeCompare(a.date));
+      group.append(...dated.map(item => item.option));
+      select.append(group);
+    }
     select.dataset.models = names;
     if (models.includes(previous)) select.value = previous;
     else {
@@ -2063,7 +2095,7 @@ function chooseModel(select, routes) {
       const recent = routes.map(r => r.account.last).filter(hit => models.includes(hit?.model))
         .sort((a, b) => Date.parse(b.at) - Date.parse(a.at));
       select.value = [...active].filter(([m]) => models.includes(m)).sort((a, b) => b[1] - a[1])[0]?.[0]
-        || recent[0]?.model || models[0] || "";
+        || recent[0]?.model || options[0]?.value || dated[0]?.option.value || "";
     }
   }
   return select.value;
@@ -2072,20 +2104,26 @@ function chooseModel(select, routes) {
 function drawSessionOrder(routes, name, now) {
   const panel = byId(name + "Order");
   const select = byId(name + "Model");
-  panel.hidden = !routes.length || !snapshot.settings?.routing_supported ||
-    !snapshot.settings[name + "_routing"] || !routes.some(r => r.account.models?.length);
+  const members = routes.filter(({ account }) => poolMember(account) && !account.requiresSignIn);
+  const models = [...new Set(members.flatMap(r => r.account.models || []))].sort();
+  panel.hidden = !models.length || !snapshot.settings?.routing_supported || !snapshot.settings[name + "_routing"];
   if (panel.hidden) return;
-  const model = chooseModel(select, routes);
-  const { eligible, retries, unknown } = sessionOrder(routes, model, now);
+  select.hidden = !needsModelPicker(members, models, now);
+  const model = select.hidden ? "" : chooseModel(select, members, models);
+  const providerName = name === "claude" ? "Claude" : "Codex";
+  byId(name + "OrderLabel").textContent = model ? providerName + " routing preview"
+    : (provider === "all" ? providerName + " · " : "") + "New session order";
+  const { eligible, retries, unknown } = sessionOrder(members, model, now);
   const choices = byId(name + "Choices");
   const focused = document.activeElement?.dataset?.choice;
   choices.replaceChildren();
+  const sessions = model ? modelLabel(model) + " sessions" : "sessions";
   for (const route of routes) {
     route.model = model;
     route.rank = eligible.indexOf(route.account) + 1;
     route.retry = retries.find(r => r.account === route.account)?.retry;
     if (!route.count && !route.blocked) {
-      route.state = route.rank ? "Choice for new " + modelLabel(model) + " sessions · #" + route.rank : idleQuotaLabel(route.account, now);
+      route.state = route.rank ? "Choice for new " + sessions + " · #" + route.rank : idleQuotaLabel(route.account, now);
       route.light = route.rank === 1 ? "next" : "fallback";
     }
   }
