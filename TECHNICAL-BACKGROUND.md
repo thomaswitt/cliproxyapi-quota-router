@@ -110,6 +110,8 @@ Routing uses a short-term estimate for each account. It needs at least three fiv
 
 **New sessions.** The preview and the advisor use the same order. The host determines which accounts support the requested model. When all models share the same accounts and retry times, **New session order** shows a single ranking. If model support or cooldowns change the ranking or retry times, the dashboard shows a model picker. It changes only the preview. Your client chooses the model for each request.
 
+CLIProxyAPI can add a small delay to individual Claude retries after an account exhausts its weekly or five-hour quota. While the account is blocked, quota retries within one minute of that reset do not trigger the picker. The proxy still enforces the exact retry times.
+
 1. All applicable windows have at least 60 minutes left or reset first. Higher priority wins.
 2. At least one window is unknown and none is short. Higher priority wins.
 3. Any window has less than 60 minutes left. Prefer the longest time until the first cutoff, then the higher priority.

@@ -2056,6 +2056,16 @@ function sessionOrder(members, model, now) {
   return { eligible: unknown ? [] : eligible, retries, unknown };
 }
 
+// CLIProxyAPI adds jitter to each Claude retry, even for one shared quota reset.
+function sharedQuotaRetry(account, cooldown, now) {
+  if (account.provider !== "claude" || cooldown.reason !== "quota" || cooldown.daily) return false;
+  const retry = Date.parse(cooldown.retry_at);
+  const nearReset = reset => reset > now && retry >= reset && retry - reset <= minute;
+  return nearReset(Date.parse(account.weekly_blocked_until)) ||
+    [account.weekly ?? account.sample, account.five_hour].some(w =>
+      (w?.rejected || w?.used >= 100) && nearReset(Date.parse(w.reset)));
+}
+
 function needsModelPicker(routes, models, now) {
   return models.length > 1 && routes.some(({ account, availableAt }) => {
     const supported = new Set(account.models);
@@ -2063,7 +2073,8 @@ function needsModelPicker(routes, models, now) {
     if (supported.size !== models.length) return true;
     // availability() already includes account limits and the first retry if all models are held.
     return activeCooldowns(account, now).some(c =>
-      c.scope === "model" && supported.has(c.model_key) && Date.parse(c.retry_at) > availableAt);
+      c.scope === "model" && supported.has(c.model_key) && Date.parse(c.retry_at) > availableAt &&
+      !sharedQuotaRetry(account, c, now));
   });
 }
 

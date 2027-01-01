@@ -744,6 +744,37 @@ test("a shared session order hides the picker and keeps the ranking independent 
   assert.deepEqual(elements.claudeChoices.children.map(c => c.dataset.choice), ["b", "a"]);
 });
 
+test("Claude retry jitter after a shared quota reset does not create a model choice", () => {
+  const { ui, elements } = createDashboard();
+  vm.runInContext("snapshot.settings = { routing_supported: true, claude_routing: true }", ui);
+  const retry = ms => new Date(Date.parse(reset) + ms).toISOString();
+  const a = connection("limited", 2, {
+    weekly_blocked_until: reset, unavailable: true, forecast: { rank: 1 },
+    cooldowns: [
+      { scope: "model", model_key: "opus", reason: "quota", retry_at: retry(5067) },
+      { scope: "model", model_key: "sonnet", reason: "quota", retry_at: retry(29001) },
+    ],
+  });
+  const b = connection("ready", 1, { forecast: { rank: 2 } });
+  const hidden = () => {
+    ui.drawSessionOrder(ui.routeOrder([a, b], now), "claude", now);
+    return elements.claudeModel.hidden;
+  };
+  assert.equal(hidden(), true);
+  assert.deepEqual(elements.claudeChoices.children.map(c => c.dataset.choice), ["ready"]);
+  delete a.weekly_blocked_until;
+  a.five_hour = { reset, used: 100, at };
+  assert.equal(hidden(), true);
+  a.cooldowns[1].reason = "model_not_supported";
+  assert.equal(hidden(), false);
+  a.cooldowns[1].reason = "quota";
+  a.cooldowns[1].retry_at = retry(120_000);
+  assert.equal(hidden(), false);
+  a.cooldowns[1].retry_at = retry(29001);
+  delete a.five_hour;
+  assert.equal(hidden(), false);
+});
+
 test("the Codex picker follows effective model retry times, including expiry and overlapping limits", () => {
   const { ui, elements } = createDashboard();
   vm.runInContext("snapshot.settings = { routing_supported: true, codex_routing: true }", ui);
